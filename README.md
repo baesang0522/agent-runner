@@ -53,7 +53,7 @@ python3 runner.py register --repo example/service --path '/absolute/path/to/serv
 
 ## 작업별 시간 기록과 조회
 
-작업을 실행할 때마다 프로젝트 `state_dir`의 `metrics/<실행ID>.json`에 시간을 자동 기록한다. Coder·Reviewer·재개는 각각 새 실행 ID를 사용하며, 재시도나 Worktree 정리로 이전 시간 파일을 삭제하지 않는다. 별도 설정이나 DB는 필요 없다. 실제 기록은 Git에 올리지 않고 프로젝트 상태 폴더와 함께 보존한다.
+작업을 실행할 때마다 공통 `mail_root` 아래 `metrics/<프로젝트ID>/<실행ID>.json`에 시간을 자동 기록한다. 현재 설치에서는 `agent-runner/.local/metrics/excel-harness/`에 쌓인다. 기존 프로젝트의 `state_dir`·clone·Worktree 위치는 바꾸지 않는다. Coder·Reviewer·재개는 각각 새 실행 ID를 사용하며, 재시도나 Worktree 정리로 이전 시간 파일을 삭제하지 않는다. 별도 설정이나 DB는 필요 없다. 실제 기록은 Git에 올리지 않고 공통 `.local/` 폴더와 함께 보존한다.
 
 ```sh
 python3 runner.py status --timings

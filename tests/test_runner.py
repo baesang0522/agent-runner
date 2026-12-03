@@ -104,6 +104,29 @@ class CommonRunnerTests(unittest.TestCase):
         self.assertEqual(agent.load_state(self.root/'one')['issue-1-1']['status'],'one')
         self.assertEqual(agent.load_state(self.root/'two')['issue-1-1']['status'],'two')
 
+    def test_metrics_use_shared_root_with_project_isolation_for_write_and_status(self):
+        run_id = agent.uuid.UUID(int=1)
+        for name in ('one', 'two'):
+            root = runner.select(self.data, name)
+            root.mkdir()
+            record = dict(role='coder', number=1, status='running', started_at=agent.stamp())
+            with patch.object(agent.uuid, 'uuid4', return_value=run_id):
+                started = agent.start_timing(root, 'issue-1-1', record)
+            record.update(status='done', finished_at=agent.stamp())
+            agent.finish_timing(root, record, started)
+            agent.save(root / 'state.json', {'issue-1-1': record})
+            self.assertFalse((root / 'metrics').exists())
+        for name in ('one', 'two'):
+            root = runner.select(self.data, name)
+            path = Path(self.data['mail_root']) / 'metrics' / name / f'{run_id.hex}.json'
+            metric = json.loads(path.read_text())
+            self.assertEqual(metric['repo'], self.data['projects'][name]['repo'])
+            self.assertEqual(agent.read_timing(root, metric), metric)
+            self.assertIn(str(path), agent.timing_status(root))
+            self.assertNotIn('기록이 불완전', agent.timing_status(root))
+        agent.set_project(self.data['projects']['one'])
+        self.assertEqual(agent.metrics_dir(self.root), self.root / 'metrics')
+
     def test_shared_mail_config_is_not_read_from_project_files(self):
         mail_root=Path(self.data['mail_root'])
         mail_root.mkdir()

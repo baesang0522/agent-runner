@@ -69,7 +69,7 @@ def select(data, name):
     if name not in data['projects']:
         raise ValueError(f'등록되지 않은 프로젝트: {name}')
     project = data['projects'][name]
-    agent.set_project(project, data['mail_root'])
+    agent.set_project(project, data['mail_root'], Path(data['mail_root']) / 'metrics' / name)
     return Path(project['state_dir'])
 
 
