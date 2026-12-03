@@ -133,6 +133,25 @@ class CommonRunnerTests(unittest.TestCase):
             runner.mark_service_error(root,ValueError('again'))
             self.assertEqual(len(json.loads((root/'notifications.json').read_text())),2)
 
+    def test_pending_supervisor_mail_is_retried_after_recovery(self):
+        root = Path(self.data['mail_root'])
+        root.mkdir()
+        agent.save(root / 'settings.json', {
+            'sender': 'sender@example.com', 'recipient': 'recipient@example.com'})
+        with patch.object(agent, 'send_mail', side_effect=[OSError('offline'), None]) as send, \
+                patch.object(agent.time, 'time', return_value=1000) as now:
+            runner.mark_service_error(root, ValueError('configuration error'))
+            box_path = root / 'notifications.json'
+            self.assertEqual(next(iter(json.loads(box_path.read_text()).values()))['status'], 'pending')
+            now.return_value = 1061
+            runner.mark_service_error(root, None)
+            runner.mark_service_error(root, None)
+        self.assertEqual(send.call_count, 2)
+        box = json.loads(box_path.read_text())
+        self.assertEqual(len(box), 1)
+        self.assertEqual(next(iter(box.values()))['status'], 'sent')
+        self.assertEqual(json.loads((root / 'supervisor-status.json').read_text())['status'], 'recovered')
+
     def test_reconfiguring_mail_preserves_existing_keychain_item_name(self):
         root=Path(self.data['mail_root'])
         root.mkdir()

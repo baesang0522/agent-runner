@@ -177,6 +177,7 @@ def mark_service_error(root, error):
             record = json.loads(path.read_text())
             record['status'] = 'recovered'
             agent.save(path, record)
+        agent.flush_mail(root)
         return
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     record = json.loads(path.read_text()) if path.exists() else {}
