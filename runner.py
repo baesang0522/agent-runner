@@ -203,7 +203,12 @@ def main():
     parser.add_argument('--sender')
     parser.add_argument('--recipient')
     parser.add_argument('--timeout-minutes', type=int, default=60)
+    parser.add_argument('--timings', action='store_true', help='status에 실행별 단계 시간 표시')
     args = parser.parse_args()
+    if args.timings and args.command != 'status':
+        parser.error('--timings는 status에서만 사용할 수 있다.')
+    if args.timings and args.key and not args.project:
+        parser.error('작업 키 조회에는 --project ID가 필요하다.')
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit('종료 요청'))
     path = args.config.expanduser().resolve()
@@ -217,7 +222,12 @@ def main():
             return
         data = load_config(path)
         mail_root = Path(data['mail_root'])
-        if args.command == 'install':
+        if args.command == 'status' and args.timings:
+            names = [args.project] if args.project else list(data['projects'])
+            for name in names:
+                root = select(data, name)
+                print(f'[{name}]\n{agent.timing_status(root, args.key)}')
+        elif args.command == 'install':
             install_service(path, data)
         elif args.command == 'stop':
             service = f'gui/{os.getuid()}/{SERVICE}'

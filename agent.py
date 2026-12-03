@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from urllib.parse import quote
 
 
@@ -80,6 +81,136 @@ def load_state(root):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def save_timing(root, record):
+    metric = record.get('timing')
+    if not metric:
+        return
+    metric['revision'] = metric.get('revision', 0) + 1
+    metric.update(status=record.get('status'), reason=record.get('reason'),
+                  pr=record['number'] if record['role'] == 'reviewer' else record.get('pr'),
+                  head=record.get('head'), base=record.get('base'))
+    if metric.get('interrupted_at'):
+        metric.update(status='interrupted', reason='interrupted')
+    try:
+        folder = root / 'metrics'
+        folder.mkdir(exist_ok=True, mode=0o700)
+        metric.pop('write_error', None)
+        save(folder / f'{uuid.UUID(metric["run_id"]).hex}.json', metric)
+    except OSError as exc:
+        # Measurement must not prevent saving merge/cleanup results or the original failure.
+        metric['write_error'] = type(exc).__name__
+        print(f'시간 기록 저장 실패: {type(exc).__name__}', file=sys.stderr, flush=True)
+
+
+def start_timing(root, key, record):
+    record['timing'] = {
+        'schema_version': 1, 'run_id': uuid.uuid4().hex, 'repo': REPO,
+        'task_key': key, 'role': record['role'],
+        'issue': record['number'] if record['role'] == 'coder' else record.get('issue'),
+        'authorized_at': record.get('authorized_at'), 'handoff_at': record.get('handoff_at'),
+        'started_at': record['started_at'], 'finished_at': None, 'duration_seconds': None,
+        'runner_pid': os.getpid(), 'stages': [],
+    }
+    started = time.monotonic()
+    save_timing(root, record)
+    return started
+
+
+@contextmanager
+def timed_stage(root, record, name):
+    metric = record.get('timing')
+    if not metric:
+        yield
+        return
+    stage = {'name': name, 'started_at': stamp(), 'finished_at': None,
+             'duration_seconds': None, 'status': 'running'}
+    metric['stages'].append(stage)
+    started = time.monotonic()
+    save_timing(root, record)
+    try:
+        yield
+    except BaseException:
+        stage['status'] = 'blocked'
+        raise
+    else:
+        stage['status'] = 'done'
+    finally:
+        stage.update(finished_at=stamp(), duration_seconds=time.monotonic() - started)
+        save_timing(root, record)
+
+
+def finish_timing(root, record, started):
+    record['timing'].update(finished_at=record['finished_at'],
+                            duration_seconds=time.monotonic() - started)
+    save_timing(root, record)
+
+
+def read_timing(root, metric):
+    path = root / 'metrics' / f'{uuid.UUID(metric["run_id"]).hex}.json'
+    try:
+        saved = json.loads(path.read_text())
+        return metric if metric.get('revision', 0) > saved.get('revision', 0) else saved
+    except (OSError, ValueError):
+        # Keep the state snapshot usable if the separate measurement file was lost.
+        return dict(metric, read_error=True)
+
+
+def interrupt_timing(root, record):
+    metric = record.get('timing')
+    if not metric or metric.get('finished_at') or metric.get('interrupted_at'):
+        return
+    # state.json may predate the last stage boundary written to the metrics file.
+    metric = record['timing'] = read_timing(root, metric)
+    if metric.get('finished_at'):
+        return
+    metric['interrupted_at'] = stamp()
+    for stage in metric['stages']:
+        if stage['status'] == 'running':
+            stage['status'] = 'interrupted'
+    save_timing(root, record)
+
+
+def timing_status(root, key=None):
+    state = load_state(root)
+    if key is not None:
+        if key not in state:
+            raise ValueError(f'현재 상태에 없는 작업 키: {key}')
+        state = {key: state[key]}
+    lines = []
+    for task_key, record in state.items():
+        lines.append(f'{task_key} [{record.get("status", "unknown")}]')
+        metric = record.get('timing')
+        if not metric:
+            lines.append('  시간: 미측정 (기존 기록)')
+            continue
+        path = root / 'metrics' / f'{uuid.UUID(metric["run_id"]).hex}.json'
+        metric = read_timing(root, metric)
+        running = metric['status'] == 'running' and not metric.get('interrupted_at')
+        if running:
+            try:
+                os.kill(metric['runner_pid'], 0)
+            except OSError:
+                running = False
+        now = datetime.now(timezone.utc)
+        def duration(item):
+            seconds = item.get('duration_seconds')
+            if seconds is not None:
+                return f'{seconds:.1f}초'
+            if running:
+                seconds = (now - datetime.fromisoformat(item['started_at'])).total_seconds()
+                return f'{max(0, seconds):.1f}초 (진행 중, 시계 기준 추정)'
+            return '미측정 (종료 시각 불명)'
+        lines.append(f'  실행 {metric["run_id"]}: {duration(metric)}')
+        for stage in metric['stages']:
+            lines.append(f'    {stage["name"]}: {duration(stage)} [{stage["status"]}]')
+        if metric.get('reason'):
+            lines.append(f'  중단 사유: {metric["reason"]}')
+        if metric.get('write_error') or metric.get('read_error'):
+            lines.append('  주의: 시간 파일 저장/읽기 실패 — 기록이 불완전할 수 있음')
+        lines.append(f'  JSON: {path}')
+    return '\n'.join(lines) or '작업 기록 없음'
+
+
 @contextmanager
 def locked(root):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -88,7 +219,7 @@ def locked(root):
         yield
 
 
-def label_authorization(number, label):
+def label_authorization(number, label, *, timing=None):
     events = pages(f'repos/{REPO}/issues/{number}/events?per_page=100')
     relevant = [e for e in events if e.get('event') in ('labeled', 'unlabeled')
                 and e.get('label', {}).get('name') == label]
@@ -96,6 +227,8 @@ def label_authorization(number, label):
         return None
     latest = max(relevant, key=lambda e: e['id'])
     if latest['event'] == 'labeled' and latest.get('actor', {}).get('login') == ACTOR:
+        if timing is not None:
+            timing['authorized_at'] = latest.get('created_at')
         return latest['id']
     return None
 
@@ -113,25 +246,30 @@ def candidates(state):
         if 'pull_request' in issue:
             continue
         n = issue['number']
-        grant = label_authorization(n, LABELS['coder'])
+        timing = {}
+        grant = label_authorization(n, LABELS['coder'], timing=timing)
         if grant:
             key = f'issue-{n}-{grant}'
             if key not in state:
-                yield key, {'role': 'coder', 'number': n, 'grant': grant}
+                yield key, dict(timing, role='coder', number=n, grant=grant)
     pulls = pages(f'repos/{REPO}/pulls?state=open&per_page=100')
     for pr in pulls:
         if not trusted_pr(pr):
             continue
         n = pr['number']
-        grant = label_authorization(n, LABELS['reviewer'])
-        managed = any(r.get('status') == 'done' and r.get('role') == 'coder'
-                      and r.get('pr') == n for r in state.values())
+        timing = {}
+        grant = label_authorization(n, LABELS['reviewer'], timing=timing)
+        managed = next((r for r in state.values() if r.get('status') == 'done'
+                        and r.get('role') == 'coder' and r.get('pr') == n), None)
         if grant or managed:
             head, base = pr['head']['sha'], pr['base']['sha']
             key = f'pr-{n}-{head}-{base}-{grant or 0}'
             if key not in state:
-                yield key, {'role': 'reviewer', 'number': n, 'grant': grant,
-                            'head': head, 'base': base}
+                if managed:
+                    timing['issue'] = managed.get('number')
+                    if managed.get('head') == head:
+                        timing['handoff_at'] = managed.get('finished_at')
+                yield key, dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
 
 
 def prerequisites():
@@ -338,6 +476,7 @@ def once(root):
                 record.update(reason='active_process' if alive else 'interrupted')
                 if not alive:
                     record.update(status='blocked', finished_at=stamp())
+                    interrupt_timing(root, record)
                 active |= alive
                 notice(root, key, record)
             elif record.get('status') == 'blocked':
@@ -377,22 +516,26 @@ def once(root):
         for field in ('reason', 'error', 'finished_at'):
             record.pop(field, None)
         record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
+        timing_started = start_timing(root, key, record)
         save(root / 'state.json', state)
         print(f'시작: {key}', flush=True)
         try:
             if resume:
                 finalize(root, key, state)
             else:
-                path = prepare(root, task)
+                with timed_stage(root, record, 'prepare'):
+                    path = prepare(root, task)
                 record['worktree'] = str(path)
                 save(root / 'state.json', state)
-                result, folder = execute(root, key, task, path, state)
-                record.update(report=result['report'], report_dir=folder,
-                              verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
-                if result['outcome'] != 'done':
-                    code = result.get('reason')
-                    raise Blocked(code if code in REASONS else 'agent')
-                record.update(verify_result(task, path))
+                with timed_stage(root, record, task['role']):
+                    result, folder = execute(root, key, task, path, state)
+                    record.update(report=result['report'], report_dir=folder,
+                                  verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
+                    if result['outcome'] != 'done':
+                        code = result.get('reason')
+                        raise Blocked(code if code in REASONS else 'agent')
+                with timed_stage(root, record, 'verify'):
+                    record.update(verify_result(task, path))
                 if task['role'] == 'reviewer':
                     if record['verdict'] != 'clear':
                         raise Blocked('review')
@@ -412,6 +555,7 @@ def once(root):
             notice(root, key, record)
         finally:
             record['finished_at'] = stamp()
+            finish_timing(root, record, timing_started)
             save(root / 'state.json', state)
             flush_mail(root)
             print(json.dumps(record, ensure_ascii=False), flush=True)
@@ -758,42 +902,47 @@ def cleanup(root, task, state):
 def finalize(root, key, state):
     task = state[key]
     # A timed-out merge response may have succeeded remotely. Never merge twice on retry.
-    pr = api(f'repos/{REPO}/pulls/{task["number"]}')
-    if pr.get('merged'):
-        pr = merged_pr(task)
-    else:
+    with timed_stage(root, task, 'merge_status'):
+        pr = api(f'repos/{REPO}/pulls/{task["number"]}')
+        if pr.get('merged'):
+            pr = merged_pr(task)
+    if not pr.get('merged'):
         if task.get('merge_commit'):
             raise Blocked('merge')
         if task.get('verdict') != 'clear' or not task.get('review_verified'):
             raise Blocked('review')
         task['stage'] = 'ci'
         save(root / 'state.json', state)
-        verify_result(task, Path(task['worktree']))
-        ci_gate(task)
+        with timed_stage(root, task, 'verify'):
+            verify_result(task, Path(task['worktree']))
+        with timed_stage(root, task, 'ci'):
+            ci_gate(task)
         task['stage'] = 'merge'
         save(root / 'state.json', state)
-        review_gate(task)
-        if task.get('grant') and label_authorization(task['number'], LABELS['reviewer']) != task['grant']:
-            raise Blocked('policy')
-        latest = api(f'repos/{REPO}/pulls/{task['number']}')
-        if not trusted_pr(latest) or (latest['head']['sha'], latest['base']['sha']) != (task['head'], task['base']):
-            raise Blocked('sha')
-        title = task.get('merge_title', '')
-        if MERGE_METHOD != 'rebase' and not re.fullmatch(r'(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^\r\n)]+\))?!?: [^\r\n]+', title):
-            raise Blocked('policy')
-        if not on_ac_power():
-            raise Blocked('power')
-        task['merge_attempted'] = True
-        save(root / 'state.json', state)
-        command = ['gh', 'pr', 'merge', str(task['number']), '--repo', REPO, f'--{MERGE_METHOD}',
-                   '--match-head-commit', task['head']]
-        if MERGE_METHOD != 'rebase':
-            command += ['--subject', title, '--body', '']
-        run(*command)
-        pr = merged_pr(task)
+        with timed_stage(root, task, 'merge'):
+            review_gate(task)
+            if task.get('grant') and label_authorization(task['number'], LABELS['reviewer']) != task['grant']:
+                raise Blocked('policy')
+            latest = api(f'repos/{REPO}/pulls/{task['number']}')
+            if not trusted_pr(latest) or (latest['head']['sha'], latest['base']['sha']) != (task['head'], task['base']):
+                raise Blocked('sha')
+            title = task.get('merge_title', '')
+            if MERGE_METHOD != 'rebase' and not re.fullmatch(r'(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^\r\n)]+\))?!?: [^\r\n]+', title):
+                raise Blocked('policy')
+            if not on_ac_power():
+                raise Blocked('power')
+            task['merge_attempted'] = True
+            save(root / 'state.json', state)
+            command = ['gh', 'pr', 'merge', str(task['number']), '--repo', REPO, f'--{MERGE_METHOD}',
+                       '--match-head-commit', task['head']]
+            if MERGE_METHOD != 'rebase':
+                command += ['--subject', title, '--body', '']
+            run(*command)
+            pr = merged_pr(task)
     task.update(merge_commit=pr['merge_commit_sha'], stage='cleanup')
     save(root / 'state.json', state)
-    cleanup(root, task, state)
+    with timed_stage(root, task, 'cleanup'):
+        cleanup(root, task, state)
     task.update(cleanup='done', status='done')
 
 
@@ -805,6 +954,7 @@ def retry(root, key):
         record = state[key]
         if pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
+        interrupt_timing(root, record)
         history = root / 'history'
         history.mkdir(exist_ok=True)
         save(history / f'{key}-{time.time_ns()}.json', record)
