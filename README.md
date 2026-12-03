@@ -98,3 +98,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 ```
 
 메일·GitHub는 모의하고, 삭제 검증은 임시 Git 저장소에서 수행한다. 실제 메일 수신, 서비스 등록·대기, 실제 PR의 병합·정리는 별도 운영 검증이다. 이 테스트를 위해 Excel Harness의 앱 테스트를 돌릴 필요는 없다.
+
+## GitHub CI와 main 보호
+
+`.github/workflows/ci.yml`은 PR과 main push에서 `Runner tests`를 실행한다. macOS 15와 Python 3.12에서 이 저장소의 `tests/`만 검사하며 추가 Python 패키지는 설치하지 않는다. GitHub·SMTP·키체인 호출은 모의하고, 실제 앱 테스트·업무 데이터·로컬 설정·API 키는 사용하지 않는다.
+
+main 병합에는 최신 기준 브랜치에 대한 `Runner tests` 성공이 필요하다. 보호 규칙은 관리자에게도 적용하며 강제 push와 브랜치 삭제를 허용하지 않는다. GitHub Approve는 필수가 아니지만, 공통 운영 절차에 따른 별도 Reviewer의 독립 검토는 유지한다. CI 워크플로와 GitHub의 브랜치 보호 설정은 별개다.
