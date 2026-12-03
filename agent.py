@@ -19,18 +19,20 @@ from urllib.parse import quote
 REPO = OWNER = ACTOR = BASE = ''
 PROJECT = {}
 MAIL_ROOT = None
+METRICS_ROOT = None
 REQUIRED_CHECKS = {}
 MERGE_METHOD = 'squash'
 
 
-def set_project(config, mail_root=None):
-    global REPO, OWNER, ACTOR, BASE, PROJECT, MAIL_ROOT, REQUIRED_CHECKS, MERGE_METHOD
+def set_project(config, mail_root=None, metrics_root=None):
+    global REPO, OWNER, ACTOR, BASE, PROJECT, MAIL_ROOT, METRICS_ROOT, REQUIRED_CHECKS, MERGE_METHOD
     PROJECT = config
     REPO, ACTOR, BASE = config['repo'], config['actor'], config['base_branch']
     OWNER = REPO.split('/')[0]
     REQUIRED_CHECKS = {c['name']: c['app_id'] for c in config['required_checks']}
     MERGE_METHOD = config.get('merge_method', 'squash')
     MAIL_ROOT = Path(mail_root) if mail_root is not None else None
+    METRICS_ROOT = Path(metrics_root) if metrics_root is not None else None
 
 
 LABELS = {'coder': 'agent:implement', 'reviewer': 'agent:review'}
@@ -81,6 +83,10 @@ def load_state(root):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def metrics_dir(root):
+    return METRICS_ROOT if METRICS_ROOT is not None else root / 'metrics'
+
+
 def save_timing(root, record):
     metric = record.get('timing')
     if not metric:
@@ -92,8 +98,8 @@ def save_timing(root, record):
     if metric.get('interrupted_at'):
         metric.update(status='interrupted', reason='interrupted')
     try:
-        folder = root / 'metrics'
-        folder.mkdir(exist_ok=True, mode=0o700)
+        folder = metrics_dir(root)
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         metric.pop('write_error', None)
         save(folder / f'{uuid.UUID(metric["run_id"]).hex}.json', metric)
     except OSError as exc:
@@ -146,7 +152,7 @@ def finish_timing(root, record, started):
 
 
 def read_timing(root, metric):
-    path = root / 'metrics' / f'{uuid.UUID(metric["run_id"]).hex}.json'
+    path = metrics_dir(root) / f'{uuid.UUID(metric["run_id"]).hex}.json'
     try:
         saved = json.loads(path.read_text())
         return metric if metric.get('revision', 0) > saved.get('revision', 0) else saved
@@ -183,7 +189,7 @@ def timing_status(root, key=None):
         if not metric:
             lines.append('  시간: 미측정 (기존 기록)')
             continue
-        path = root / 'metrics' / f'{uuid.UUID(metric["run_id"]).hex}.json'
+        path = metrics_dir(root) / f'{uuid.UUID(metric["run_id"]).hex}.json'
         metric = read_timing(root, metric)
         running = metric['status'] == 'running' and not metric.get('interrupted_at')
         if running:
