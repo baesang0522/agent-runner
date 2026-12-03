@@ -1,0 +1,373 @@
+"""병합·정리·알림 경계를 모의 GitHub와 실제 임시 Git 저장소로 검증한다."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+SPEC = importlib.util.spec_from_file_location('lifecycle_agent', Path(__file__).resolve().parents[1] / 'agent.py')
+a = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(a)
+a.set_project({
+    'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
+    'required_checks': [{'name': n, 'app_id': 15368} for n in ('Backend tests', 'Frontend tests')],
+    'auto_merge': True,
+})
+
+H, B = 'a' * 40, 'b' * 40
+
+
+def task(**updates):
+    return dict(role='reviewer', number=10, head=H, base=B, verdict='clear',
+                review_verified=True, worktree='/tmp/review-worktree', merge_title='fix: 오류 처리 보완', **updates)
+
+
+def pr(merged=False):
+    return dict(number=10, state='closed' if merged else 'open', draft=False,
+                user={'login': a.OWNER}, merged=merged, merge_commit_sha='c' * 40 if merged else None,
+                head={'sha': H, 'ref': 'codex/issue-9-local-agent', 'repo': {'full_name': a.REPO}},
+                base={'sha': B, 'ref': 'main'})
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+
+    def test_notice_never_includes_raw_error_report_and_is_deduplicated(self):
+        record = task(status='blocked', started_at='now', reason='ci', stage='ci',
+                      error='SECRET PASSWORD', report='PRIVATE EXCEL DATA')
+        a.notice(self.root, 'pr-10', record)
+        a.notice(self.root, 'pr-10', record)
+        raw = (self.root / 'notifications.json').read_text()
+        self.assertEqual(len(json.loads(raw)), 1)
+        self.assertNotIn('SECRET', raw)
+        self.assertNotIn('PRIVATE', raw)
+        self.assertIn('https://github.com/example/project/pull/10', raw)
+        self.assertIn('retry', raw)
+
+    def test_mail_failure_is_persisted_and_retried_once_without_raw_error(self):
+        a.configure(self.root, 'from@example.com', 'to@example.com', 60)
+        a.notice(self.root, 'pr-10', task(reason='ci'))
+        with patch.object(a, 'send_mail', side_effect=RuntimeError('secret')):
+            a.flush_mail(self.root)
+        path = self.root / 'notifications.json'
+        box = json.loads(path.read_text())
+        item = next(iter(box.values()))
+        self.assertEqual(item['status'], 'pending')
+        self.assertNotIn('secret', path.read_text())
+        with patch.object(a, 'send_mail') as send:
+            a.flush_mail(self.root)
+            send.assert_not_called()
+            item['next_attempt'] = 0
+            a.save(path, box)
+            a.flush_mail(self.root)
+            a.flush_mail(self.root)
+            send.assert_called_once()
+        self.assertEqual(next(iter(json.loads(path.read_text()).values()))['status'], 'sent')
+
+    def test_sender_recipient_validation_prevents_header_injection(self):
+        for address in ('a@b.com\nBcc: spy@example.com', 'not-email', ''):
+            with self.subTest(address=address), self.assertRaises(ValueError):
+                a.configure(self.root, address, 'to@example.com', 60)
+
+    def test_keychain_hex_output_from_copied_newline_is_normalized(self):
+        encoded = 'abcd efgh ijkl mnop\n'.encode().hex()
+        self.assertEqual(a.gmail_password(encoded + '\n'), 'abcdefghijklmnop')
+        self.assertEqual(a.gmail_password('abcd efgh ijkl mnop\n'), 'abcdefghijklmnop')
+        self.assertEqual(a.gmail_password('abcdefabcdefabcd'), 'abcdefabcdefabcd')
+
+    def test_smtp_uses_keychain_in_memory_tls_and_correct_recipient(self):
+        smtp = MagicMock()
+        with patch.object(a.subprocess, 'run', return_value=MagicMock(returncode=0, stdout='abcdefghijklmnop\n')) as keychain, \
+                patch('smtplib.SMTP_SSL') as client:
+            client.return_value.__enter__.return_value = smtp
+            smtp.send_message.return_value = {}
+            a.send_mail({'sender': 'from@example.com', 'recipient': 'to@example.com'},
+                        '<test@local>', 'subject', 'safe body')
+        self.assertIn('-w', keychain.call_args.args[0])
+        smtp.login.assert_called_once_with('from@example.com', 'abcdefghijklmnop')
+        msg = smtp.send_message.call_args.args[0]
+        self.assertEqual(msg['To'], 'to@example.com')
+        self.assertNotIn('abcdefghijklmnop', msg.as_string())
+        self.assertEqual(client.call_args.args, ('smtp.gmail.com', 465))
+        self.assertTrue(client.call_args.kwargs['context'].check_hostname)
+
+    def test_ci_requires_actual_success_of_required_checks_on_same_head_and_base(self):
+        checks = [{'name': name, 'bucket': 'pass', 'link': f'https://github.com/{a.REPO}/actions/runs/1/job/2'}
+                  for name in ('Backend tests', 'Frontend tests')]
+        action = dict(head_sha=H, event='pull_request', conclusion='success', status='completed',
+                      pull_requests=[{'number': 10, 'head': {'sha': H}, 'base': {'sha': B}}])
+        with patch.object(a, 'run', return_value=json.dumps(checks)), patch.object(a, 'api', return_value=action):
+            a.ci_gate(task())
+        for bucket in ('fail', 'pending', 'skipping', 'cancel'):
+            with self.subTest(bucket=bucket), patch.object(a, 'run', return_value=json.dumps([
+                    dict(c, bucket=bucket) for c in checks])), self.assertRaises(a.Blocked):
+                a.ci_gate(task())
+        for changes in ({'head_sha': 'wrong'}, {'pull_requests': []}, {'event': 'push'},
+                        {'pull_requests': [{'number': 10, 'head': {'sha': H}, 'base': {'sha': 'old'}}]}):
+            with self.subTest(changes=changes), patch.object(a, 'run', return_value=json.dumps(checks)), \
+                    patch.object(a, 'api', return_value=dict(action, **changes)), self.assertRaises(a.Blocked):
+                a.ci_gate(task())
+        with patch.object(a, 'run', return_value='[]'), self.assertRaises(a.Blocked):
+            a.ci_gate(task())
+
+    def test_review_gate_requires_protection_and_all_thread_pages(self):
+        protection = {'enforce_admins': {'enabled': True}, 'required_status_checks': {'strict': True,
+                      'checks': [{'context': n, 'app_id': 15368} for n in ('Backend tests', 'Frontend tests')]}}
+        def graph(resolved, more):
+            return json.dumps({'data': {'repository': {'pullRequest': {'reviewThreads': {
+                'nodes': [{'isResolved': resolved}], 'pageInfo': {'hasNextPage': more, 'endCursor': 'next'}}}}}})
+        view = json.dumps(dict(mergeable='MERGEABLE', mergeStateStatus='CLEAN', reviewDecision=''))
+        with patch.object(a, 'api', side_effect=[pr(), protection]), patch.object(a, 'pages', return_value=[]), \
+                patch.object(a, 'run', side_effect=[view, graph(True, True), graph(False, False)]) as run:
+            with self.assertRaises(a.Blocked):
+                a.review_gate(task())
+        self.assertIn('cursor=next', run.call_args.args)
+        with patch.object(a, 'api', side_effect=[pr(), {}]), patch.object(a, 'run', return_value=view), \
+                self.assertRaises(a.Blocked):
+            a.review_gate(task())
+        changed = pr()
+        changed['head']['sha'] = 'new'
+        with patch.object(a, 'api', return_value=changed), patch.object(a, 'run') as run, self.assertRaises(a.Blocked):
+            a.review_gate(task())
+        run.assert_not_called()
+
+    def test_success_merges_exact_head_then_records_merge_before_cleanup(self):
+        state = {'review': task()}
+        def clean(*args):
+            saved = a.load_state(self.root)['review']
+            self.assertEqual(saved['merge_commit'], 'c' * 40)
+            self.assertEqual(saved['stage'], 'cleanup')
+        with patch.object(a, 'api', side_effect=[pr(), pr(), pr(True)]), \
+                patch.object(a, 'verify_result'), \
+                patch.object(a, 'ci_gate'), patch.object(a, 'review_gate'), \
+                patch.object(a, 'on_ac_power', return_value=True), patch.object(a, 'run') as run, \
+                patch.object(a, 'cleanup', side_effect=clean):
+            a.finalize(self.root, 'review', state)
+        command = run.call_args.args
+        self.assertIn('--match-head-commit', command)
+        self.assertIn(H, command)
+        self.assertNotIn('--admin', command)
+        self.assertNotIn('--delete-branch', command)
+        self.assertEqual(state['review']['status'], 'done')
+
+    def test_failed_gate_never_merges_or_cleans(self):
+        for gate, reason in [('ci_gate', 'ci'), ('review_gate', 'review')]:
+            with self.subTest(gate=gate), patch.object(a, 'api', return_value=pr()), \
+                    patch.object(a, 'ci_gate'), patch.object(a, 'review_gate'), patch.object(a, 'verify_result'), \
+                    patch.object(a, gate, side_effect=a.Blocked(reason)), patch.object(a, 'run') as run, \
+                    patch.object(a, 'cleanup') as clean, self.assertRaises(a.Blocked):
+                a.finalize(self.root, 'review', {'review': task()})
+            run.assert_not_called()
+            clean.assert_not_called()
+
+    def test_old_done_is_not_merge_authorization(self):
+        old = task()
+        old.pop('verdict')
+        old.pop('review_verified')
+        with patch.object(a, 'api', return_value=pr()), patch.object(a, 'run') as run, self.assertRaises(a.Blocked):
+            a.finalize(self.root, 'review', {'review': old})
+        run.assert_not_called()
+
+    def test_lost_merge_response_retry_only_cleans(self):
+        state = {'review': task(status='blocked', merge_attempted=True)}
+        a.save(self.root / 'state.json', state)
+        a.retry(self.root, 'review')
+        state = a.load_state(self.root)
+        self.assertEqual(state['review']['status'], 'retry_pending')
+        with patch.object(a, 'api', return_value=pr(True)), patch.object(a, 'run') as run, \
+                patch.object(a, 'ci_gate') as ci, patch.object(a, 'cleanup') as clean:
+            a.finalize(self.root, 'review', state)
+        run.assert_not_called()
+        ci.assert_not_called()
+        clean.assert_called_once()
+
+    def test_merge_record_survives_cleanup_failure(self):
+        state = {'review': task()}
+        with patch.object(a, 'api', return_value=pr(True)), patch.object(a, 'cleanup', side_effect=a.Blocked('cleanup')):
+            with self.assertRaises(a.Blocked):
+                a.finalize(self.root, 'review', state)
+        self.assertEqual(a.load_state(self.root)['review']['merge_commit'], 'c' * 40)
+
+    def test_stale_running_is_not_reexecuted_and_sends_notice(self):
+        a.save(self.root / 'state.json', {'review': task(status='running')})
+        with patch.object(a, 'pid_alive', return_value=False), patch.object(a, 'candidates') as candidates:
+            with self.assertRaises(a.Blocked):
+                a.once(self.root)
+        candidates.assert_not_called()
+        self.assertEqual(a.load_state(self.root)['review']['status'], 'blocked')
+        self.assertTrue((self.root / 'notifications.json').exists())
+
+    def test_live_orphan_blocks_new_work_without_killing_it(self):
+        a.save(self.root / 'state.json', {'review': task(status='running', codex_pid=123)})
+        with patch.object(a, 'pid_alive', return_value=True), patch.object(a, 'candidates') as candidates:
+            with self.assertRaises(a.Blocked):
+                a.once(self.root)
+        candidates.assert_not_called()
+        self.assertEqual(a.load_state(self.root)['review']['status'], 'running')
+
+    def test_orphan_child_group_counts_as_active_after_parent_exit(self):
+        with patch.object(a.os, 'killpg', return_value=None), patch.object(a.os, 'kill', side_effect=ProcessLookupError):
+            self.assertTrue(a.pid_alive(123))
+        with patch.object(a.os, 'killpg', side_effect=ProcessLookupError), patch.object(a.os, 'kill', side_effect=ProcessLookupError):
+            self.assertFalse(a.pid_alive(123))
+
+    def test_timeout_stops_child_and_sleep_prevention(self):
+        a.configure(self.root, 'a@example.com', 'b@example.com', 1)
+        process, awake = MagicMock(pid=123), MagicMock()
+        process.poll.return_value = None
+        state = {'key': {}}
+        with patch.object(a, 'on_ac_power', return_value=True), \
+                patch.object(a.time, 'monotonic', side_effect=[0, 61]), \
+                patch.object(a.subprocess, 'Popen', side_effect=[process, awake]), patch.object(a, 'stop_process') as stop:
+            with self.assertRaisesRegex(a.Blocked, '제한 시간'):
+                a.execute(self.root, 'key', {'role': 'coder', 'number': 9}, self.root, state)
+        stop.assert_called_once_with(process)
+        awake.terminate.assert_called_once()
+
+    def test_scan_failure_after_auth_is_also_deduplicated(self):
+        with patch.object(a, 'on_ac_power', return_value=True), patch.object(a, 'prerequisites'), \
+                patch.object(a, 'candidates', side_effect=RuntimeError('network')):
+            a.once(self.root)
+            a.once(self.root)
+        self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 1)
+
+    def test_install_requires_verified_mail_before_changing_service(self):
+        with patch.object(a, 'prerequisites'), patch.object(a, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'mail-test'):
+                a.install(self.root)
+        run.assert_not_called()
+
+    def test_reviewer_findings_stop_before_merge_and_queue_notice(self):
+        record = task()
+        with patch.object(a, 'on_ac_power', return_value=True), patch.object(a, 'prerequisites'), \
+                patch.object(a, 'candidates', return_value=iter([('review', record)])), \
+                patch.object(a, 'prepare', return_value=self.root), patch.object(a, 'verify_result', return_value={}), \
+                patch.object(a, 'execute', return_value=({'outcome':'done', 'verdict':'changes_requested',
+                     'merge_title':'', 'report':'private finding'}, 'logs')), patch.object(a, 'finalize') as finalize:
+            a.once(self.root)
+        finalize.assert_not_called()
+        self.assertEqual(a.load_state(self.root)['review']['reason'], 'review')
+        self.assertNotIn('private finding', (self.root / 'notifications.json').read_text())
+
+    def test_service_failure_creates_single_pending_mail(self):
+        with patch.object(a, 'on_ac_power', return_value=True), patch.object(a, 'prerequisites', side_effect=RuntimeError('secret')):
+            a.once(self.root)
+            a.once(self.root)
+        box = json.loads((self.root / 'notifications.json').read_text())
+        self.assertEqual(len(box), 1)
+        self.assertNotIn('secret', json.dumps(box))
+
+
+class CleanupGitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.repo = self.root / 'repository'
+        self.repo.mkdir()
+        self.git('init', '-q', '-b', 'main')
+        self.git('config', 'user.name', 'Test')
+        self.git('config', 'user.email', 'test@example.com')
+        self.git('remote', 'add', 'origin', f'https://github.com/{a.REPO}.git')
+        (self.repo / '.gitignore').write_text('private/\n.venv/\n')
+        self.git('add', '.gitignore')
+        self.git('commit', '-qm', 'initial')
+        self.head = self.git('rev-parse', 'HEAD')
+        self.path = self.root / 'worktrees' / 'issue-9'
+        self.git('worktree', 'add', '-b', 'codex/issue-9-local-agent', str(self.path))
+        self.state = {'coder': dict(role='coder', number=9, pr=10, status='done', head=self.head, worktree=str(self.path))}
+        self.task = task()
+        self.task['head'] = self.head
+        self.pull = pr(True)
+        self.pull['head']['sha'] = self.head
+        self.remote = ''
+        self.pushes = []
+        self.busy = False
+
+    def git(self, *args):
+        return subprocess.run(['git', *args], cwd=self.repo, text=True, capture_output=True, check=True).stdout.strip()
+
+    def invoke(self):
+        real_run = a.run
+        def run(*args, **kwargs):
+            if args[:2] == ('git', 'ls-remote'):
+                return self.remote
+            if args[:2] == ('git', 'push'):
+                self.pushes.append(args)
+                self.remote = ''
+                return ''
+            return real_run(*args, **kwargs)
+        real_subprocess = subprocess.run
+        def sub(args, **kwargs):
+            if args[0] == '/usr/sbin/lsof':
+                return MagicMock(returncode=0 if self.busy else 1, stdout='42' if self.busy else '', stderr='')
+            return real_subprocess(args, **kwargs)
+        with patch.object(a, 'api', return_value=self.pull), patch.object(a, 'pages', return_value=[]), \
+                patch.object(a, 'run', side_effect=run), patch.object(a.subprocess, 'run', side_effect=sub):
+            a.cleanup(self.root, self.task, self.state)
+
+    def test_clean_worktree_removed_main_preserved_and_repeat_is_safe(self):
+        self.invoke()
+        self.assertFalse(self.path.exists())
+        self.assertTrue((self.repo / '.gitignore').exists())
+        self.assertEqual(self.git('branch', '--show-current'), 'main')
+        self.assertEqual(self.git('for-each-ref', '--format=%(objectname)', 'refs/heads/codex/issue-9-local-agent'), '')
+        self.invoke()
+
+    def test_ignored_business_data_is_preserved(self):
+        data = self.path / 'private' / 'real.xlsx'
+        data.parent.mkdir()
+        data.write_bytes(b'local only')
+        with self.assertRaises(a.Blocked):
+            self.invoke()
+        self.assertEqual(data.read_bytes(), b'local only')
+        self.assertTrue(self.git('rev-parse', 'codex/issue-9-local-agent'))
+
+    def test_dirty_or_new_commit_is_preserved(self):
+        (self.path / 'work.txt').write_text('new')
+        with self.assertRaises(a.Blocked):
+            self.invoke()
+        subprocess.run(['git', '-C', str(self.path), 'add', 'work.txt'], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(self.path), 'commit', '-qm', 'new'], check=True, capture_output=True)
+        with self.assertRaises(a.Blocked):
+            self.invoke()
+        self.assertTrue(self.path.exists())
+
+    def test_remote_new_commit_preserves_all_local_files(self):
+        self.remote = f'{"d" * 40}\trefs/heads/codex/issue-9-local-agent'
+        with self.assertRaises(a.Blocked):
+            self.invoke()
+        self.assertTrue(self.path.exists())
+        self.assertEqual(self.pushes, [])
+
+    def test_remote_deletion_uses_exact_sha_lease(self):
+        self.remote = f'{self.head}\trefs/heads/codex/issue-9-local-agent'
+        self.invoke()
+        self.assertEqual(len(self.pushes), 1)
+        self.assertIn(f'--force-with-lease=refs/heads/codex/issue-9-local-agent:{self.head}', self.pushes[0])
+        self.assertFalse(self.path.exists())
+
+    def test_open_files_or_locked_worktree_prevent_deletion(self):
+        self.busy = True
+        with self.assertRaises(a.Blocked):
+            self.invoke()
+        self.busy = False
+        self.git('worktree', 'lock', str(self.path))
+        with self.assertRaises(a.Blocked):
+            self.invoke()
+        self.assertTrue(self.path.exists())
+
+    def test_main_path_cannot_be_deleted_even_if_record_points_to_it(self):
+        self.state['coder']['worktree'] = str(self.repo)
+        with self.assertRaises(a.Blocked):
+            self.invoke()
+        self.assertTrue(self.repo.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

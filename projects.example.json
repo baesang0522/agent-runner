@@ -1,0 +1,23 @@
+{
+  "mail_root": "/absolute/path/to/agent-runner/.local",
+  "projects": {
+    "service": {
+      "repo": "example/service",
+      "actor": "example",
+      "base_branch": "trunk",
+      "local_path": "/absolute/path/to/service",
+      "state_dir": "/absolute/path/to/agent-runner/.local/projects/service",
+      "required_checks": [
+        {
+          "name": "Unit tests",
+          "app_id": 15368
+        }
+      ],
+      "merge_method": "squash",
+      "auto_merge": true,
+      "tools": [],
+      "setup_commands": [],
+      "test_commands": []
+    }
+  }
+}

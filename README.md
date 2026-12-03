@@ -1,0 +1,100 @@
+# 공통 로컬 Agent 실행기
+
+여러 GitHub 프로젝트를 하나의 Mac 실행기로 처리한다. 프로젝트마다 실행기를 복사하지 않고 `projects.json`에 설정만 등록한다. Python 표준 라이브러리만 사용하며, 실행기 자체 테스트에는 대상 앱의 Python·Node 의존성이 필요 없다.
+
+## 구성과 작업 흐름
+
+- `runner.py`: 프로젝트 등록, 서비스 설치·중지, 상태 조회와 순환 실행.
+- `agent.py`: 프로젝트 하나의 Issue 선택 → Coder → Reviewer → 조건부 병합 → 정리 및 중단 메일.
+- `projects.json`: 실제 저장소·승인 계정·기준 브랜치·CI·작업 경로·프로젝트 명령. Git에서 제외한다.
+- `.local/settings.json`: 공통 메일 주소·키체인 항목 이름·제한 시간·연결 확인 기록. Git에서 제외한다.
+- `tests/`: 실행기 자체 테스트. 대상 프로젝트의 앱 테스트와 분리한다.
+
+```text
+공통 서비스 (60초마다 다음 프로젝트 확인)
+  ├─ 프로젝트 A 설정 → 별도 프로세스 → A 전용 상태·브랜치·Worktree
+  └─ 프로젝트 B 설정 → 별도 프로세스 → B 전용 상태·브랜치·Worktree
+
+각 프로젝트: 소유자 라벨 → Coder 구현·프로젝트 테스트·PR → 별도 Reviewer
+             → 판정·최신 SHA·필수 CI·보호 규칙 확인 → 병합 → 안전한 정리
+             → 중단 시 공통 발신 설정으로 메일, 해당 프로젝트에 재시도 기록
+```
+
+서비스는 한 번에 하나의 프로젝트를 처리한다. 등록 프로젝트가 N개면 작업이 없을 때 각각 약 N분마다 확인하고, 긴 작업이 실행 중이면 다음 프로젝트는 그 후 처리한다. 한 프로젝트의 예외로 다른 프로젝트를 영구적으로 건너뛰지 않도록 확인 순서는 다음 대상으로 먼저 기록한다. 각 작업은 별도 프로세스에서 설정을 읽어 저장소·Issue 번호·상태가 섞이지 않는다.
+
+`agent:implement`는 구현·테스트·PR과 이어지는 독립 리뷰·조건부 병합 요청이다. 기존 PR은 승인 계정이 `agent:review`를 붙이면 된다. `auto_merge: false`인 프로젝트는 독립 검토까지만 한다. 등록된 승인 계정의 마지막 라벨 이벤트를 확인하며 GitHub 조직 이름을 사용자 계정으로 간주하지 않는다.
+
+Coder·Reviewer는 사용자 공통 스킬과 **대상 프로젝트의 AGENTS.md**를 따른다. 프로젝트별 `setup_commands`, `test_commands`가 있으면 사용하고 비어 있으면 해당 프로젝트 문서를 확인한다. 특정 언어·백엔드·프론트엔드 테스트를 공통 코드에서 강제하지 않는다. `tools`에는 그 프로젝트에서 필요한 추가 명령을 적는다.
+
+## 현재 Mac에서 사용
+
+실행 코드 위치는 `~/Desktop/workspace/agent-runner`다. Excel Harness는 `excel-harness`라는 프로젝트로 등록한다. 기존 실행 기록·clone·Worktree는 Git 연결을 보존하기 위해 기존 경로를 재사용한다. 신규 프로젝트는 기본적으로 `.local/projects/<ID>/`를 사용한다. 공통 코드에는 해당 저장소 이름이 들어 있지 않다.
+
+```sh
+cd "$HOME/Desktop/workspace/agent-runner"
+python3 runner.py status
+python3 runner.py --project excel-harness check
+python3 runner.py --project excel-harness pending
+python3 runner.py --project excel-harness status
+python3 runner.py --project excel-harness retry '<작업 키>'
+```
+
+`pending`은 처리 후보만 조회하며 Agent를 실행하지 않는다. 기존 Reviewer의 단순 `done` 기록은 병합 승인으로 재해석하지 않는다. 새 커밋 또는 새로운 소유자 리뷰 라벨에 따른 독립 검토가 필요하다.
+
+새 프로젝트를 등록할 때는 아래처럼 저장소·로컬 경로만 지정한다.
+
+```sh
+python3 runner.py register --repo example/service --path '/absolute/path/to/service' --id service
+```
+
+등록은 로컬 origin을 대조하고 GitHub에서 기본 브랜치·현재 승인 계정·필수 CI 이름을 가져온다. 기존 clone을 복사하지 않고 전용 clone을 준비한다. 등록 후 필요한 준비·테스트 명령과 병합 방식을 설정에 적을 수 있다. 저장소나 작업 상태 경로가 겹치면 등록을 거부한다. 이미 등록된 프로젝트는 중복 생성하지 않는다.
+
+현재 자동 병합 검증은 GitHub Actions와 일반 브랜치 보호 규칙을 대상으로 한다. 필수 Actions 검사와 관리자에게도 적용되는 보호 규칙, 최신 기준 브랜치 요구가 있어야 병합한다. CI 미구축·검사 없음·확인 불가는 병합을 중단한다. 다른 CI 제공자나 별도의 merge queue 운영은 지원한다고 가정하지 않는다.
+
+## 처음 설치할 때
+
+macOS, Python 3.12 이상, GitHub CLI, Codex CLI와 사용자 공통 스킬이 필요하다. `gh`는 승인 계정으로, Codex는 ChatGPT 계정으로 로그인한다. Gmail 앱 비밀번호를 키체인 접근의 로그인 키체인에 등록한다. 기본 항목 이름은 `LocalAgentRunner.smtp`, 계정은 발신 Gmail 주소다. 기존 설치에서 가져온 설정은 기존 키체인 항목 이름을 그대로 사용한다. 암호는 코드·설정·명령 인수·환경 변수에 저장하지 않는다.
+
+```sh
+python3 runner.py configure-mail --sender 'sender@gmail.com' --recipient 'recipient@example.com'
+python3 runner.py mail-test
+python3 runner.py register --repo example/service --path '/absolute/path/to/service' --id service
+python3 runner.py install
+```
+
+`mail-test`는 테스트 메일 한 통을 실제 발송한다. 최초 키체인 접근은 해당 항목·요청 프로그램을 확인하고 허용해야 한다. SMTP 접수 확인과 실제 수신 확인은 별도다. 키체인 도구가 복사된 줄바꿈 때문에 암호를 16진수로 반환하는 경우도 처리한다. 주소를 바꾸면 연결 테스트를 다시 해야 한다.
+
+`install`은 `com.local-agent-runner` 서비스를 등록하며 이 폴더의 `runner.py`를 직접 실행한다. 소스 폴더를 이동·삭제하면 서비스도 실행할 수 없으므로 경로를 바꿀 때 재설치한다. 동일 서비스는 다시 설치해 갱신할 수 있으며 실행 잠금을 보유한 작업이 있으면 중단한다.
+
+```sh
+python3 runner.py stop
+launchctl print gui/$(id -u)/com.local-agent-runner
+tail -n 30 .local/service.log
+tail -n 30 .local/service-error.log
+```
+
+`stop`은 다음 로그인에도 자동 실행하지 않도록 비활성화하며 작업 파일을 보존한다. 다시 실행하려면 `install`을 사용한다. 이전 프로젝트 전용 서비스는 중지한 뒤 공통 서비스로 전환해야 한다. 두 서비스를 함께 등록해 두지 않는다.
+
+## 중단·재개·정리 기준
+
+Mac 로그인·인터넷·전원 연결이 필요하며 데스크탑 앱 창은 필요 없다. 작업 중 잠자기를 방지한다. 전원이 빠지거나 기본 60분 작업 시간이 지나면 중단하며 파일을 보존한다. 제한 시간은 공통 메일 설정 또는 프로젝트의 `task_timeout_seconds`로 조정한다. Mac이 꺼져 있거나 잠든 동안 즉시 알림을 보낼 수는 없다.
+
+독립 Reviewer의 `clear` 판정과 검증한 head/base가 현재 PR과 일치해야 한다. 필수·전체 CI의 성공, Actions 실행의 PR·SHA, 충돌·미해결 리뷰·변경 요청·보호 규칙을 재확인한다. 병합 방식은 프로젝트의 `merge_method`를 따른다. GitHub Approve를 자체 필수 조건으로 삼거나 관리자 권한으로 우회하지 않는다.
+
+`MERGED`와 병합 커밋을 먼저 기록하고 그 다음 정리한다. 응답 유실 후 재시도해도 이미 병합됐다면 정리만 수행한다. Coder·Reviewer 인계 기록과 일치하는 전용 Worktree·브랜치만 정리한다. 원본 프로젝트, 다른 PR의 브랜치, 후속 커밋, 살아 있는 프로세스·열린 파일·잠긴 Worktree는 보존한다.
+
+미커밋·미추적·무시된 파일이 있으면 정리를 보류한다. `.gitignore`는 삭제 보호가 아니다. 재생성 가능한 캐시라도 실행기가 용도를 입증하지 못하면 자동 삭제하지 않는다. 프로젝트 설정에서 가능한 한 의존성·캐시를 Worktree 밖에 두고, 정리 중단 시 사용자가 보존할 파일을 확인한 뒤 재시도한다. 원격 브랜치는 확인한 SHA에 대한 lease, 로컬 참조는 예상 SHA와의 비교를 사용해 삭제한다.
+
+중단 메일에는 저장소·단계·안전한 원인 설명·병합 여부·Issue/PR 링크·재개 방법을 넣는다. 원문 로그·업무 데이터·비밀번호는 넣지 않는다. 상세 원인은 프로젝트 `state.json`의 `report`, `error`, `report_dir`에서 확인한다.
+
+메일 대기열은 먼저 저장하고 같은 사건은 중복 생성하지 않는다. 전송 실패는 1분부터 최대 1시간 간격으로 재시도한다. SMTP 접수 직후 응답 유실·프로세스 종료가 발생하면 같은 Message-ID로 중복 전송될 수 있다. 전송된 메일은 중단 발생 시점의 기록이므로 이후 재개했다면 현재 상태를 확인한다.
+
+`blocked`는 원인 해결과 명시적 `retry`가 필요하다. `merge_commit`이 있으면 병합은 확인된 상태이고, `cleanup=done`이면 정리도 완료됐다. `retry_pending`은 병합 시도 기록을 보존한 재개 대기다. 이전 실행의 프로세스 그룹이 살아 있으면 새 실행으로 덮어쓰지 않는다. 자동 리뷰 수정 반복은 하지 않는다.
+
+## 실행기 자체 검증
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+```
+
+메일·GitHub는 모의하고, 삭제 검증은 임시 Git 저장소에서 수행한다. 실제 메일 수신, 서비스 등록·대기, 실제 PR의 병합·정리는 별도 운영 검증이다. 이 테스트를 위해 Excel Harness의 앱 테스트를 돌릴 필요는 없다.
