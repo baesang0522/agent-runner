@@ -51,6 +51,41 @@ python3 runner.py register --repo example/service --path '/absolute/path/to/serv
 
 현재 자동 병합 검증은 GitHub Actions와 일반 브랜치 보호 규칙을 대상으로 한다. 필수 Actions 검사와 관리자에게도 적용되는 보호 규칙, 최신 기준 브랜치 요구가 있어야 병합한다. CI 미구축·검사 없음·확인 불가는 병합을 중단한다. 다른 CI 제공자나 별도의 merge queue 운영은 지원한다고 가정하지 않는다.
 
+## 작업별 시간 기록과 조회
+
+작업을 실행할 때마다 프로젝트 `state_dir`의 `metrics/<실행ID>.json`에 시간을 자동 기록한다. Coder·Reviewer·재개는 각각 새 실행 ID를 사용하며, 재시도나 Worktree 정리로 이전 시간 파일을 삭제하지 않는다. 별도 설정이나 DB는 필요 없다. 실제 기록은 Git에 올리지 않고 프로젝트 상태 폴더와 함께 보존한다.
+
+```sh
+python3 runner.py status --timings
+python3 runner.py --project excel-harness status --timings
+python3 runner.py --project excel-harness status --timings '<작업 키>'
+```
+
+`--timings`는 현재 상태에 남아 있는 각 작업의 마지막 실행, 단계별 시간, 중단 사유와 JSON 경로를 읽어서 보여준다. 실행 중에도 조회할 수 있으며 GitHub·메일 호출이나 상태 변경은 하지 않는다. 옵션 없는 `status`는 기존 JSON 출력을 유지한다. 전체 이력의 통계는 제공하지 않으며, 필요할 때 `metrics/`의 파일을 분석한다.
+
+| 단계 이름 | 측정 범위 |
+| --- | --- |
+| `prepare` | 저장소 갱신·Worktree 준비 |
+| `coder` / `reviewer` | Agent 실행과 결과 파일 해석. 내부 모델·도구·테스트 시간은 합산 |
+| `verify` | 실제 Git·PR과 실행 결과 대조. 병합 전에 다시 검증하면 별도 항목으로 기록 |
+| `merge_status` | 병합 여부 조회·확인. 이미 병합된 작업의 재개에서도 실행 |
+| `ci` | CI 조회·판정. GitHub CI 자체 실행 시간이나 중단 후 대기 시간이 아님 |
+| `merge` | 보호 규칙·최신 SHA 등 최종 검사부터 병합 확인까지 |
+| `cleanup` | 안전 검사·Worktree 및 브랜치 정리 |
+
+JSON 형식 버전은 `schema_version: 1`이며 아래 필드를 저장한다.
+
+- 식별: `run_id`, `repo`, `task_key`, `role`, `issue`, `pr`, `head`, `base`. 저장소·Issue/PR로 작업을 연결하고 `run_id`로 실행 시도를 구분한다. `revision`은 저장 시도마다 증가하며 조회 시 상태 사본과 파일 중 최신 기록을 선택하는 데 사용한다. 실행 도중 아직 확인되지 않은 PR·SHA는 `null`일 수 있다.
+- 실행 결과: `started_at`, `finished_at`, `duration_seconds`, `status`, `reason`, `runner_pid`.
+- 단계: `stages` 배열의 `name`, `started_at`, `finished_at`, `duration_seconds`, `status`. 같은 단계가 반복되면 각각 기록한다.
+- 대기 분석 기준: `authorized_at`은 승인 라벨 이벤트 시각, `handoff_at`은 같은 head의 Coder 완료 시각이다. 알 수 없으면 `null`이다. 재시도에도 기준 시각이 남을 수 있으므로 실행마다 최초 대기를 중복 합산하지 않는다. 중단 후 대기는 같은 작업의 이전 종료와 다음 시작을 연결해 분석한다.
+
+단계 시작·종료 때 임시 파일을 교체하는 방식으로 저장하고, 종료 후 기록은 보존한다. 원문 로그·보고서·프롬프트·메일 주소는 포함하지 않는다. 저장 실패는 경고와 현재 상태의 `write_error`로 표시하며 병합·정리 결과 저장을 방해하지 않는다. 조회 시 파일을 읽을 수 없으면 현재 상태의 마지막 측정 사본을 사용하고 불완전한 기록임을 표시한다.
+
+시각은 UTC, 완료된 소요 시간은 단조 시계 기준 초 단위다. 전체 실행 시간에는 단계 사이의 상태 저장·중단 처리 등도 포함되므로 단계별 합계와 정확히 같지는 않다. 실행 중 조회의 경과 시간은 현재 시각 기준 추정치다. 강제 종료 후 복구 시 종료 시각과 소요 시간을 추측하지 않고 `null`로 유지하며, 감지 시각을 `interrupted_at`에 기록한다. 완료된 단계 시간은 보존한다. 실행 프로세스가 확인되지 않으면 조회에서도 진행 시간을 추정하지 않는다.
+
+측정 도입 전 기록은 `미측정`이며 과거 시간을 소급 생성하지 않는다. 최초 승인부터 실행까지는 다른 작업·전원·Mac 종료 등의 대기가 섞일 수 있다. 이 기록만으로 모델·테스트·CI 자체의 병목 원인을 확정하지 않는다.
+
 ## 처음 설치할 때
 
 macOS, Python 3.12 이상, GitHub CLI, Codex CLI와 사용자 공통 스킬이 필요하다. `gh`는 승인 계정으로, Codex는 ChatGPT 계정으로 로그인한다. Gmail 앱 비밀번호를 키체인 접근의 로그인 키체인에 등록한다. 기본 항목 이름은 `LocalAgentRunner.smtp`, 계정은 발신 Gmail 주소다. 기존 설치에서 가져온 설정은 기존 키체인 항목 이름을 그대로 사용한다. 암호는 코드·설정·명령 인수·환경 변수에 저장하지 않는다.
