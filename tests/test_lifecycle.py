@@ -328,6 +328,27 @@ class CleanupGitTests(unittest.TestCase):
         self.assertEqual(self.git('for-each-ref', '--format=%(objectname)', 'refs/heads/codex/issue-9-local-agent'), '')
         self.invoke()
 
+    def test_rework_handoff_keeps_history_and_cleans_only_verified_successor(self):
+        old = dict(self.state['coder'])
+        subprocess.run(['git', '-C', str(self.path), 'commit', '--allow-empty', '-qm', 'base update'],
+                       check=True, capture_output=True)
+        head = self.git('rev-parse', 'codex/issue-9-local-agent')
+        self.state['rework'] = dict(old, rework=True, source_key='coder', previous_head=old['head'], head=head)
+        self.state['coder']['superseded_by'] = 'rework'
+        self.task['head'] = self.pull['head']['sha'] = head
+        self.invoke()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.state['coder']['head'], old['head'])
+        self.invoke()
+
+    def test_unverified_rework_successor_cannot_bypass_cleanup_checks(self):
+        old = self.state['coder']
+        self.state['rework'] = dict(old, rework=True, source_key='coder', previous_head=old['head'], status='blocked')
+        old['superseded_by'] = 'rework'
+        with self.assertRaises(failures.Blocked):
+            self.invoke()
+        self.assertTrue(self.path.exists())
+
     def test_ignored_business_data_is_preserved(self):
         data = self.path / 'private' / 'real.xlsx'
         data.parent.mkdir()

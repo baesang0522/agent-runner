@@ -75,7 +75,7 @@ def once(root):
                 print('승인된 새 작업 없음: 대기', flush=True)
                 return
             key, task = pending
-            resume = task.get('status') == 'retry_pending'
+            resume = task.get('status') == 'retry_pending' and not task.get('rework')
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
@@ -118,6 +118,12 @@ def once(root):
                         record.update(status='done', stage='review', review_only=True)
                 else:
                     record['status'] = 'done'
+                    if task.get('rework'):
+                        with storage.locked(root, wait=True):
+                            latest = storage.load_state(root)
+                            latest[task['source_key']]['superseded_by'] = key
+                            latest[key] = record
+                            storage.save(root / 'state.json', latest)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
             reason = getattr(exc, 'code', None)
             if reason not in failures.REASONS:
@@ -145,11 +151,15 @@ def retry(root, key):
         record = state[key]
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
+        if record.get('rework') and record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
+            raise failures.Blocked('rework_limit')
         timings.interrupt_timing(root, record)
         history = root / 'history'
         history.mkdir(exist_ok=True)
         storage.save(history / f'{key}-{time.time_ns()}.json', record)
-        if record.get('role') == 'reviewer' and (record.get('review_verified') or record.get('merge_attempted')):
+        if record.get('rework'):
+            record.update(status='retry_pending', rework_attempt=record['rework_attempt'] + 1)
+        elif record.get('role') == 'reviewer' and (record.get('review_verified') or record.get('merge_attempted')):
             record.update(status='retry_pending', started_at=storage.stamp())
         else:
             state.pop(key)

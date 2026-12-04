@@ -147,7 +147,7 @@ class LocalAgentTests(unittest.TestCase):
         task = {'role': 'coder', 'number': 9}
         with patch.object(github, 'pages', return_value=[pull()]), \
                 patch.object(system, 'run', side_effect=['codex/issue-9-local-agent', '', 'a' * 40]):
-            self.assertEqual(verification.verify_result(task, self.root), {'pr': 10, 'head': 'a' * 40})
+            self.assertEqual(verification.verify_result(task, self.root), {'pr': 10, 'head': 'a' * 40, 'base': 'b' * 40})
         with patch.object(github, 'pages', return_value=[pull()]), \
                 patch.object(system, 'run', side_effect=['codex/issue-9-local-agent', '', 'c' * 40]):
             with self.assertRaisesRegex(RuntimeError, '원격 HEAD'):

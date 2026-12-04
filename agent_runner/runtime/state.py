@@ -68,7 +68,7 @@ def save_task(root, key, record):
 
 def task_resources(task, state):
     if task['role'] == 'coder':
-        return [f'issue-{task["number"]}']
+        return ([f'pr-{task["pr"]}'] if task.get('pr') else []) + [f'issue-{task["number"]}']
     issues = {r['number'] for r in state.values()
               if r.get('role') == 'coder' and r.get('pr') == task['number']}
     if task.get('issue'):

@@ -40,7 +40,7 @@ mail.send_mail = lambda *args: (_ for _ in ()).throw(AssertionError('mail forbid
 selection.candidates = lambda state: ((k, t) for k, t in json.loads((root / 'jobs.json').read_text()).items()
                               if k not in state)
 repository.prepare = lambda root, task: root / 'worktrees' / str(task['number'])
-verification.verify_result = lambda task, path: {'pr': task['number'] + 100} if task['role'] == 'coder' else {}
+verification.verify_result = lambda task, path: {'pr': task.get('pr', task['number'] + 100)} if task['role'] == 'coder' else {}
 def execute(root, key, task, path, state, slot=None):
     state[key]['report_dir'] = str(root / key)
     storage.save_task(root, key, state[key])
@@ -182,6 +182,21 @@ class ParallelTests(unittest.TestCase):
         child.wait(timeout=5)
         with storage.worker_slot(self.project), storage.worker_slot(self.project):
             pass
+
+    def test_rework_excludes_same_pr_review_and_same_issue_coder(self):
+        self.jobs({'rework': dict(role='coder', number=1, pr=10, rework=True, source_key='coder')})
+        storage.save(self.project / 'state.json', {'coder': dict(role='coder', number=1, pr=10, status='done')})
+        first = self.start()
+        self.started('rework')
+        self.jobs({'review': dict(role='reviewer', number=10, head='new', base='base'),
+                   'same-issue': dict(role='coder', number=1),
+                   'independent': dict(role='coder', number=2)})
+        second = self.start()
+        self.started('independent')
+        self.assertEqual(set(storage.load_state(self.project)), {'coder', 'rework', 'independent'})
+        self.finish('independent', second)
+        self.finish('rework', first)
+        self.assertEqual(storage.load_state(self.project)['coder']['superseded_by'], 'rework')
 
     def test_orphan_process_record_reserves_slot_even_after_fd_closed(self):
         (self.common / 'workers' / '0').mkdir(parents=True)
