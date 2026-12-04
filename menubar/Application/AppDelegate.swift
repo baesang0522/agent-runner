@@ -62,11 +62,12 @@ import Combine
         if let button = statusItem.button { runnerIcon = RunnerStatusIcon(button: button) }
         iconSubscription = Publishers.CombineLatest(store.$snapshot, store.$refreshError).sink { [weak self] snapshot, error in
             let running = snapshot?.tasks.filter { $0.status == "running" }.count ?? 0
-            let attention = error != nil || snapshot?.service == "unavailable" || snapshot?.service == "unknown"
-                || snapshot?.tasks.contains(where: { $0.needsAttention }) == true
+            let attention = snapshot?.tasks.contains(where: { $0.needsAttention }) == true
+            let notice = error != nil || snapshot?.service == "unavailable" || snapshot?.service == "unknown"
+                || snapshot?.tasks.contains(where: { $0.isServiceNotice }) == true
                 || snapshot?.projects.contains(where: { $0.error != nil }) == true
             self?.runnerIcon?.update(running: running, capacity: snapshot?.capacity ?? 2, needsAttention: attention,
-                                    summary: attention ? "확인 필요" : snapshot == nil ? "상태 확인 중" : running == 0 ? "대기 중" : "작업 중")
+                                    summary: attention ? "확인 필요" : notice ? "실행기 안내" : snapshot == nil ? "상태 확인 중" : running == 0 ? "대기 중" : "작업 중")
         }
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)

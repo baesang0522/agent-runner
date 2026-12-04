@@ -62,11 +62,16 @@ def once(root):
                     pending = key, task
                     break
             except Exception as exc:
-                record = state.setdefault('_service', {'status': 'blocked', 'started_at': storage.stamp(),
-                                                       'stage': 'scan', 'reason': 'service'})
-                record['error'] = str(exc)
+                network = isinstance(exc, failures.GitHubConnectionError)
+                status = 'network_wait' if network else 'blocked'
+                record = state.setdefault('_service', {})
+                if record.get('status') != status:
+                    record['started_at'] = storage.stamp()
+                record.update(status=status, stage='scan', reason='network' if network else 'service',
+                              error=str(exc))
                 storage.save(root / 'state.json', state)
-                mail.notice(root, '_service', record)
+                if not network:
+                    mail.notice(root, '_service', record)
                 mail.flush_mail(root)
                 return
             state.pop('_service', None)

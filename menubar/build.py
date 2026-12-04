@@ -45,6 +45,13 @@ def main():
                         str(source.parent / 'tests/check_runner_icon.swift'),
                         '-o', str(icon_check)], check=True)
         subprocess.run([str(icon_check)], check=True)
+        status_check = Path(temporary) / 'check-job-status'
+        subprocess.run(['xcrun', 'swiftc', '-swift-version', '5',
+                        '-module-cache-path', str(Path(temporary) / 'ModuleCache'),
+                        str(source / 'Backend/Models.swift'), str(source / 'Features/Jobs/Formatting.swift'),
+                        str(source.parent / 'tests/check_job_status.swift'),
+                        '-o', str(status_check)], check=True)
+        subprocess.run([str(status_check)], check=True)
         subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-O',
                         '-target', f'{os.uname().machine}-apple-macosx13.0',
                         '-module-cache-path', str(Path(temporary) / 'ModuleCache'),

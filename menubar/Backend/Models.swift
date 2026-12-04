@@ -23,7 +23,8 @@ struct Job: Decodable, Identifiable, Sendable {
     let timingWarning: Bool
     let stages: [Stage]
     var title: String { "\(role == "coder" ? "Issue" : role == "reviewer" ? "PR" : "실행기")\(number.map { " #\($0)" } ?? "")" }
-    var needsAttention: Bool { !["running", "done", "retry_pending"].contains(status) }
+    var isServiceNotice: Bool { role == "service" }
+    var needsAttention: Bool { !isServiceNotice && !["running", "done", "retry_pending"].contains(status) }
 }
 struct Project: Decodable, Identifiable, Sendable {
     let id: String

@@ -2,6 +2,7 @@
 
 
 REASONS = {
+    'network': 'GitHub 연결 대기 중입니다. 다음 확인 주기에 자동으로 다시 시도합니다.',
     'service': '도구·인증·GitHub 연결 사전 점검에 실패했습니다.',
     'interrupted': '이전 실행이 결과를 남기기 전에 종료됐습니다.',
     'active_process': '이전 작업 프로세스가 남아 있어 중복 실행을 막았습니다.',
@@ -21,6 +22,10 @@ REASONS = {
     'cleanup': '병합은 확인했지만 파일·브랜치 보존 조건 또는 사용 여부 때문에 정리를 중단했습니다.',
     'operation': '현재 단계의 명령 또는 결과 확인에 실패했습니다. 로컬 기록을 확인하세요.',
 }
+
+
+class GitHubConnectionError(RuntimeError):
+    pass
 
 
 class Blocked(RuntimeError):

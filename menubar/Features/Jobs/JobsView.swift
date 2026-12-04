@@ -14,7 +14,7 @@ struct JobsView: View {
                 }.frame(width: 240)
             }
             Text("각 Issue·PR의 마지막 실행 기록을 보여줘.").foregroundStyle(.secondary)
-            if let error = store.refreshError { Text(error).foregroundStyle(.orange) }
+            if let error = store.refreshError { Text(error).foregroundStyle(.primary) }
             List(store.jobs.filter { store.selectedProject.isEmpty || $0.project == store.selectedProject }) { job in
                 Button { app.showDetail(job) } label: { JobRow(job: job) }.buttonStyle(.plain)
             }.listStyle(.plain)

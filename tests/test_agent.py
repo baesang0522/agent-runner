@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 from agent_runner.execution import codex, prompts, worker
 from agent_runner.github import client as github, repository, selection, verification
 from agent_runner.projects import context
-from agent_runner.runtime import state as storage, system
+from agent_runner.runtime import errors as failures, state as storage, system
 
 
 def pull(head='a' * 40, base='b' * 40):
@@ -89,6 +89,80 @@ class LocalAgentTests(unittest.TestCase):
         auth.assert_not_called()
         prepare.assert_not_called()
         self.assertFalse((self.root / 'state.json').exists())
+
+    def test_only_github_transport_errors_are_classified_as_connection_failures(self):
+        for detail in ('dial tcp 192.0.2.1:443: connect: no route to host',
+                       'dial tcp: lookup api.example.test: no such host',
+                       'net/http: TLS handshake timeout', 'read tcp: connection reset by peer'):
+            result = subprocess.CompletedProcess([], 1, '', f'Get "https://api.example.test/user": {detail}')
+            with self.subTest(detail=detail), patch.object(system.subprocess, 'run', return_value=result):
+                with self.assertRaises(failures.GitHubConnectionError):
+                    github.api('user')
+                with self.assertRaises(failures.GitHubConnectionError):
+                    github.pages('issues')
+                with self.assertRaises(RuntimeError) as error:
+                    system.run('git', 'fetch')
+                self.assertNotIsInstance(error.exception, failures.GitHubConnectionError)
+        for detail in ('gh: Bad credentials (HTTP 401)', 'gh: Forbidden (HTTP 403)',
+                       'gh: timeout (HTTP 500)', 'Get "https://api.example.test/user": x509: certificate expired'):
+            result = subprocess.CompletedProcess([], 1, '', detail)
+            with self.subTest(detail=detail), patch.object(system.subprocess, 'run', return_value=result):
+                with self.assertRaises(RuntimeError) as error:
+                    github.api('user')
+                self.assertNotIsInstance(error.exception, failures.GitHubConnectionError)
+        with patch.object(system.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['gh', 'api'], 120)):
+            with self.assertRaises(failures.GitHubConnectionError):
+                github.api('user')
+            with self.assertRaises(subprocess.TimeoutExpired):
+                system.run('codex', 'login', 'status')
+
+    def test_network_scan_waits_without_notice_then_recovers(self):
+        for during_scan in (False, True):
+            with self.subTest(during_scan=during_scan), \
+                    patch.object(system, 'on_ac_power', return_value=True), \
+                    patch.object(repository, 'prerequisites') as prerequisites, \
+                    patch.object(selection, 'candidates', return_value=[]) as candidates, \
+                    patch.object(repository, 'prepare') as prepare, \
+                    patch.object(worker.mail, 'notice') as notice:
+                failing = candidates if during_scan else prerequisites
+                failing.side_effect = failures.GitHubConnectionError('no route to host')
+                worker.once(self.root)
+                first = storage.load_state(self.root)['_service']
+                self.assertEqual((first['status'], first['reason']), ('network_wait', 'network'))
+                worker.once(self.root)
+                self.assertEqual(storage.load_state(self.root)['_service']['started_at'], first['started_at'])
+                notice.assert_not_called()
+                prepare.assert_not_called()
+                failing.side_effect = None
+                worker.once(self.root)
+                self.assertNotIn('_service', storage.load_state(self.root))
+                prepare.assert_not_called()
+                notice.assert_not_called()
+
+    def test_auth_failure_after_network_wait_still_requires_attention(self):
+        storage.save(self.root / 'state.json', {'_service': {
+            'status': 'network_wait', 'stage': 'scan', 'reason': 'network', 'started_at': 'old'}})
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(repository, 'prerequisites', side_effect=RuntimeError('HTTP 401')), \
+                patch.object(worker.mail, 'notice') as notice:
+            worker.once(self.root)
+        record = storage.load_state(self.root)['_service']
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'service'))
+        self.assertNotEqual(record['started_at'], 'old')
+        notice.assert_called_once()
+
+    def test_network_error_after_task_selection_is_still_a_task_failure(self):
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(repository, 'prerequisites'), \
+                patch.object(selection, 'candidates', return_value=[
+                    ('issue-9-1', {'role': 'coder', 'number': 9, 'grant': 1})]), \
+                patch.object(repository, 'prepare', side_effect=failures.GitHubConnectionError('no route to host')), \
+                patch.object(worker.mail, 'notice') as notice:
+            worker.once(self.root)
+        state = storage.load_state(self.root)
+        self.assertEqual(state['issue-9-1']['status'], 'blocked')
+        self.assertNotIn('_service', state)
+        notice.assert_called_once()
 
     def test_lock_prevents_two_runners(self):
         with storage.locked(self.root):

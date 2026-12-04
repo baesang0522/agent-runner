@@ -14,3 +14,10 @@ func statusName(_ status: String) -> String {
     ["running": "실행 중", "done": "완료", "blocked": "확인 필요", "retry_pending": "재시도 대기",
      "interrupted": "프로세스 확인 필요"][status] ?? "상태 확인 필요"
 }
+
+func statusName(_ job: Job) -> String {
+    if job.isServiceNotice {
+        return job.status == "network_wait" ? "연결 대기 · 자동 재시도" : "실행기 안내"
+    }
+    return statusName(job.status)
+}
