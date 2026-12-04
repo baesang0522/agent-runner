@@ -88,6 +88,19 @@ class CommonRunnerTests(unittest.TestCase):
         self.assertIn('two',commands[1])
         self.assertIn(str(self.config),commands[0])
         self.assertEqual(commands[0][-1],'once')
+        self.assertEqual(len(commands), 4)
+
+    def test_single_project_launches_two_workers_before_waiting(self):
+        self.data['projects'].pop('two')
+        child = MagicMock()
+        child.poll.return_value = 0
+        with patch.object(runner.subprocess, 'Popen', return_value=child) as start:
+            def wait():
+                self.assertEqual(start.call_count, 2)
+                return 0
+            child.wait.side_effect = wait
+            self.assertEqual(runner.schedule(self.config, self.data), 0)
+        self.assertTrue(all('one' in call.args[0] for call in start.call_args_list))
 
     def test_overlapping_scheduler_does_not_start_another_worker(self):
         with agent.locked(Path(self.data['mail_root'])):
