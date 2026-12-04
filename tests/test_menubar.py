@@ -8,9 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import agent
+from agent_runner.execution import worker
+from agent_runner.github import client as github
+from agent_runner.metrics import timing as timings
+from agent_runner.projects import configuration as project_config, registration
+from agent_runner.runtime import state as storage, system
 from menubar import bridge
-import runner
 
 
 class MenuBarTests(unittest.TestCase):
@@ -27,8 +30,8 @@ class MenuBarTests(unittest.TestCase):
                         'state_dir': str(self.state), 'required_checks': [{'name': 'Tests', 'app_id': 15368}],
                         'auto_merge': True}
         self.data = {'mail_root': str(self.common), 'projects': {'demo': self.project}}
-        agent.save(self.config, self.data)
-        runner.select(self.data, 'demo')
+        storage.save(self.config, self.data)
+        project_config.select(self.data, 'demo')
 
     def snapshot(self):
         with patch.object(bridge, 'service_status', return_value='ready'):
@@ -42,12 +45,12 @@ class MenuBarTests(unittest.TestCase):
         return folder
 
     def test_live_stage_uses_latest_metric_and_snapshot_does_not_write_or_call_github(self):
-        record = dict(role='coder', number=12, status='running', stage='coder', started_at=agent.stamp())
-        agent.start_timing(self.state, 'key', record)
-        agent.save(self.state / 'state.json', {'key': record})
-        with agent.timed_stage(self.state, record, 'verify'):
+        record = dict(role='coder', number=12, status='running', stage='coder', started_at=storage.stamp())
+        timings.start_timing(self.state, 'key', record)
+        storage.save(self.state / 'state.json', {'key': record})
+        with timings.timed_stage(self.state, record, 'verify'):
             before = {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
-            with patch.object(agent, 'api') as api, patch.object(agent, 'run') as run:
+            with patch.object(github, 'api') as api, patch.object(system, 'run') as run:
                 result = self.snapshot()
             api.assert_not_called()
             run.assert_not_called()
@@ -58,7 +61,7 @@ class MenuBarTests(unittest.TestCase):
             self.assertEqual(job['issue_url'], 'https://github.com/example/project/issues/12')
 
     def test_last_success_replaces_earlier_failure_in_summary(self):
-        agent.save(self.state / 'state.json', {
+        storage.save(self.state / 'state.json', {
             'old': dict(role='reviewer', number=10, status='blocked', started_at='2026-12-01'),
             'new': dict(role='reviewer', number=10, status='done', started_at='2026-12-02'),
             'different': dict(role='coder', number=10, status='blocked', started_at='2026-12-03'),
@@ -69,41 +72,41 @@ class MenuBarTests(unittest.TestCase):
 
     def test_dead_worker_is_not_displayed_as_running_and_does_not_rewrite_state(self):
         record = dict(role='coder', number=1, status='running', worker_pid=123,
-                      started_at=agent.stamp())
-        agent.save(self.state / 'state.json', {'key': record})
-        with patch.object(agent, 'pid_alive', return_value=False):
+                      started_at=storage.stamp())
+        storage.save(self.state / 'state.json', {'key': record})
+        with patch.object(system, 'pid_alive', return_value=False):
             job = self.snapshot()['tasks'][0]
         self.assertEqual(job['status'], 'interrupted')
         self.assertIsNone(job['elapsed_seconds'])
-        self.assertEqual(agent.load_state(self.state)['key'], record)
+        self.assertEqual(storage.load_state(self.state)['key'], record)
 
     def test_retry_request_takes_precedence_over_previous_failed_timing(self):
         record = dict(role='reviewer', number=12, status='running', stage='ci',
-                      started_at=agent.stamp(), review_verified=True)
-        agent.start_timing(self.state, 'key', record)
-        record.update(status='blocked', finished_at=agent.stamp())
-        agent.save_timing(self.state, record)
-        agent.save(self.state / 'state.json', {'key': record})
-        with patch.object(agent, 'pid_alive', return_value=False), redirect_stdout(io.StringIO()):
-            agent.retry(self.state, 'key')
+                      started_at=storage.stamp(), review_verified=True)
+        timings.start_timing(self.state, 'key', record)
+        record.update(status='blocked', finished_at=storage.stamp())
+        timings.save_timing(self.state, record)
+        storage.save(self.state / 'state.json', {'key': record})
+        with patch.object(system, 'pid_alive', return_value=False), redirect_stdout(io.StringIO()):
+            worker.retry(self.state, 'key')
         self.assertEqual(self.snapshot()['tasks'][0]['status'], 'retry_pending')
 
     def test_finished_metric_is_visible_before_final_state_save(self):
-        record = dict(role='coder', number=12, status='running', started_at=agent.stamp())
-        agent.start_timing(self.state, 'key', record)
-        agent.save(self.state / 'state.json', {'key': record})
-        record.update(status='done', finished_at=agent.stamp())
-        agent.save_timing(self.state, record)
-        with patch.object(agent, 'pid_alive', return_value=False):
+        record = dict(role='coder', number=12, status='running', started_at=storage.stamp())
+        timings.start_timing(self.state, 'key', record)
+        storage.save(self.state / 'state.json', {'key': record})
+        record.update(status='done', finished_at=storage.stamp())
+        timings.save_timing(self.state, record)
+        with patch.object(system, 'pid_alive', return_value=False):
             self.assertEqual(self.snapshot()['tasks'][0]['status'], 'done')
 
     def test_corrupt_project_state_does_not_hide_other_projects(self):
         second = self.root / 'second'
         second.mkdir()
         self.data['projects']['second'] = dict(self.project, repo='example/second', state_dir=str(second))
-        agent.save(self.config, self.data)
+        storage.save(self.config, self.data)
         (self.state / 'state.json').write_text('broken JSON')
-        agent.save(second / 'state.json', {'done': dict(role='coder', number=1, status='done')})
+        storage.save(second / 'state.json', {'done': dict(role='coder', number=1, status='done')})
         result = self.snapshot()
         self.assertTrue(result['projects'][0]['error'])
         self.assertEqual(result['tasks'][0]['project'], 'second')
@@ -129,7 +132,7 @@ class MenuBarTests(unittest.TestCase):
     def test_duplicate_project_and_invalid_id_never_register(self):
         folder = self.repository('https://github.com/EXAMPLE/PROJECT.git')
         self.assertEqual(bridge.inspect_project(folder, self.config)['registered_id'], 'demo')
-        with patch.object(runner, 'register') as register:
+        with patch.object(registration, 'register') as register:
             for identifier in ('another', '../escape', ''):
                 with self.subTest(identifier=identifier), self.assertRaises(ValueError):
                     bridge.register_project(folder, self.config, identifier)
@@ -137,7 +140,7 @@ class MenuBarTests(unittest.TestCase):
 
     def test_registration_uses_existing_checked_registration_path(self):
         folder = self.repository()
-        with patch.object(runner, 'register') as register:
+        with patch.object(registration, 'register') as register:
             result = bridge.register_project(folder, self.config, 'new-id')
         register.assert_called_once_with(self.config, 'example/new', folder, 'new-id', None)
         self.assertIn('등록 완료', result['message'])
@@ -145,7 +148,7 @@ class MenuBarTests(unittest.TestCase):
     def test_busy_registration_is_error_json_instead_of_false_success(self):
         folder = self.repository()
         before = self.config.read_bytes()
-        with agent.locked(self.common), patch('sys.argv', ['bridge', '--config', str(self.config),
+        with storage.locked(self.common), patch('sys.argv', ['bridge', '--config', str(self.config),
                 'register', '--path', str(folder), '--id', 'new']), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(bridge.main(), 1)
         self.assertIn('작업 중', json.loads(output.getvalue())['error'])

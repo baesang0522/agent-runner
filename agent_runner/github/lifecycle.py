@@ -1,0 +1,55 @@
+"""독립 검토 이후 병합·기록·정리 순서와 재개."""
+from pathlib import Path
+import re
+
+from agent_runner.github import cleanup as worktrees, client as github, selection, verification
+from agent_runner.metrics import timing as timings
+from agent_runner.projects import context
+from agent_runner.runtime import errors as failures, state as storage, system
+
+
+def finalize(root, key, state):
+    task = state[key]
+    # A timed-out merge response may have succeeded remotely. Never merge twice on retry.
+    with timings.timed_stage(root, task, 'merge_status'):
+        pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
+        if pr.get('merged'):
+            pr = verification.merged_pr(task)
+    if not pr.get('merged'):
+        if task.get('merge_commit'):
+            raise failures.Blocked('merge')
+        if task.get('verdict') != 'clear' or not task.get('review_verified'):
+            raise failures.Blocked('review')
+        task['stage'] = 'ci'
+        storage.save(root / 'state.json', state)
+        with timings.timed_stage(root, task, 'verify'):
+            verification.verify_result(task, Path(task['worktree']))
+        with timings.timed_stage(root, task, 'ci'):
+            verification.ci_gate(task)
+        task['stage'] = 'merge'
+        storage.save(root / 'state.json', state)
+        with timings.timed_stage(root, task, 'merge'):
+            verification.review_gate(task)
+            if task.get('grant') and selection.label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
+                raise failures.Blocked('policy')
+            latest = github.api(f'repos/{context.REPO}/pulls/{task['number']}')
+            if not selection.trusted_pr(latest) or (latest['head']['sha'], latest['base']['sha']) != (task['head'], task['base']):
+                raise failures.Blocked('sha')
+            title = task.get('merge_title', '')
+            if context.MERGE_METHOD != 'rebase' and not re.fullmatch(r'(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^\r\n)]+\))?!?: [^\r\n]+', title):
+                raise failures.Blocked('policy')
+            if not system.on_ac_power():
+                raise failures.Blocked('power')
+            task['merge_attempted'] = True
+            storage.save(root / 'state.json', state)
+            command = ['gh', 'pr', 'merge', str(task['number']), '--repo', context.REPO, f'--{context.MERGE_METHOD}',
+                       '--match-head-commit', task['head']]
+            if context.MERGE_METHOD != 'rebase':
+                command += ['--subject', title, '--body', '']
+            system.run(*command)
+            pr = verification.merged_pr(task)
+    task.update(merge_commit=pr['merge_commit_sha'], stage='cleanup')
+    storage.save(root / 'state.json', state)
+    with timings.timed_stage(root, task, 'cleanup'):
+        worktrees.cleanup(root, task, state)
+    task.update(cleanup='done', status='done')

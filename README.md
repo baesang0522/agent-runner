@@ -4,11 +4,22 @@
 
 ## 구성과 작업 흐름
 
-- `runner.py`: 프로젝트 등록, 서비스 설치·중지, 상태 조회와 순환 실행.
-- `agent.py`: 프로젝트 하나의 Issue 선택 → Coder → Reviewer → 조건부 병합 → 정리 및 중단 메일.
+- `runner.py`: 기존 CLI·서비스 실행 진입점. 명령·옵션 처리는 `agent_runner/cli.py`에 있다.
+- `agent_runner/projects/`: `configuration.py`의 설정 검증·선택, `registration.py`의 프로젝트 등록, `context.py`의 현재 프로젝트 설정.
+- `agent_runner/execution/`: `worker.py`의 작업 선택 → Coder/Reviewer 실행·인계·재시도, `codex.py`의 프로세스 관리, `prompts.py`의 지시문·결과 스키마.
+- `agent_runner/github/`: `client.py`의 조회, `selection.py`의 승인·후보 선택, `repository.py`의 clone·Worktree 준비, `verification.py`의 결과·리뷰·CI 검증, `lifecycle.py`의 병합 순서, `cleanup.py`의 안전한 정리.
+- `agent_runner/runtime/`: `state.py`의 상태 저장·작업/슬롯 잠금, `system.py`의 명령·전원·프로세스 확인, `errors.py`의 중단 사유.
+- `agent_runner/metrics/timing.py`: 시간 기록·복구와 `status --timings` 조회.
+- `agent_runner/notifications/mail.py`: 공통 메일 설정·SMTP·중단 알림·재시도.
+- `agent_runner/service/`: `scheduler.py`의 worker 순환 실행·서비스 오류 알림, `launchd.py`의 서비스 설치.
+- `menubar/bridge.py`: 위 기능 모듈을 사용하는 메뉴바 JSON 조회·등록 진입점.
 - `projects.json`: 실제 저장소·승인 계정·기준 브랜치·CI·작업 경로·프로젝트 명령. Git에서 제외한다.
 - `.local/settings.json`: 공통 메일 주소·키체인 항목 이름·제한 시간·연결 확인 기록. Git에서 제외한다.
 - `tests/`: 실행기 자체 테스트. 대상 프로젝트의 앱 테스트와 분리한다.
+
+기본 `projects.json`과 `.local/` 위치는 `agent_runner/paths.py`가 가리키는 저장소 루트 기준이다. 서비스와 스케줄러는 계속 루트의 `runner.py`를 실행한다. 이전 `agent.py`의 내부 함수는 기능별 모듈로 이동했으며 호환용 재노출 계층은 두지 않는다. 관련 테스트는 `test_agent.py`(선택·실행), `test_lifecycle.py`(검증·병합·정리·알림), `test_parallel.py`(잠금·동시 실행), `test_timings.py`, `test_runner.py`(설정·서비스), `test_menubar.py`, `test_entrypoints.py`(실행 경로)에서 찾는다.
+
+각 worker 프로세스는 프로젝트 하나를 선택하고, 설정 사용처는 `projects.context` 모듈의 현재 값을 읽는다. 설정 값을 직접 import해 복사하지 않는다. 상태·시간·알림 함수에는 해당 프로젝트의 `root`를 전달하고, 공통 메일·시간 저장 위치는 프로젝트 선택 시 함께 지정한다. 메뉴바처럼 여러 프로젝트를 순서대로 조회할 때도 같은 선택 경로를 사용한다. 기능 호출과 테스트 mock은 함수를 소유한 모듈을 참조한다.
 
 ```text
 공통 서비스 (60초 주기, 전체 최대 2개 worker)

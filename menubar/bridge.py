@@ -10,18 +10,20 @@ import re
 import subprocess
 import sys
 
-import agent
-import runner
+from agent_runner.metrics import timing as timings
+from agent_runner.projects import configuration as project_config, registration
+from agent_runner.runtime import errors as failures, state as storage, system
+from agent_runner.service import launchd
 
 
 def configuration(path):
-    return runner.load_config(path) if path.exists() else {
+    return project_config.load_config(path) if path.exists() else {
         'mail_root': str(path.parent / '.local'), 'projects': {}}
 
 
 def service_status():
     try:
-        result = subprocess.run(['launchctl', 'print', f'gui/{os.getuid()}/{runner.SERVICE}'],
+        result = subprocess.run(['launchctl', 'print', f'gui/{os.getuid()}/{launchd.SERVICE}'],
                                 capture_output=True, text=True, timeout=3)
     except (OSError, subprocess.TimeoutExpired):
         return 'unknown'
@@ -46,12 +48,12 @@ def snapshot(path):
     projects, tasks = [], []
     now = datetime.now(timezone.utc)
     for name, project in data['projects'].items():
-        root = runner.select(data, name)
+        root = project_config.select(data, name)
         item = {'id': name, 'repo': project['repo'], 'path': project.get('local_path', ''),
                 'auto_merge': project.get('auto_merge', False), 'error': None}
         projects.append(item)
         try:
-            state = agent.load_state(root)
+            state = storage.load_state(root)
             # Earlier failed attempts must not hide the latest successful attempt for the same job.
             latest = {}
             for key, record in state.items():
@@ -61,13 +63,13 @@ def snapshot(path):
                     latest[identity] = (key, record)
             for key, record in latest.values():
                 metric = record.get('timing')
-                metric = agent.read_timing(root, metric) if metric else {}
+                metric = timings.read_timing(root, metric) if metric else {}
                 status = record.get('status', 'unknown')
                 # Metrics can finish before state is saved, but cannot override a later retry request.
                 if status == 'running':
                     status = metric.get('status', status)
                 worker = record.get('worker_pid') or metric.get('runner_pid')
-                live = status == 'running' and agent.pid_alive(worker or record.get('codex_pid'))
+                live = status == 'running' and system.pid_alive(worker or record.get('codex_pid'))
                 if status == 'running' and not live:
                     status = 'interrupted'
                 stages = metric.get('stages', [])
@@ -83,7 +85,7 @@ def snapshot(path):
                     'role': role, 'status': status, 'stage': stage,
                     'started_at': record.get('started_at', ''),
                     'elapsed_seconds': elapsed(metric or record, live, now),
-                    'reason': agent.REASONS.get(record.get('reason'), record.get('reason', '')),
+                    'reason': failures.REASONS.get(record.get('reason'), record.get('reason', '')),
                     'error': record.get('error', ''), 'report': record.get('report', ''),
                     'report_dir': report_dir,
                     'issue_url': f'https://github.com/{project["repo"]}/issues/{issue}' if issue else None,
@@ -97,12 +99,12 @@ def snapshot(path):
             item['error'] = f'작업 기록을 읽지 못했어: {exc}'
     tasks.sort(key=lambda t: t['started_at'], reverse=True)
     return {'service': service_status(), 'projects': projects, 'tasks': tasks,
-            'capacity': agent.MAX_PARALLEL_TASKS, 'checked_at': now.isoformat()}
+            'capacity': storage.MAX_PARALLEL_TASKS, 'checked_at': now.isoformat()}
 
 
 def inspect_project(path, config_path):
-    folder = Path(agent.run('git', '-C', str(path.resolve()), 'rev-parse', '--show-toplevel')).resolve()
-    remote = agent.run('git', '-C', str(folder), 'remote', 'get-url', 'origin')
+    folder = Path(system.run('git', '-C', str(path.resolve()), 'rev-parse', '--show-toplevel')).resolve()
+    remote = system.run('git', '-C', str(folder), 'remote', 'get-url', 'origin')
     match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?', remote)
     if not match:
         raise ValueError('GitHub origin이 있는 프로젝트 폴더를 선택해 줘.')
@@ -119,7 +121,7 @@ def register_project(path, config_path, name):
     info = inspect_project(path, config_path)
     if info['registered_id']:
         raise ValueError(f'이미 등록된 프로젝트야: {info["registered_id"]}')
-    runner.register(config_path, info['repo'], Path(info['path']), name, None)
+    registration.register(config_path, info['repo'], Path(info['path']), name, None)
     return {'message': f'{name} 등록 완료. 승인 라벨이 붙은 작업부터 자동으로 확인해.'}
 
 
