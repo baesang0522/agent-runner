@@ -1,0 +1,153 @@
+"""메뉴바 앱용 로컬 JSON 인터페이스. 상태 조회는 GitHub·메일을 호출하지 않는다."""
+import argparse
+from contextlib import redirect_stdout
+from datetime import datetime, timezone
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import agent
+import runner
+
+
+def configuration(path):
+    return runner.load_config(path) if path.exists() else {
+        'mail_root': str(path.parent / '.local'), 'projects': {}}
+
+
+def service_status():
+    try:
+        result = subprocess.run(['launchctl', 'print', f'gui/{os.getuid()}/{runner.SERVICE}'],
+                                capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unknown'
+    if result.returncode:
+        return 'unavailable'
+    return 'running' if re.search(r'^\s*state = running$', result.stdout, re.M) else 'ready'
+
+
+def elapsed(item, live, now):
+    if item.get('duration_seconds') is not None:
+        return item['duration_seconds']
+    if live and item.get('started_at'):
+        try:
+            return max(0, (now - datetime.fromisoformat(item['started_at'])).total_seconds())
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def snapshot(path):
+    data = configuration(path)
+    projects, tasks = [], []
+    now = datetime.now(timezone.utc)
+    for name, project in data['projects'].items():
+        root = runner.select(data, name)
+        item = {'id': name, 'repo': project['repo'], 'path': project.get('local_path', ''),
+                'auto_merge': project.get('auto_merge', False), 'error': None}
+        projects.append(item)
+        try:
+            state = agent.load_state(root)
+            # Earlier failed attempts must not hide the latest successful attempt for the same job.
+            latest = {}
+            for key, record in state.items():
+                identity = (record.get('role'), record.get('number', key))
+                previous = latest.get(identity)
+                if previous is None or record.get('started_at', '') >= previous[1].get('started_at', ''):
+                    latest[identity] = (key, record)
+            for key, record in latest.values():
+                metric = record.get('timing')
+                metric = agent.read_timing(root, metric) if metric else {}
+                status = record.get('status', 'unknown')
+                # Metrics can finish before state is saved, but cannot override a later retry request.
+                if status == 'running':
+                    status = metric.get('status', status)
+                worker = record.get('worker_pid') or metric.get('runner_pid')
+                live = status == 'running' and agent.pid_alive(worker or record.get('codex_pid'))
+                if status == 'running' and not live:
+                    status = 'interrupted'
+                stages = metric.get('stages', [])
+                stage = stages[-1]['name'] if stages else record.get('stage', '')
+                number, role = record.get('number'), record.get('role', 'service')
+                pr = number if role == 'reviewer' else record.get('pr')
+                issue = number if role == 'coder' else record.get('issue')
+                report_dir = record.get('report_dir')
+                if report_dir and not Path(report_dir).resolve().is_relative_to((root / 'reports').resolve()):
+                    report_dir = None
+                tasks.append({
+                    'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
+                    'role': role, 'status': status, 'stage': stage,
+                    'started_at': record.get('started_at', ''),
+                    'elapsed_seconds': elapsed(metric or record, live, now),
+                    'reason': agent.REASONS.get(record.get('reason'), record.get('reason', '')),
+                    'error': record.get('error', ''), 'report': record.get('report', ''),
+                    'report_dir': report_dir,
+                    'issue_url': f'https://github.com/{project["repo"]}/issues/{issue}' if issue else None,
+                    'pr_url': f'https://github.com/{project["repo"]}/pull/{pr}' if pr else None,
+                    'timing_warning': bool(metric.get('read_error') or metric.get('write_error')),
+                    'stages': [{'name': s['name'], 'status': s['status'],
+                                'elapsed_seconds': elapsed(s, live and s['status'] == 'running', now)}
+                               for s in stages],
+                })
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            item['error'] = f'작업 기록을 읽지 못했어: {exc}'
+    tasks.sort(key=lambda t: t['started_at'], reverse=True)
+    return {'service': service_status(), 'projects': projects, 'tasks': tasks,
+            'capacity': agent.MAX_PARALLEL_TASKS, 'checked_at': now.isoformat()}
+
+
+def inspect_project(path, config_path):
+    folder = Path(agent.run('git', '-C', str(path.resolve()), 'rev-parse', '--show-toplevel')).resolve()
+    remote = agent.run('git', '-C', str(folder), 'remote', 'get-url', 'origin')
+    match = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?', remote)
+    if not match:
+        raise ValueError('GitHub origin이 있는 프로젝트 폴더를 선택해 줘.')
+    repo = match[1]
+    existing = next((name for name, p in configuration(config_path)['projects'].items()
+                     if p['repo'].lower() == repo.lower()), None)
+    name = re.sub(r'[^a-z0-9_-]', '-', repo.split('/')[1].lower()).strip('-_') or 'project'
+    return {'path': str(folder), 'repo': repo, 'suggested_id': name, 'registered_id': existing}
+
+
+def register_project(path, config_path, name):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', name):
+        raise ValueError('프로젝트 ID는 영문 소문자·숫자·하이픈·밑줄로 입력해 줘.')
+    info = inspect_project(path, config_path)
+    if info['registered_id']:
+        raise ValueError(f'이미 등록된 프로젝트야: {info["registered_id"]}')
+    runner.register(config_path, info['repo'], Path(info['path']), name, None)
+    return {'message': f'{name} 등록 완료. 승인 라벨이 붙은 작업부터 자동으로 확인해.'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, required=True)
+    parser.add_argument('command', choices=['status', 'inspect', 'register'])
+    parser.add_argument('--path', type=Path)
+    parser.add_argument('--id')
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        with redirect_stdout(io.StringIO()):
+            if args.command == 'status':
+                result = snapshot(args.config)
+            else:
+                if args.path is None:
+                    raise ValueError('프로젝트 폴더를 선택해 줘.')
+                result = (inspect_project(args.path, args.config) if args.command == 'inspect'
+                          else register_project(args.path, args.config, args.id or ''))
+        print(json.dumps(result, ensure_ascii=False))
+    except Exception as exc:
+        message = ('실행기가 작업 중이야. 현재 작업이 끝난 뒤 등록을 다시 눌러 줘.'
+                   if isinstance(exc, BlockingIOError) else str(exc))
+        print(json.dumps({'error': message}, ensure_ascii=False))
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
