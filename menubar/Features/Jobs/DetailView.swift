@@ -1,0 +1,37 @@
+import AppKit
+import SwiftUI
+
+struct DetailView: View {
+    @ObservedObject var store: Store
+    let original: Job
+    var job: Job { store.jobs.first { $0.id == original.id } ?? original }
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("\(job.project) · \(job.title)").font(.title2.bold())
+                Text("\(statusName(job.status)) · \(stageName(job.stage)) · \(duration(job.elapsedSeconds))")
+                HStack {
+                    if let link = job.issueUrl, let url = URL(string: link) { Link("Issue 열기", destination: url) }
+                    if let link = job.prUrl, let url = URL(string: link) { Link("PR 열기", destination: url) }
+                    if let directory = job.reportDir {
+                        Button("로그 폴더 열기") { NSWorkspace.shared.open(URL(fileURLWithPath: directory, isDirectory: true)) }
+                    }
+                }
+                if !job.reason.isEmpty { Text(job.reason).foregroundStyle(.orange) }
+                if !job.error.isEmpty { Text(job.error).font(.callout).textSelection(.enabled) }
+                if job.timingWarning { Text("시간 기록이 불완전할 수 있어.").foregroundStyle(.orange) }
+                Divider()
+                Text("단계별 시간").font(.headline)
+                if job.stages.isEmpty { Text("시간 측정 도입 전 기록이거나 아직 측정값이 없어.").foregroundStyle(.secondary) }
+                ForEach(Array(job.stages.enumerated()), id: \.offset) { _, stage in
+                    HStack { Text(stageName(stage.name)); Spacer(); Text(duration(stage.elapsedSeconds)).monospacedDigit(); Text(statusName(stage.status)).foregroundStyle(.secondary) }
+                }
+                if !job.report.isEmpty {
+                    Divider()
+                    Text("수행 결과").font(.headline)
+                    Text(job.report).font(.callout).textSelection(.enabled)
+                }
+            }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(minWidth: 640, minHeight: 480)
+    }
+}

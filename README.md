@@ -72,6 +72,26 @@ open '.local/apps/Agent Runner.app'
 
 별도 Worktree에서 빌드할 때는 `--runner-root`로 운영 실행기 폴더를 지정한다. 앱에는 해당 폴더·Python 실행 파일·명령 검색 경로만 저장하고 실제 프로젝트 설정이나 인증 정보는 복사하지 않는다. 실행기 폴더와 Python은 앱 사용 중에도 유지해야 한다. 기존 앱은 덮어쓰지 않으며 재빌드할 때는 새로운 `--output` 경로를 지정한다. 생성 앱은 로컬 서명이며 외부 배포용 공증·로그인 시 앱 자동 실행·커스텀 아이콘·UI 재시도/서비스 제어는 이번 범위에 포함하지 않는다.
 
+### 메뉴바 코드와 화면 추가
+
+- `menubar/App.swift`: 앱 시작과 delegate 수명 유지.
+- `menubar/Application/AppDelegate.swift`: 앱 생명주기, 메뉴·단축키, 메뉴바 표시(`configureStatusItem`), 패널 열기·닫기·배치, 기능별 창 재사용. 이 경계는 같은 클래스 안의 메서드로 구분한다.
+- `menubar/Backend/Models.swift`, `Backend.swift`: 작은 응답 모델과 번들 설정을 읽는 Python 호출·JSON 디코딩. `bridge.py`의 명령·JSON 계약을 유지한다.
+- `menubar/State/Store.swift`: 공유 화면 상태, 5초 타이머에서 호출하는 갱신·중복 조회 방지, 프로젝트 확인·등록. `@MainActor` 상태와 백그라운드 Python 호출의 경계도 여기 있다.
+- `menubar/Features/Panel/`: 상태 패널과 화면 경계·다중 모니터 위치 계산(`PanelGeometry.swift`).
+- `menubar/Features/Projects/ProjectsView.swift`: 프로젝트 등록·관리 화면.
+- `menubar/Features/Jobs/`: 전체 작업·상세 화면, 공통 작업 행과 표시 형식 함수.
+
+새 화면은 `Features/<기능>/`에 넣고 필요한 메뉴·창 연결만 `AppDelegate`에 추가한다. 기존 공유 상태는 `Store`를 사용한다. `build.py`는 `App.swift`와 `Application/`, `Backend/`, `State/`, `Features/` 아래 Swift 파일을 경로순으로 한 번씩 컴파일하므로 이 경로에 파일을 추가할 때 목록을 수정할 필요가 없다. 숨김 경로와 `Tests/`·`tests/`는 제외한다. 테스트 코드는 저장소의 `tests/`에 둔다. 패널 위치 검증은 이동한 `Features/Panel/PanelGeometry.swift`와 `tests/check_panel_geometry.swift`만 별도 컴파일하여 기존 6개 화면·앵커 사례를 검사한다.
+
+### 메뉴바 시각 리소스 추가
+
+버전 관리할 이미지는 `menubar/Resources/` 바로 아래에 둔다. 빌드는 일반 파일인 PNG·PDF만 파일명 그대로 `Contents/Resources/`에 복사한 뒤 codesign한다. 폴더가 없거나 비어 있어도 빌드되며, 하위 폴더·숨김 파일·심볼릭 링크·다른 확장자는 포함하지 않는다. README·테스트·개인 설정·인증정보는 이 폴더에 넣지 않는다. `bridge.py`는 별도로 같은 번들 디렉토리에 복사되며 이미지 허용 목록과 충돌하지 않는다.
+
+현재 메뉴바 표시는 `AR` 그대로다. 향후 아이콘을 추가할 때는 `AppDelegate.configureStatusItem()`에서 `Bundle.main.url(forResource: "Status", withExtension: "pdf")`와 `NSImage(contentsOf:)` 등으로 읽는다. 작업 디렉토리 기준 상대 경로를 사용하지 않는다. 메뉴바용 단색 이미지는 `isTemplate = true`로 템플릿 렌더링하고 라이트·다크 모드에서 대비·크기, 버튼의 접근성 이름(`setAccessibilityLabel`)과 기존 툴팁을 확인한다. PNG는 필요하면 `Status@2x.png`도 함께 둔다. 이 메뉴바 버튼 이미지는 Finder·Dock에서 사용하는 앱 번들 아이콘과 다르며, 앱 아이콘 교체·Info.plist 아이콘 설정은 별도 작업이다.
+
+안전한 빌드 검증은 `python3 menubar/build.py --output <새 임시 경로>/AgentRunner.app`로 수행한다. `--runner-root`를 생략하면 현재 소스의 실행기 경로가 기록된다. 운영 설정을 읽는 앱 실행과 실제 등록은 별도 검증이며, 등록 테스트는 모의 호출을 사용한다. `tests/test_menubar_build.py`는 리소스 유무·허용 목록·서명 전 포함, Swift 소스 선택과 기존 앱 보존을 임시 파일과 모의 컴파일러로 검사한다.
+
 ## 현재 Mac에서 사용
 
 실행 코드 위치는 `~/Desktop/workspace/agent-runner`다. Excel Harness는 `excel-harness`라는 프로젝트로 등록한다. 기존 실행 기록·clone·Worktree는 Git 연결을 보존하기 위해 기존 경로를 재사용한다. 신규 프로젝트는 기본적으로 `.local/projects/<ID>/`를 사용한다. 공통 코드에는 해당 저장소 이름이 들어 있지 않다.
