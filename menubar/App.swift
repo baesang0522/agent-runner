@@ -392,6 +392,9 @@ struct DetailView: View {
         application.addItem(.separator())
         application.addItem(withTitle: "Agent Runner 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(withTitle: "Agent Runner", action: nil, keyEquivalent: "").submenu = application
+        let file = NSMenu(title: "파일")
+        file.addItem(withTitle: "창 닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        menu.addItem(withTitle: "파일", action: nil, keyEquivalent: "").submenu = file
         let edit = NSMenu(title: "편집")
         for (title, action, key) in [("잘라내기", "cut:", "x"), ("복사", "copy:", "c"),
                                      ("붙여넣기", "paste:", "v"), ("전체 선택", "selectAll:", "a")] {
