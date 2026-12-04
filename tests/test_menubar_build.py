@@ -22,6 +22,7 @@ class MenuBarBuildTests(unittest.TestCase):
         self.output = self.root / 'AgentRunner.app'
         self.write('App.swift')
         self.write('Features/Panel/PanelGeometry.swift')
+        self.write('Features/StatusIcon/RunnerIcon.swift')
 
     def write(self, name, content='// fixture'):
         path = self.source / name
@@ -75,10 +76,14 @@ class MenuBarBuildTests(unittest.TestCase):
         geometry_sources = [p for p in commands[0] if p.endswith('.swift')]
         self.assertEqual(geometry_sources, [str(self.source / 'Features/Panel/PanelGeometry.swift'),
                                            str(self.root / 'tests/check_panel_geometry.swift')])
-        app_sources = [p for p in commands[2] if p.endswith('.swift')]
+        icon_sources = [p for p in commands[2] if p.endswith('.swift')]
+        self.assertEqual(icon_sources, [str(self.source / 'Features/StatusIcon/RunnerIcon.swift'),
+                                       str(self.root / 'tests/check_runner_icon.swift')])
+        app_command = next(command for command in commands if '-parse-as-library' in command)
+        app_sources = [p for p in app_command if p.endswith('.swift')]
         expected = ['App.swift', 'Application/AppDelegate.swift', 'Backend/Models.swift',
                     'Features/Jobs/JobsView.swift', 'Features/New/Screen.swift',
-                    'Features/Panel/PanelGeometry.swift', 'State/Store.swift']
+                    'Features/Panel/PanelGeometry.swift', 'Features/StatusIcon/RunnerIcon.swift', 'State/Store.swift']
         self.assertEqual(app_sources, [str(self.source / name) for name in expected])
 
     def test_existing_app_is_preserved(self):

@@ -38,6 +38,13 @@ def main():
                         str(source.parent / 'tests/check_panel_geometry.swift'),
                         '-o', str(geometry_check)], check=True)
         subprocess.run([str(geometry_check)], check=True)
+        icon_check = Path(temporary) / 'check-runner-icon'
+        subprocess.run(['xcrun', 'swiftc', '-swift-version', '5',
+                        '-module-cache-path', str(Path(temporary) / 'ModuleCache'),
+                        str(source / 'Features/StatusIcon/RunnerIcon.swift'),
+                        str(source.parent / 'tests/check_runner_icon.swift'),
+                        '-o', str(icon_check)], check=True)
+        subprocess.run([str(icon_check)], check=True)
         subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-O',
                         '-target', f'{os.uname().machine}-apple-macosx13.0',
                         '-module-cache-path', str(Path(temporary) / 'ModuleCache'),

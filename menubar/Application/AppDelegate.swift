@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Combine
 
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let store = Store()
@@ -7,6 +8,8 @@ import SwiftUI
     var statusItem: NSStatusItem!
     var timer: Timer?
     var outsideClickMonitor: Any?
+    var runnerIcon: RunnerStatusIcon?
+    var iconSubscription: AnyCancellable?
     var windows: [String: NSWindow] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -56,8 +59,15 @@ import SwiftUI
 
     func configureStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "AR"
-        statusItem.button?.toolTip = "Agent Runner · 작업 상태와 프로젝트 등록"
+        if let button = statusItem.button { runnerIcon = RunnerStatusIcon(button: button) }
+        iconSubscription = Publishers.CombineLatest(store.$snapshot, store.$refreshError).sink { [weak self] snapshot, error in
+            let running = snapshot?.tasks.filter { $0.status == "running" }.count ?? 0
+            let attention = error != nil || snapshot?.service == "unavailable" || snapshot?.service == "unknown"
+                || snapshot?.tasks.contains(where: { $0.needsAttention }) == true
+                || snapshot?.projects.contains(where: { $0.error != nil }) == true
+            self?.runnerIcon?.update(running: running, capacity: snapshot?.capacity ?? 2, needsAttention: attention,
+                                    summary: attention ? "확인 필요" : snapshot == nil ? "상태 확인 중" : running == 0 ? "대기 중" : "작업 중")
+        }
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
     }
