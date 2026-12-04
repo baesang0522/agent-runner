@@ -1,0 +1,162 @@
+"""메뉴바의 조회는 읽기 전용이며 등록은 기존 검증 경로를 사용한다."""
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import agent
+from menubar import bridge
+import runner
+
+
+class MenuBarTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.config = self.root / 'projects.json'
+        self.state = self.root / 'state'
+        self.state.mkdir()
+        self.common = self.root / 'common'
+        self.common.mkdir()
+        self.project = {'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
+                        'state_dir': str(self.state), 'required_checks': [{'name': 'Tests', 'app_id': 15368}],
+                        'auto_merge': True}
+        self.data = {'mail_root': str(self.common), 'projects': {'demo': self.project}}
+        agent.save(self.config, self.data)
+        runner.select(self.data, 'demo')
+
+    def snapshot(self):
+        with patch.object(bridge, 'service_status', return_value='ready'):
+            return bridge.snapshot(self.config)
+
+    def repository(self, remote='git@github.com:example/new.git'):
+        folder = self.root / 'source'
+        folder.mkdir()
+        subprocess.run(['git', 'init', '-q', str(folder)], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(folder), 'remote', 'add', 'origin', remote], check=True)
+        return folder
+
+    def test_live_stage_uses_latest_metric_and_snapshot_does_not_write_or_call_github(self):
+        record = dict(role='coder', number=12, status='running', stage='coder', started_at=agent.stamp())
+        agent.start_timing(self.state, 'key', record)
+        agent.save(self.state / 'state.json', {'key': record})
+        with agent.timed_stage(self.state, record, 'verify'):
+            before = {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
+            with patch.object(agent, 'api') as api, patch.object(agent, 'run') as run:
+                result = self.snapshot()
+            api.assert_not_called()
+            run.assert_not_called()
+            self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
+            job = result['tasks'][0]
+            self.assertEqual((job['status'], job['stage']), ('running', 'verify'))
+            self.assertGreaterEqual(job['elapsed_seconds'], 0)
+            self.assertEqual(job['issue_url'], 'https://github.com/example/project/issues/12')
+
+    def test_last_success_replaces_earlier_failure_in_summary(self):
+        agent.save(self.state / 'state.json', {
+            'old': dict(role='reviewer', number=10, status='blocked', started_at='2026-12-01'),
+            'new': dict(role='reviewer', number=10, status='done', started_at='2026-12-02'),
+            'different': dict(role='coder', number=10, status='blocked', started_at='2026-12-03'),
+        })
+        jobs = self.snapshot()['tasks']
+        self.assertEqual(len(jobs), 2)
+        self.assertEqual({(j['role'], j['status']) for j in jobs}, {('coder', 'blocked'), ('reviewer', 'done')})
+
+    def test_dead_worker_is_not_displayed_as_running_and_does_not_rewrite_state(self):
+        record = dict(role='coder', number=1, status='running', worker_pid=123,
+                      started_at=agent.stamp())
+        agent.save(self.state / 'state.json', {'key': record})
+        with patch.object(agent, 'pid_alive', return_value=False):
+            job = self.snapshot()['tasks'][0]
+        self.assertEqual(job['status'], 'interrupted')
+        self.assertIsNone(job['elapsed_seconds'])
+        self.assertEqual(agent.load_state(self.state)['key'], record)
+
+    def test_retry_request_takes_precedence_over_previous_failed_timing(self):
+        record = dict(role='reviewer', number=12, status='running', stage='ci',
+                      started_at=agent.stamp(), review_verified=True)
+        agent.start_timing(self.state, 'key', record)
+        record.update(status='blocked', finished_at=agent.stamp())
+        agent.save_timing(self.state, record)
+        agent.save(self.state / 'state.json', {'key': record})
+        with patch.object(agent, 'pid_alive', return_value=False), redirect_stdout(io.StringIO()):
+            agent.retry(self.state, 'key')
+        self.assertEqual(self.snapshot()['tasks'][0]['status'], 'retry_pending')
+
+    def test_finished_metric_is_visible_before_final_state_save(self):
+        record = dict(role='coder', number=12, status='running', started_at=agent.stamp())
+        agent.start_timing(self.state, 'key', record)
+        agent.save(self.state / 'state.json', {'key': record})
+        record.update(status='done', finished_at=agent.stamp())
+        agent.save_timing(self.state, record)
+        with patch.object(agent, 'pid_alive', return_value=False):
+            self.assertEqual(self.snapshot()['tasks'][0]['status'], 'done')
+
+    def test_corrupt_project_state_does_not_hide_other_projects(self):
+        second = self.root / 'second'
+        second.mkdir()
+        self.data['projects']['second'] = dict(self.project, repo='example/second', state_dir=str(second))
+        agent.save(self.config, self.data)
+        (self.state / 'state.json').write_text('broken JSON')
+        agent.save(second / 'state.json', {'done': dict(role='coder', number=1, status='done')})
+        result = self.snapshot()
+        self.assertTrue(result['projects'][0]['error'])
+        self.assertEqual(result['tasks'][0]['project'], 'second')
+
+    def test_missing_config_shows_empty_projects(self):
+        self.config.unlink()
+        result = self.snapshot()
+        self.assertEqual(result['projects'], [])
+        self.assertEqual(result['tasks'], [])
+
+    def test_project_picker_infers_repo_root_and_rejects_other_hosts(self):
+        folder = self.repository()
+        child = folder / 'child'
+        child.mkdir()
+        info = bridge.inspect_project(child, self.config)
+        self.assertEqual(info, {'path': str(folder), 'repo': 'example/new',
+                                'suggested_id': 'new', 'registered_id': None})
+        subprocess.run(['git', '-C', str(folder), 'remote', 'set-url', 'origin',
+                        'https://github.com.evil.example/owner/repo.git'], check=True)
+        with self.assertRaises(ValueError):
+            bridge.inspect_project(folder, self.config)
+
+    def test_duplicate_project_and_invalid_id_never_register(self):
+        folder = self.repository('https://github.com/EXAMPLE/PROJECT.git')
+        self.assertEqual(bridge.inspect_project(folder, self.config)['registered_id'], 'demo')
+        with patch.object(runner, 'register') as register:
+            for identifier in ('another', '../escape', ''):
+                with self.subTest(identifier=identifier), self.assertRaises(ValueError):
+                    bridge.register_project(folder, self.config, identifier)
+            register.assert_not_called()
+
+    def test_registration_uses_existing_checked_registration_path(self):
+        folder = self.repository()
+        with patch.object(runner, 'register') as register:
+            result = bridge.register_project(folder, self.config, 'new-id')
+        register.assert_called_once_with(self.config, 'example/new', folder, 'new-id', None)
+        self.assertIn('등록 완료', result['message'])
+
+    def test_busy_registration_is_error_json_instead_of_false_success(self):
+        folder = self.repository()
+        before = self.config.read_bytes()
+        with agent.locked(self.common), patch('sys.argv', ['bridge', '--config', str(self.config),
+                'register', '--path', str(folder), '--id', 'new']), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(bridge.main(), 1)
+        self.assertIn('작업 중', json.loads(output.getvalue())['error'])
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_loaded_idle_service_is_ready_and_unavailable_is_not_healthy(self):
+        for code, output, expected in [(0, 'state = not running', 'ready'),
+                                       (0, 'state = running', 'running'), (113, '', 'unavailable')]:
+            with patch.object(bridge.subprocess, 'run', return_value=subprocess.CompletedProcess([], code, output, '')):
+                self.assertEqual(bridge.service_status(), expected)
+
+
+if __name__ == '__main__':
+    unittest.main()
