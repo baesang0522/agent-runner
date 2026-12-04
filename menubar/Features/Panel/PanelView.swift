@@ -23,7 +23,7 @@ struct PanelView: View {
                 Text("프로젝트 \(store.snapshot?.projects.count ?? 0)")
             }.font(.callout.weight(.medium))
             if let error = store.refreshError {
-                Text(error).font(.caption).foregroundStyle(.orange).lineLimit(3)
+                Text(error).font(.caption).foregroundStyle(.primary).lineLimit(3)
                 Text("아래 내용은 마지막으로 읽은 기록이야.").font(.caption).foregroundStyle(.secondary)
             }
             ScrollView {
@@ -36,9 +36,10 @@ struct PanelView: View {
                     }
                     section("실행 중", store.running)
                     section("확인 필요", Array(store.attention.prefix(3)))
+                    section("실행기 안내", store.jobs.filter { $0.isServiceNotice })
                     section("최근 완료", Array(store.jobs.filter { $0.status == "done" }.prefix(3)))
                     ForEach(store.snapshot?.projects ?? []) { project in
-                        if let error = project.error { Text("\(project.id): \(error)").font(.caption).foregroundStyle(.orange) }
+                        if let error = project.error { Text("\(project.id): \(error)").font(.caption).foregroundStyle(.primary) }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }

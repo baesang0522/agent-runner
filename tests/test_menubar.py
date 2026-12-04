@@ -117,6 +117,18 @@ class MenuBarTests(unittest.TestCase):
         self.assertEqual(result['projects'], [])
         self.assertEqual(result['tasks'], [])
 
+    def test_network_wait_is_exposed_as_service_notice_without_hiding_task_failure(self):
+        storage.save(self.state / 'state.json', {
+            '_service': dict(status='network_wait', stage='scan', reason='network', error='no route to host'),
+            'issue-1': dict(role='coder', number=1, status='blocked', stage='prepare', reason='operation')})
+        result = self.snapshot()
+        service = next(t for t in result['tasks'] if t['role'] == 'service')
+        self.assertEqual(service['status'], 'network_wait')
+        self.assertIn('자동으로 다시 시도', service['reason'])
+        self.assertIsNone(service['number'])
+        self.assertIsNone(service['issue_url'])
+        self.assertEqual(next(t for t in result['tasks'] if t['role'] == 'coder')['status'], 'blocked')
+
     def test_project_picker_infers_repo_root_and_rejects_other_hosts(self):
         folder = self.repository()
         child = folder / 'child'

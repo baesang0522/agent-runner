@@ -23,7 +23,7 @@ struct ProjectsView: View {
                     }
                 }
                 if let message = store.registrationMessage {
-                    Text(message).foregroundStyle(store.registrationFailed ? Color.orange : Color.green).textSelection(.enabled)
+                    Text(message).foregroundStyle(store.registrationFailed ? Color.primary : Color.green).textSelection(.enabled)
                 }
                 Divider()
                 Text("등록된 프로젝트").font(.headline)
@@ -33,7 +33,7 @@ struct ProjectsView: View {
                         Text(project.id).fontWeight(.semibold)
                         Text(project.repo)
                         Text(project.autoMerge ? "검증 후 자동 병합" : "리뷰까지만 수행").font(.caption).foregroundStyle(.secondary)
-                        if let error = project.error { Text(error).foregroundStyle(.orange) }
+                        if let error = project.error { Text(error).foregroundStyle(.primary) }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
                         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
                 }
