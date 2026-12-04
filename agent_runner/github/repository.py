@@ -1,0 +1,84 @@
+"""프로젝트 사전 점검과 전용 clone·Worktree 준비."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+from agent_runner.github import client as github, selection
+from agent_runner.notifications import mail
+from agent_runner.projects import context
+from agent_runner.runtime import system
+
+
+def prerequisites():
+    if sys.platform != 'darwin':
+        raise RuntimeError('이 실행기는 macOS 전용이다.')
+    for command in ('codex', 'gh', 'git', *context.PROJECT.get('tools', [])):
+        if not shutil.which(command):
+            raise RuntimeError(f'필요한 명령 없음: {command}')
+    auth = subprocess.run(['codex', 'login', 'status'], text=True, capture_output=True, timeout=30)
+    if auth.returncode or 'ChatGPT' not in auth.stdout + auth.stderr:
+        raise RuntimeError('codex login으로 ChatGPT 인증이 필요하다. API 키 인증은 사용하지 않는다.')
+    if github.api('user')['login'] != context.ACTOR:
+        raise RuntimeError(f'GitHub 로그인은 {context.ACTOR}이어야 한다.')
+    for name in ('issue-implement', 'pr-create', 'pr-review', 'pr-merge', 'commit-message'):
+        if not (context.SKILLS / name / 'SKILL.md').is_file():
+            raise RuntimeError(f'공통 Skill 누락: {name}')
+
+
+def prepare(root, task):
+    repo = root / 'repository'
+    if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
+        raise RuntimeError('전용 저장소 원격이 예상과 다르다.')
+    system.run('git', 'fetch', 'origin', context.BASE, cwd=repo)
+    n = task['number']
+    if task['role'] == 'coder':
+        issue = github.api(f'repos/{context.REPO}/issues/{n}')
+        if issue['state'] != 'open' or selection.label_authorization(n, context.LABELS['coder']) != task['grant']:
+            raise RuntimeError('이슈가 닫혔거나 실행 라벨 승인이 변경됐다.')
+        path = root / 'worktrees' / f'issue-{n}'
+        branch = f'codex/issue-{n}-local-agent'
+        if path.exists():
+            if (system.run('git', 'branch', '--show-current', cwd=path) != branch
+                    or Path(system.run('git', 'rev-parse', '--path-format=absolute', '--git-common-dir',
+                                cwd=path)).resolve() != (repo / '.git').resolve()):
+                raise RuntimeError('기존 이슈 Worktree의 저장소·브랜치가 다르다.')
+        else:
+            system.run('git', 'worktree', 'add', '--no-track', '-b', branch, str(path), f'origin/{context.BASE}', cwd=repo)
+    else:
+        pr = github.api(f'repos/{context.REPO}/pulls/{n}')
+        if not selection.trusted_pr(pr) or pr['head']['sha'] != task['head'] or pr['base']['sha'] != task['base']:
+            raise RuntimeError('검토 대상 PR 상태 또는 SHA가 변경됐다.')
+        if task['grant'] and selection.label_authorization(n, context.LABELS['reviewer']) != task['grant']:
+            raise RuntimeError('리뷰 실행 라벨 승인이 변경됐다.')
+        # FETCH_HEAD is shared by worktrees; fetch and use the verified SHA directly.
+        system.run('git', 'fetch', '--no-write-fetch-head', 'origin', task['head'], cwd=repo)
+        # A fresh worktree per attempt preserves interrupted/dirty review directories.
+        suffix = time.time_ns()
+        path = root / 'worktrees' / f'pr-{n}-review-{task["head"][:7]}-{suffix}'
+        system.run('git', 'worktree', 'add', '--detach', str(path), task['head'], cwd=repo)
+    return path
+
+
+def install(root):
+    prerequisites()
+    config = mail.settings(root)
+    if not config.get('smtp_test_accepted_at'):
+        raise RuntimeError('configure-mail 설정 후 mail-test가 성공해야 새 실행기를 설치할 수 있다.')
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    repo = root / 'repository'
+    if not repo.exists():
+        system.run('git', 'clone', '--no-checkout', f'https://github.com/{context.REPO}.git', str(repo))
+    if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
+        raise RuntimeError('설치 경로에 다른 저장소가 있다.')
+    # Use existing gh authentication only in the dedicated clone, without copying a token.
+    system.run('git', 'config', '--local', '--replace-all', 'credential.https://github.com.helper', '', cwd=repo)
+    system.run('git', 'config', '--local', '--add', 'credential.https://github.com.helper',
+        '!gh auth git-credential', cwd=repo)
+    existing = {label['name'] for label in github.pages(f'repos/{context.REPO}/labels?per_page=100')}
+    for label in context.LABELS.values():
+        if label not in existing:
+            system.run('gh', 'label', 'create', label, '--repo', context.REPO, '--color', '5319e7')
+    (root / 'worktrees').mkdir(exist_ok=True)
+    print(f'프로젝트 준비 완료: {context.REPO} ({root})')
