@@ -3,6 +3,24 @@ import re
 
 from agent_runner.github import client as github
 from agent_runner.projects import context
+from agent_runner.runtime import errors as failures
+
+
+MAX_REWORK_ATTEMPTS = 3
+
+
+def rework_pr(task):
+    """재작업 직전에도 승인 이벤트·원격 PR의 정체성과 SHA를 고정한다."""
+    issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
+    if (issue['state'] != 'open'
+            or label_authorization(task['number'], context.LABELS['coder']) != task['grant']):
+        raise failures.Blocked('permission')
+    pr = github.api(f'repos/{context.REPO}/pulls/{task["pr"]}')
+    if (not trusted_pr(pr) or pr.get('merged')
+            or pr['head']['ref'] != f'codex/issue-{task["number"]}-local-agent'
+            or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base'])):
+        raise failures.Blocked('sha')
+    return pr
 
 
 def label_authorization(number, label, *, timing=None):
@@ -50,8 +68,37 @@ def candidates(state):
             continue
         timing = {}
         grant = label_authorization(n, context.LABELS['reviewer'], timing=timing)
-        managed = next((r for r in state.values() if r.get('status') == 'done'
-                        and r.get('role') == 'coder' and r.get('pr') == n), None)
+        managed_key = next((k for k, r in state.items() if r.get('status') == 'done'
+                            and r.get('role') == 'coder' and r.get('pr') == n
+                            and not r.get('superseded_by')), None)
+        managed = state.get(managed_key)
+        reworks = [r for r in state.values() if r.get('rework') and r.get('pr') == n]
+        if any(r.get('status') != 'done' for r in reworks):
+            continue
+        if (managed and issue_number == managed.get('number') and managed.get('grant')
+                and managed.get('worktree') and managed.get('head') == pr['head']['sha']
+                and label_authorization(issue_number, context.LABELS['coder']) == managed['grant']):
+            latest = github.api(f'repos/{context.REPO}/pulls/{n}')
+            if (not trusted_pr(latest) or latest.get('merged')
+                    or (latest['head']['sha'], latest['head']['ref'], latest['base']['sha'])
+                    != (pr['head']['sha'], pr['head']['ref'], pr['base']['sha'])):
+                continue
+            head, base = latest['head']['sha'], latest['base']['sha']
+            comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
+            reason = None
+            if latest.get('mergeable') is False:
+                reason = 'conflict'
+            elif comparison['behind_by'] > 0:
+                reason = 'behind'
+            if reason:
+                key = f'rework-{n}-{head}-{base}-{managed["grant"]}'
+                if key not in state:
+                    yield key, dict(role='coder', number=issue_number, pr=n, grant=managed['grant'],
+                                    head=head, base=base, previous_head=head, rework=True,
+                                    rework_reason=reason, source_key=managed_key,
+                                    rework_attempt=max((r['rework_attempt'] for r in reworks), default=0) + 1,
+                                    worktree=managed['worktree'])
+                continue
         if grant or managed:
             head, base = pr['head']['sha'], pr['base']['sha']
             key = f'pr-{n}-{head}-{base}-{grant or 0}'

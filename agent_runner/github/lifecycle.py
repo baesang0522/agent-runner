@@ -18,6 +18,9 @@ def finalize(root, key, state):
     if not pr.get('merged'):
         if task.get('merge_commit'):
             raise failures.Blocked('merge')
+        if any(r.get('rework') and r.get('pr') == task['number'] and r.get('status') != 'done'
+               for r in state.values()):
+            raise failures.Blocked('review')
         if task.get('verdict') != 'clear' or not task.get('review_verified'):
             raise failures.Blocked('review')
         task['stage'] = 'ci'
