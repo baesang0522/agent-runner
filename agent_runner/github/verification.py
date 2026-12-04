@@ -22,7 +22,14 @@ def verify_result(task, path):
             raise RuntimeError('로컬 HEAD와 PR 원격 HEAD가 다르다.')
         if not re.search(rf'(?im)\bcloses\s+#{task["number"]}\b', pr.get('body') or ''):
             raise RuntimeError('PR 본문의 Issue 연결을 확인하지 못했다.')
-        return {'pr': pr['number'], 'head': pr['head']['sha']}
+        if task.get('rework'):
+            if (pr['number'] != task['pr'] or pr['head']['ref'] != expected
+                    or pr['base']['sha'] != task['base'] or pr['head']['sha'] == task['head']):
+                raise failures.Blocked('sha')
+            selection.rework_pr(dict(task, head=pr['head']['sha']))
+            for ancestor in (task['head'], task['base']):
+                system.run('git', 'merge-base', '--is-ancestor', ancestor, pr['head']['sha'], cwd=path)
+        return {'pr': pr['number'], 'head': pr['head']['sha'], 'base': pr['base']['sha']}
     pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
     if not selection.trusted_pr(pr) or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base']):
         raise RuntimeError('검토 중 PR 상태·SHA가 변경됐다. 이 보고는 최신 결과가 아니다.')

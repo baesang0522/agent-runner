@@ -8,7 +8,7 @@ import time
 from agent_runner.github import client as github, selection
 from agent_runner.notifications import mail
 from agent_runner.projects import context
-from agent_runner.runtime import system
+from agent_runner.runtime import errors as failures, system
 
 
 def prerequisites():
@@ -29,6 +29,10 @@ def prerequisites():
 
 def prepare(root, task):
     repo = root / 'repository'
+    if task.get('rework'):
+        if task['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
+            raise failures.Blocked('rework_limit')
+        selection.rework_pr(task)
     if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
         raise RuntimeError('전용 저장소 원격이 예상과 다르다.')
     system.run('git', 'fetch', 'origin', context.BASE, cwd=repo)
@@ -39,6 +43,8 @@ def prepare(root, task):
             raise RuntimeError('이슈가 닫혔거나 실행 라벨 승인이 변경됐다.')
         path = root / 'worktrees' / f'issue-{n}'
         branch = f'codex/issue-{n}-local-agent'
+        if task.get('rework') and (not path.exists() or str(path) != task['worktree'] or path.is_symlink()):
+            raise failures.Blocked('operation')
         if path.exists():
             if (system.run('git', 'branch', '--show-current', cwd=path) != branch
                     or Path(system.run('git', 'rev-parse', '--path-format=absolute', '--git-common-dir',
@@ -46,6 +52,13 @@ def prepare(root, task):
                 raise RuntimeError('기존 이슈 Worktree의 저장소·브랜치가 다르다.')
         else:
             system.run('git', 'worktree', 'add', '--no-track', '-b', branch, str(path), f'origin/{context.BASE}', cwd=repo)
+        if task.get('rework'):
+            if (system.run('git', 'rev-parse', 'HEAD', cwd=path) != task['head']
+                    or system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=repo) != task['base']):
+                raise failures.Blocked('sha')
+            if system.run('git', 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', cwd=path):
+                raise failures.Blocked('operation')
+            selection.rework_pr(task)
     else:
         pr = github.api(f'repos/{context.REPO}/pulls/{n}')
         if not selection.trusted_pr(pr) or pr['head']['sha'] != task['head'] or pr['base']['sha'] != task['base']:

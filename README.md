@@ -37,11 +37,23 @@
 
 각 작업은 별도 프로세스·Worktree를 사용하며 Python 환경은 프로젝트 상태 폴더의 `python-envs/<역할>-<Issue 또는 PR 번호>/`로 나눈다. 기존 `python-env`는 삭제하지 않는다. worker가 비정상 종료해도 살아 있는 Codex 프로세스나 자식 그룹이 있으면 그 슬롯을 재사용하지 않는다. 기존 작업을 임의로 종료하거나 자동 재시도하지 않는다.
 
-Issue 간 의존성은 자동 판별하지 않으므로 서로 독립적인 작업에 실행 라벨을 붙인다. 테스트가 같은 포트·외부 DB 등을 쓴다면 대상 프로젝트에서 격리해야 한다. 앞선 PR 병합으로 기준 브랜치가 바뀌면 진행 중인 다른 리뷰는 기존 SHA 검증에 막힐 수 있으며, 최신 기준으로 다시 검토해야 한다. 구독 사용량과 Mac 자원도 두 작업이 함께 사용한다.
+Issue 간 의존성은 자동 판별하지 않으므로 서로 독립적인 작업에 실행 라벨을 붙인다. 테스트가 같은 포트·외부 DB 등을 쓴다면 대상 프로젝트에서 격리해야 한다. 앞선 PR 병합으로 기준 브랜치가 바뀌면 필요한 PR은 아래 기준 갱신 재작업을 거쳐 새 SHA로 독립 검토한다. 구독 사용량과 Mac 자원도 두 작업이 함께 사용한다.
 
 `agent:implement`는 구현·테스트·PR과 이어지는 독립 리뷰·조건부 병합 요청이다. 기존 PR은 승인 계정이 `agent:review`를 붙이면 된다. `auto_merge: false`인 프로젝트는 독립 검토까지만 한다. 등록된 승인 계정의 마지막 라벨 이벤트를 확인하며 GitHub 조직 이름을 사용자 계정으로 간주하지 않는다.
 
 Coder·Reviewer는 사용자 공통 스킬과 **대상 프로젝트의 AGENTS.md**를 따른다. 프로젝트별 `setup_commands`, `test_commands`가 있으면 사용하고 비어 있으면 해당 프로젝트 문서를 확인한다. 특정 언어·백엔드·프론트엔드 테스트를 공통 코드에서 강제하지 않는다. `tools`에는 그 프로젝트에서 필요한 추가 명령을 적는다.
+
+### 병렬 작업의 기준 갱신 재작업
+
+기준 SHA가 바뀐 사실만으로 충돌로 판정하지 않는다. GitHub 커밋 비교에서 PR에 빠진 기준 커밋이 있으면 `behind`, PR 상세 조회에서 실제 병합 충돌이 확인되면 `conflict`로 기록한다. 이미 최신 기준을 포함한 PR은 새 head/base의 독립 검토만 수행한다. CI 실패·권한·보호 규칙 오류·외부 head 변경은 충돌 해결 요청으로 바꾸지 않는다.
+
+자동 재작업은 실행기의 성공한 Coder 기록, 같은 Issue 전용 브랜치·Worktree, 기록과 일치하는 원격 head, 아직 유효한 원래 `agent:implement` 승인 이벤트가 있는 PR에만 적용한다. 리뷰 라벨만 승인된 PR이나 외부에서 head를 바꾼 PR은 자동 수정하지 않는다. 실행 직전에 Issue·승인·PR·head/base·로컬 HEAD를 다시 확인하며 미커밋·미추적·무시된 파일이 있으면 Coder 실행 전에 중단한다. 따라서 재생성 가능한 의존성·캐시도 Worktree 밖에 두어야 한다. Coder도 시작과 push 직전에 승인과 원격 상태를 확인하고, 달라졌으면 파일을 보존하고 중단한다.
+
+Coder는 기존 PR과 Worktree에서 설정된 기준 브랜치의 확인된 SHA를 로컬 `git merge --no-overwrite-ignore`로 반영하고, 충돌 해결·프로젝트 필수 테스트·커밋·일반 push를 수행한다. 무시된 파일도 덮어쓰지 않으며 새 PR 생성·rebase·강제 push는 하지 않는다. 실행기는 완료 후 기존 PR 번호·로컬/원격 head·base·승인을 다시 대조하고, 기존 head와 기준 커밋이 새 head의 조상인지 검사한다. 이후 새 detached Worktree의 독립 Reviewer를 실행하고 기존 CI·보호 규칙·최신 SHA 검증을 그대로 적용한다. 같은 Issue/PR의 Coder·Reviewer·병합은 공통 작업 잠금으로 겹치지 않는다.
+
+재작업은 **PR당 최대 3회**다. `state.json`에 원인(`rework_reason`), 시도 번호(`rework_attempt`), 이전 head, 원본 Coder 작업 키와 후속 작업 연결을 보존한다. 성공한 갱신, 실패 및 수동 재시도 모두 한도를 공유하며 프로세스 재시작이나 승인 라벨 변경으로 초기화하지 않는다. 네 번째 요청은 Coder를 실행하기 전에 `rework_limit`으로 차단한다. 해결 불가·테스트 실패·승인 철회·SHA 변경·남은 로컬 변경·한도 도달은 `blocked`와 기존 알림 대기열로 이어진다. 실패한 재작업은 기준이 다시 바뀌어도 자동 반복하지 않는다.
+
+수동 `retry`는 재작업 실패의 파일·보고·횟수를 남긴 채 남은 한도 안에서 같은 승인·SHA를 재확인한다. 로컬 충돌이나 외부 변경이 남아 있으면 자동 reset하거나 새 SHA를 수용하지 않으므로 먼저 수동 확인이 필요하다. 기존 Reviewer의 `retry`는 이전 검토에 대한 병합 상태 확인·정리 재개 의미를 유지하며 Coder 실행으로 바뀌지 않는다. 미완료 재작업이나 바뀐 SHA가 있으면 오래된 검토로 병합할 수 없다. 이미 병합된 PR은 재작업하지 않으며 병합 응답 유실·정리 실패는 기존 Reviewer 기록의 `retry`로 정리만 재개한다. 한도를 넘긴 작업은 자동으로 재개하지 않고 기록과 파일을 보존한다.
 
 ## 맥 메뉴바 앱
 
@@ -59,6 +71,26 @@ open '.local/apps/Agent Runner.app'
 ```
 
 별도 Worktree에서 빌드할 때는 `--runner-root`로 운영 실행기 폴더를 지정한다. 앱에는 해당 폴더·Python 실행 파일·명령 검색 경로만 저장하고 실제 프로젝트 설정이나 인증 정보는 복사하지 않는다. 실행기 폴더와 Python은 앱 사용 중에도 유지해야 한다. 기존 앱은 덮어쓰지 않으며 재빌드할 때는 새로운 `--output` 경로를 지정한다. 생성 앱은 로컬 서명이며 외부 배포용 공증·로그인 시 앱 자동 실행·UI 재시도/서비스 제어는 이번 범위에 포함하지 않는다.
+
+### 메뉴바 코드와 화면 추가
+
+- `menubar/App.swift`: 앱 시작과 delegate 수명 유지.
+- `menubar/Application/AppDelegate.swift`: 앱 생명주기, 메뉴·단축키, 메뉴바 표시(`configureStatusItem`), 패널 열기·닫기·배치, 기능별 창 재사용. 이 경계는 같은 클래스 안의 메서드로 구분한다.
+- `menubar/Backend/Models.swift`, `Backend.swift`: 작은 응답 모델과 번들 설정을 읽는 Python 호출·JSON 디코딩. `bridge.py`의 명령·JSON 계약을 유지한다.
+- `menubar/State/Store.swift`: 공유 화면 상태, 5초 타이머에서 호출하는 갱신·중복 조회 방지, 프로젝트 확인·등록. `@MainActor` 상태와 백그라운드 Python 호출의 경계도 여기 있다.
+- `menubar/Features/Panel/`: 상태 패널과 화면 경계·다중 모니터 위치 계산(`PanelGeometry.swift`).
+- `menubar/Features/Projects/ProjectsView.swift`: 프로젝트 등록·관리 화면.
+- `menubar/Features/Jobs/`: 전체 작업·상세 화면, 공통 작업 행과 표시 형식 함수.
+
+새 화면은 `Features/<기능>/`에 넣고 필요한 메뉴·창 연결만 `AppDelegate`에 추가한다. 기존 공유 상태는 `Store`를 사용한다. `build.py`는 `App.swift`와 `Application/`, `Backend/`, `State/`, `Features/` 아래 Swift 파일을 경로순으로 한 번씩 컴파일하므로 이 경로에 파일을 추가할 때 목록을 수정할 필요가 없다. 숨김 경로와 `Tests/`·`tests/`는 제외한다. 테스트 코드는 저장소의 `tests/`에 둔다. 패널 위치 검증은 이동한 `Features/Panel/PanelGeometry.swift`와 `tests/check_panel_geometry.swift`만 별도 컴파일하여 기존 6개 화면·앵커 사례를 검사한다.
+
+### 메뉴바 시각 리소스 추가
+
+버전 관리할 이미지는 `menubar/Resources/` 바로 아래에 둔다. 빌드는 일반 파일인 PNG·PDF만 파일명 그대로 `Contents/Resources/`에 복사한 뒤 codesign한다. 폴더가 없거나 비어 있어도 빌드되며, 하위 폴더·숨김 파일·심볼릭 링크·다른 확장자는 포함하지 않는다. README·테스트·개인 설정·인증정보는 이 폴더에 넣지 않는다. `bridge.py`는 별도로 같은 번들 디렉토리에 복사되며 이미지 허용 목록과 충돌하지 않는다.
+
+현재 메뉴바 표시는 `AR` 그대로다. 향후 아이콘을 추가할 때는 `AppDelegate.configureStatusItem()`에서 `Bundle.main.url(forResource: "Status", withExtension: "pdf")`와 `NSImage(contentsOf:)` 등으로 읽는다. 작업 디렉토리 기준 상대 경로를 사용하지 않는다. 메뉴바용 단색 이미지는 `isTemplate = true`로 템플릿 렌더링하고 라이트·다크 모드에서 대비·크기, 버튼의 접근성 이름(`setAccessibilityLabel`)과 기존 툴팁을 확인한다. PNG는 필요하면 `Status@2x.png`도 함께 둔다. 이 메뉴바 버튼 이미지는 Finder·Dock에서 사용하는 앱 번들 아이콘과 다르며, 앱 아이콘 교체·Info.plist 아이콘 설정은 별도 작업이다.
+
+안전한 빌드 검증은 `python3 menubar/build.py --output <새 임시 경로>/AgentRunner.app`로 수행한다. `--runner-root`를 생략하면 현재 소스의 실행기 경로가 기록된다. 운영 설정을 읽는 앱 실행과 실제 등록은 별도 검증이며, 등록 테스트는 모의 호출을 사용한다. `tests/test_menubar_build.py`는 리소스 유무·허용 목록·서명 전 포함, Swift 소스 선택과 기존 앱 보존을 임시 파일과 모의 컴파일러로 검사한다.
 
 ## 현재 Mac에서 사용
 
@@ -158,7 +190,7 @@ Mac 로그인·인터넷·전원 연결이 필요하며 데스크탑 앱 창은 
 
 메일 대기열은 먼저 저장하고 같은 사건은 중복 생성하지 않는다. 전송 실패는 1분부터 최대 1시간 간격으로 재시도한다. SMTP 접수 직후 응답 유실·프로세스 종료가 발생하면 같은 Message-ID로 중복 전송될 수 있다. 전송된 메일은 중단 발생 시점의 기록이므로 이후 재개했다면 현재 상태를 확인한다.
 
-`blocked`는 원인 해결과 명시적 `retry`가 필요하다. `merge_commit`이 있으면 병합은 확인된 상태이고, `cleanup=done`이면 정리도 완료됐다. `retry_pending`은 병합 시도 기록을 보존한 재개 대기다. 이전 실행의 프로세스 그룹이 살아 있으면 새 실행으로 덮어쓰지 않는다. 자동 리뷰 수정 반복은 하지 않는다.
+`blocked`는 원인 해결과 명시적 `retry`가 필요하다. `merge_commit`이 있으면 병합은 확인된 상태이고, `cleanup=done`이면 정리도 완료됐다. `retry_pending`은 기존 기록을 보존한 재개 대기다. Reviewer는 병합 확인·정리를, 기준 갱신 Coder는 한도 안에서 재작업을 재개한다. 이전 실행의 프로세스 그룹이 살아 있으면 새 실행으로 덮어쓰지 않는다. 기준 갱신 외의 자동 리뷰 지적 수정 반복은 하지 않는다.
 
 ## 실행기 자체 검증
 

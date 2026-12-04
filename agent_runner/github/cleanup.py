@@ -19,7 +19,19 @@ def cleanup(root, task, state):
     repo, branch = root / 'repository', pr['head']['ref']
     if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
         raise failures.Blocked('cleanup')
-    coders = [r for r in state.values() if r.get('role') == 'coder' and r.get('pr') == task['number']]
+    coders = []
+    for key, record in state.items():
+        if record.get('role') != 'coder' or record.get('pr') != task['number']:
+            continue
+        if record.get('superseded_by'):
+            successor = state.get(record['superseded_by'], {})
+            if (not successor.get('rework') or successor.get('source_key') != key
+                    or successor.get('status') != 'done' or successor.get('role') != 'coder'
+                    or any(successor.get(field) != record.get(field) for field in ('number', 'pr', 'worktree'))
+                    or successor.get('previous_head') != record.get('head')):
+                raise failures.Blocked('cleanup')
+        else:
+            coders.append(record)
     if (not coders or any(r.get('status') != 'done' or r.get('head') != task['head']
                          or branch != f'codex/issue-{r["number"]}-local-agent' for r in coders)):
         raise failures.Blocked('cleanup')

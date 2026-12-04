@@ -19,6 +19,12 @@ def main():
         parser.error('--runner-root에 runner.py가 있어야 한다.')
     if output.suffix != '.app':
         parser.error('--output은 .app 경로여야 한다.')
+    swift_sources = sorted([source / 'App.swift'] + [
+        path for directory in ('Application', 'Backend', 'State', 'Features')
+        for path in (source / directory).rglob('*.swift')
+        if not any(part.startswith('.') or part.lower() == 'tests'
+                   for part in path.relative_to(source).parts)
+    ])
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
         bundle = Path(temporary) / output.name
@@ -28,21 +34,27 @@ def main():
         resources.mkdir()
         geometry_check = Path(temporary) / 'check-panel-geometry'
         subprocess.run(['xcrun', 'swiftc', '-module-cache-path', str(Path(temporary) / 'ModuleCache'),
-                        str(source / 'PanelGeometry.swift'), str(source.parent / 'tests/check_panel_geometry.swift'),
+                        str(source / 'Features/Panel/PanelGeometry.swift'),
+                        str(source.parent / 'tests/check_panel_geometry.swift'),
                         '-o', str(geometry_check)], check=True)
         subprocess.run([str(geometry_check)], check=True)
         icon_check = Path(temporary) / 'check-runner-icon'
         subprocess.run(['xcrun', 'swiftc', '-swift-version', '5',
                         '-module-cache-path', str(Path(temporary) / 'ModuleCache'),
-                        str(source / 'RunnerIcon.swift'), str(source.parent / 'tests/check_runner_icon.swift'),
+                        str(source / 'Features/StatusIcon/RunnerIcon.swift'),
+                        str(source.parent / 'tests/check_runner_icon.swift'),
                         '-o', str(icon_check)], check=True)
         subprocess.run([str(icon_check)], check=True)
         subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-parse-as-library', '-O',
                         '-target', f'{os.uname().machine}-apple-macosx13.0',
                         '-module-cache-path', str(Path(temporary) / 'ModuleCache'),
-                        str(source / 'PanelGeometry.swift'), str(source / 'RunnerIcon.swift'), str(source / 'App.swift'),
+                        *map(str, swift_sources),
                         '-o', str(binary / 'AgentRunner')], check=True)
         shutil.copyfile(source / 'bridge.py', resources / 'bridge.py')
+        for path in sorted((source / 'Resources').glob('*')):
+            if (path.is_file() and not path.is_symlink() and not path.name.startswith('.')
+                    and path.suffix.lower() in {'.png', '.pdf'}):
+                shutil.copyfile(path, resources / path.name)
         with (contents / 'Info.plist').open('wb') as handle:
             plistlib.dump({'CFBundleIdentifier': 'com.local-agent-runner.menubar',
                           'CFBundleName': 'Agent Runner', 'CFBundleExecutable': 'AgentRunner',
