@@ -1,5 +1,6 @@
 """여러 GitHub 프로젝트에 하나의 로컬 Coder·Reviewer 실행기를 제공한다."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -74,7 +75,7 @@ def select(data, name):
 
 
 def schedule(path, data):
-    """프로젝트별 별도 프로세스로 설정을 격리하고 주기마다 순서를 바꾼다."""
+    """최대 두 작업을 별도 프로세스로 실행하고 다음 프로젝트 순서를 보존한다."""
     root = Path(data['mail_root'])
     with agent.locked(root):
         names = list(data['projects'])
@@ -83,32 +84,42 @@ def schedule(path, data):
             return
         cursor_path = root / 'scheduler.json'
         cursor = json.loads(cursor_path.read_text()).get('next', 0) if cursor_path.exists() else 0
-        name = names[cursor % len(names)]
-        agent.save(cursor_path, {'next': (cursor + 1) % len(names)})
-        print(f'프로젝트 확인: {name}', flush=True)
-        child = subprocess.Popen([sys.executable, str(HERE / 'runner.py'), '--config', str(path),
-                                  '--project', name, 'once'])
+        agent.save(cursor_path, {'next': (cursor + agent.MAX_PARALLEL_TASKS) % len(names)})
+        children = []
         try:
-            return child.wait()
+            for offset in range(agent.MAX_PARALLEL_TASKS):
+                name = names[(cursor + offset) % len(names)]
+                print(f'프로젝트 확인: {name}', flush=True)
+                children.append(subprocess.Popen([
+                    sys.executable, str(HERE / 'runner.py'), '--config', str(path),
+                    '--project', name, 'once']))
+            # shortcut: 한 쌍이 끝나면 다음 주기에 보충한다. 상시 큐가 필요해지면 개선한다.
+            statuses = [child.wait() for child in children]
+            return next((status for status in statuses if status), 0)
         finally:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=70)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+            for child in children:
+                if child.poll() is None:
+                    child.terminate()
+            for child in children:
+                if child.poll() is None:
+                    try:
+                        child.wait(timeout=70)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait()
 
 
 def install_service(path, data):
     root = Path(data['mail_root'])
-    with agent.locked(root):
+    with agent.locked(root), ExitStack() as project_locks:
         if not agent.settings(root).get('smtp_test_accepted_at'):
             raise RuntimeError('메일 설정과 mail-test를 먼저 완료해야 한다.')
         for name in data['projects']:
             project_root = select(data, name)
-            with agent.locked(project_root):
-                agent.install(project_root)
+            project_locks.enter_context(agent.locked(project_root))
+            if any(r.get('status') == 'running' for r in agent.load_state(project_root).values()):
+                raise RuntimeError('실행 중인 작업이 있어 서비스 설치를 보류한다.')
+            agent.install(project_root)
         target = Path.home() / 'Library/LaunchAgents' / f'{SERVICE}.plist'
         target.parent.mkdir(parents=True, exist_ok=True)
         domain = f'gui/{os.getuid()}'
@@ -171,22 +182,23 @@ def register(path, repo, local_path, name, base):
 
 
 def mark_service_error(root, error):
-    path = root / 'supervisor-status.json'
-    if error is None:
-        if path.exists():
-            record = json.loads(path.read_text())
-            record['status'] = 'recovered'
-            agent.save(path, record)
+    with agent.locked(root / 'supervisor', wait=True):
+        path = root / 'supervisor-status.json'
+        if error is None:
+            if path.exists():
+                record = json.loads(path.read_text())
+                record['status'] = 'recovered'
+                agent.save(path, record)
+            agent.flush_mail(root)
+            return
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        record = json.loads(path.read_text()) if path.exists() else {}
+        if record.get('status') != 'blocked':
+            record = {'status': 'blocked', 'stage': 'scheduler', 'reason': 'service', 'started_at': agent.stamp()}
+        record['error_type'] = type(error).__name__
+        agent.save(path, record)
+        agent.notice(root, '_supervisor', record)
         agent.flush_mail(root)
-        return
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    record = json.loads(path.read_text()) if path.exists() else {}
-    if record.get('status') != 'blocked':
-        record = {'status': 'blocked', 'stage': 'scheduler', 'reason': 'service', 'started_at': agent.stamp()}
-    record['error_type'] = type(error).__name__
-    agent.save(path, record)
-    agent.notice(root, '_supervisor', record)
-    agent.flush_mail(root)
 
 
 def main():

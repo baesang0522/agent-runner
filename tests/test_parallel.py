@@ -1,0 +1,217 @@
+"""실제 worker 프로세스를 겹쳐 실행하되 GitHub·모델·메일은 모두 모의한다."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import agent
+import runner
+
+
+WORKER = r'''
+import json, os, sys, time
+from pathlib import Path
+import agent as a
+root, common = map(Path, sys.argv[1:])
+a.set_project({'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
+               'auto_merge': True, 'required_checks': []}, common, common / 'metrics' / root.name)
+a.on_ac_power = lambda: True
+a.prerequisites = lambda: None
+a.send_mail = lambda *args: (_ for _ in ()).throw(AssertionError('mail forbidden'))
+a.candidates = lambda state: ((k, t) for k, t in json.loads((root / 'jobs.json').read_text()).items()
+                              if k not in state)
+a.prepare = lambda root, task: root / 'worktrees' / str(task['number'])
+a.verify_result = lambda task, path: {'pr': task['number'] + 100} if task['role'] == 'coder' else {}
+def execute(root, key, task, path, state, slot=None):
+    state[key]['report_dir'] = str(root / key)
+    a.save_task(root, key, state[key])
+    (root / (key + '.started')).touch()
+    deadline = time.monotonic() + 20
+    while not (root / (key + '.release')).exists():
+        if time.monotonic() > deadline:
+            raise RuntimeError('test release timeout')
+        time.sleep(.01)
+    if task.get('fail'):
+        raise a.Blocked('tests')
+    return {'outcome': 'done', 'report': 'mock', 'verdict': 'clear'}, str(root / key)
+a.execute = execute
+def finalize(root, key, state):
+    with (root / 'finalize.log').open('a') as log:
+        log.write(key + ' enter\n'); log.flush()
+        time.sleep(.1)
+        state[key].update(status='done', merge_commit='mock-merge')
+        a.save(root / 'state.json', state)
+        log.write(key + ' exit\n')
+a.finalize = finalize
+try:
+    a.once(root)
+except BlockingIOError:
+    pass
+'''
+
+
+class ParallelTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.common = self.root / 'common'
+        self.project = self.root / 'project'
+        self.children = []
+        self.addCleanup(self.stop_children)
+        agent.set_project({'repo': 'example/project', 'actor': 'example', 'base_branch': 'main', 'required_checks': []},
+                          self.common, self.common / 'metrics' / 'project')
+
+    def stop_children(self):
+        for child in self.children:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+            child.stderr.close()
+
+    def jobs(self, jobs, root=None):
+        root = root or self.project
+        root.mkdir(exist_ok=True)
+        agent.save(root / 'jobs.json', jobs)
+
+    def start(self, root=None):
+        child = subprocess.Popen([sys.executable, '-c', WORKER, str(root or self.project), str(self.common)],
+                                 cwd=Path(agent.__file__).parent, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, text=True)
+        self.children.append(child)
+        return child
+
+    def started(self, key):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if (self.project / (key + '.started')).exists():
+                return
+            time.sleep(.01)
+        self.fail(f'worker did not start: {key}')
+
+    def finish(self, key, child):
+        (self.project / (key + '.release')).touch()
+        self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+
+    def test_two_same_project_tasks_preserve_state_metrics_and_failure_notice(self):
+        self.jobs({'one': dict(role='coder', number=1, fail=True),
+                   'two': dict(role='coder', number=2)})
+        first = self.start()
+        self.started('one')
+        second = self.start()
+        self.started('two')
+        state = agent.load_state(self.project)
+        self.assertEqual([r['status'] for r in state.values()], ['running', 'running'])
+        self.assertIn('coder:', agent.timing_status(self.project))
+        other = self.root / 'other'
+        self.jobs({'three': dict(role='coder', number=3)}, other)
+        third = self.start(other)
+        self.assertEqual(third.wait(timeout=10), 0, third.stderr.read())
+        self.assertFalse((other / 'three.started').exists())
+        self.finish('one', first)
+        self.assertEqual(agent.load_state(self.project)['two']['status'], 'running')
+        self.finish('two', second)
+        state = agent.load_state(self.project)
+        self.assertEqual((state['one']['status'], state['two']['status']), ('blocked', 'done'))
+        self.assertTrue(all(r.get('report_dir') for r in state.values()))
+        metrics = [json.loads(p.read_text()) for p in (self.common / 'metrics' / 'project').glob('*.json')]
+        self.assertEqual({m['status'] for m in metrics}, {'blocked', 'done'})
+        self.assertEqual(len(metrics), 2)
+        again = self.start()
+        self.assertEqual(again.wait(timeout=10), 0, again.stderr.read())
+        self.assertEqual(len(json.loads((self.project / 'notifications.json').read_text())), 1)
+
+    def test_reapproval_cannot_start_same_issue_until_current_worker_finishes(self):
+        self.jobs({'first': dict(role='coder', number=1, grant=1)})
+        first = self.start()
+        self.started('first')
+        self.jobs({'reapproved': dict(role='coder', number=1, grant=2),
+                   'independent': dict(role='coder', number=2)})
+        second = self.start()
+        self.started('independent')
+        self.assertNotIn('reapproved', agent.load_state(self.project))
+        self.finish('independent', second)
+        self.finish('first', first)
+
+    def test_same_pr_new_sha_and_its_issue_wait_while_other_review_can_finish(self):
+        self.jobs({'review': dict(role='reviewer', number=10, issue=1, head='old', base='base')})
+        first = self.start()
+        self.started('review')
+        self.jobs({'new-head': dict(role='reviewer', number=10, head='new', base='base'),
+                   'same-issue': dict(role='coder', number=1),
+                   'other-review': dict(role='reviewer', number=20, head='other', base='base')})
+        second = self.start()
+        self.started('other-review')
+        self.assertEqual(set(agent.load_state(self.project)), {'review', 'other-review'})
+        for key in ('review', 'other-review'):
+            (self.project / (key + '.release')).touch()
+        for child in (first, second):
+            self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+        lines = (self.project / 'finalize.log').read_text().splitlines()
+        self.assertEqual([line.split()[-1] for line in lines], ['enter', 'exit', 'enter', 'exit'])
+        self.assertTrue(all(r['merge_commit'] == 'mock-merge' for r in agent.load_state(self.project).values()))
+
+    def test_slot_lock_survives_parent_handle_close_and_releases_after_child_exit(self):
+        with agent.worker_slot(self.project) as slot:
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                     pass_fds=(slot[1],), stderr=subprocess.PIPE, text=True)
+            self.children.append(child)
+        with agent.worker_slot(self.project), self.assertRaises(BlockingIOError):
+            with agent.worker_slot(self.project):
+                self.fail('third worker started')
+        child.terminate()
+        child.wait(timeout=5)
+        with agent.worker_slot(self.project), agent.worker_slot(self.project):
+            pass
+
+    def test_orphan_process_record_reserves_slot_even_after_fd_closed(self):
+        (self.common / 'workers' / '0').mkdir(parents=True)
+        agent.save(self.common / 'workers' / '0' / 'process.json', {'codex_pid': os.getpid()})
+        with agent.worker_slot(self.project) as slot, self.assertRaises(BlockingIOError):
+            self.assertEqual(slot[0].name, '1')
+            with agent.worker_slot(self.project):
+                self.fail('orphan slot reused')
+
+    def test_execute_isolates_environment_and_inherits_slot_fd(self):
+        child, awake = MagicMock(pid=123), MagicMock()
+        child.poll.return_value = None
+        self.project.mkdir()
+        with agent.worker_slot(self.project) as slot, \
+                patch.object(agent, 'on_ac_power', return_value=True), \
+                patch.object(agent.time, 'monotonic', side_effect=[0, 4000]), \
+                patch.object(agent.subprocess, 'Popen', side_effect=[child, awake]) as popen, \
+                patch.object(agent, 'stop_process'), self.assertRaises(agent.Blocked):
+            agent.execute(self.project, 'one', dict(role='coder', number=1), self.project, {'one': {}}, slot)
+        options = popen.call_args_list[0].kwargs
+        self.assertEqual(options['pass_fds'], (slot[1],))
+        self.assertEqual(options['env']['UV_PROJECT_ENVIRONMENT'], str(self.project / 'python-envs' / 'coder-1'))
+
+    def test_labeled_pr_waits_for_running_coder_before_handoff_is_saved(self):
+        pull = dict(number=10, head={'ref': 'codex/issue-1-local-agent', 'sha': 'head'}, base={'sha': 'base'})
+        state = {'coder': dict(role='coder', number=1, status='running')}
+        with patch.object(agent, 'pages', side_effect=[[], [pull]]), \
+                patch.object(agent, 'trusted_pr', return_value=True), \
+                patch.object(agent, 'label_authorization', return_value=1):
+            self.assertEqual(list(agent.candidates(state)), [])
+
+    def test_retry_and_install_cannot_change_active_worker(self):
+        self.project.mkdir()
+        agent.save(self.project / 'state.json', {'one': dict(status='running', worker_pid=os.getpid())})
+        with self.assertRaises(RuntimeError):
+            agent.retry(self.project, 'one')
+        data = {'mail_root': str(self.common), 'projects': {'one': {
+            'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
+            'state_dir': str(self.project), 'required_checks': []}}}
+        with patch.object(agent, 'settings', return_value={'smtp_test_accepted_at': 'yes'}), \
+                patch.object(agent, 'install') as install, self.assertRaises(RuntimeError):
+            runner.install_service(self.root / 'projects.json', data)
+        install.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()
