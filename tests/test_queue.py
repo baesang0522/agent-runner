@@ -37,6 +37,67 @@ class QueueTests(unittest.TestCase):
     def sync(self, found=None):
         return queue.synchronize(self.data, found)
 
+    def test_retry_lock_reason_survives_sync_until_retry_is_claimed(self):
+        task = self.task(status='retry_pending')
+        storage.save(self.root / 'a' / 'state.json', {'retry': task})
+        entry = self.sync()['entries'][0]
+        with self.worker_mocks(), patch.object(selection, 'validate'), storage.locked(self.root / 'a' / 'tasks' / 'issue-1'):
+            worker.once(self.root / 'a', queue_id=entry['id'])
+        self.assertEqual(self.sync()['entries'][0]['reason'], 'locked')
+
+    def test_real_scan_skips_locked_project_without_cancelling_its_candidates(self):
+        entries = self.sync({'a': [('a', self.task())], 'b': [('b', self.task(2))]})['entries']
+        finished = threading.Event()
+        errors = []
+        def scan():
+            try:
+                scheduler.scan(self.data)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+        with self.worker_mocks(), patch.object(selection, 'candidates', return_value=[]):
+            with storage.locked(self.root / 'a'):
+                thread = threading.Thread(target=scan, daemon=True)
+                thread.start()
+                skipped = finished.wait(.5)
+            thread.join(3)
+        self.assertTrue(skipped, '잠긴 A가 다른 프로젝트 스캔을 막음')
+        self.assertEqual(errors, [])
+        states = {e['key']: e['status'] for e in queue.read(self.common)['entries']}
+        self.assertEqual(states, {'a': 'pending', 'b': 'cancelled'})
+
+    def test_worker_skips_project_lock_and_releases_queue_during_remote_validation(self):
+        entries = self.sync({'a': [('a', self.task())], 'b': [('b', self.task(2))]})['entries']
+        finished = threading.Event()
+        errors = []
+        def run():
+            try:
+                worker.once(self.root / 'a', queue_id=entries[0]['id'])
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+        with self.worker_mocks(), patch.object(selection, 'validate'), \
+                patch.object(codex, 'execute', return_value=({'outcome':'done','report':'mock'},'mock')):
+            with storage.locked(self.root / 'a'):
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                skipped = finished.wait(.5)
+            thread.join(3)
+        self.assertTrue(skipped, 'worker가 프로젝트 잠금을 기다림')
+        self.assertEqual(errors, [])
+        self.assertEqual(queue.read(self.common)['entries'][0]['reason'], 'locked')
+        def validate(*args):
+            with storage.locked(queue.folder(self.common)):
+                pass
+            queue.move(self.data, entries[1]['id'], 'front')
+        with self.worker_mocks(), patch.object(selection, 'validate', side_effect=validate), \
+                patch.object(codex, 'execute', return_value=({'outcome':'done','report':'mock'},'mock')) as execute:
+            worker.once(self.root / 'a', queue_id=entries[0]['id'])
+        execute.assert_called_once()
+        self.assertTrue(queue.read(self.common)['manual_order'])
+
     def test_approval_time_and_ties_ignore_project_discovery_order(self):
         found = {'a': [('later', self.task(at='2026-12-02T00:00:00Z'))],
                  'b': [('first', self.task()), ('tie', self.task(2))]}

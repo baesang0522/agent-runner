@@ -20,26 +20,29 @@ def scan(data, names=None):
     for name in data['projects'] if names is None else names:
         root = configuration.select(data, name)
         try:
-            repository.prerequisites()
-            with storage.locked(root, wait=True):
-                found[name] = list(selection.candidates(storage.load_state(root)))
-                state = storage.load_state(root)
-                state.pop('_service', None)
-                storage.save(root / 'state.json', state)
-                mail.flush_mail(root)
-        except Exception as exc:
-            network = isinstance(exc, failures.GitHubConnectionError)
-            with storage.locked(root, wait=True):
-                state = storage.load_state(root)
-                status = 'network_wait' if network else 'blocked'
-                record = state.setdefault('_service', {})
-                if record.get('status') != status:
-                    record['started_at'] = storage.stamp()
-                record.update(status=status, stage='scan', reason='network' if network else 'service', error=str(exc))
-                storage.save(root / 'state.json', state)
-                if not network:
-                    mail.notice(root, '_service', record)
-                mail.flush_mail(root)
+            with storage.locked(root):
+                try:
+                    repository.prerequisites()
+                    found[name] = list(selection.candidates(storage.load_state(root)))
+                    state = storage.load_state(root)
+                    state.pop('_service', None)
+                    storage.save(root / 'state.json', state)
+                    mail.flush_mail(root)
+                except Exception as exc:
+                    network = isinstance(exc, failures.GitHubConnectionError)
+                    state = storage.load_state(root)
+                    status = 'network_wait' if network else 'blocked'
+                    record = state.setdefault('_service', {})
+                    if record.get('status') != status:
+                        record['started_at'] = storage.stamp()
+                    record.update(status=status, stage='scan', reason='network' if network else 'service', error=str(exc))
+                    storage.save(root / 'state.json', state)
+                    if not network:
+                        mail.notice(root, '_service', record)
+                    mail.flush_mail(root)
+        except BlockingIOError:
+            # 수집을 보류한 프로젝트의 기존 후보는 취소하지 않는다.
+            continue
     return queue.synchronize(data, found)
 
 

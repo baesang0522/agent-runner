@@ -225,7 +225,7 @@ class ParallelTests(unittest.TestCase):
         self.assertTrue(queue.read(self.common)['manual_order'])
         self.assertEqual(len(list((self.common / 'metrics' / 'project').glob('*.json'))), 3)
 
-    def test_move_racing_with_claim_waits_then_rejects_running_job(self):
+    def test_move_racing_with_claim_rejects_reserved_job_without_waiting(self):
         data, entries = self.queued_jobs()
         config = self.root / 'config.json'
         storage.save(config, data)
@@ -240,11 +240,9 @@ class ParallelTests(unittest.TestCase):
         mover = subprocess.Popen([sys.executable, '-c', code, str(config), entries[0]['id']],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.children.append(mover)
-        time.sleep(.1)
-        self.assertIsNone(mover.poll())
+        self.assertNotEqual(mover.wait(timeout=3), 0)
         (self.project / 'claim-release').touch()
         self.started('1')
-        self.assertNotEqual(mover.wait(timeout=10), 0)
         self.assertIn('대기 중인 작업만', mover.stderr.read())
         self.finish('1', child)
 

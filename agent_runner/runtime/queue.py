@@ -113,7 +113,10 @@ def reconcile(queue, data, discovered=None):
                 entry['task']['source_key'] = source
             if key in state:
                 if entry['status'] != 'starting' or task.get('status') != 'retry_pending':
-                    entry['status'], entry['reason'] = record_status(task)
+                    status, reason = record_status(task)
+                    if status == 'pending' and entry['status'] == 'pending' and not new_retry:
+                        reason = reason or entry['reason']
+                    entry['status'], entry['reason'] = status, reason
             else:
                 if entry['status'] != 'starting':
                     entry.update(status='pending', reason='')

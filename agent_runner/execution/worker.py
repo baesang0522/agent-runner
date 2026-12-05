@@ -27,15 +27,34 @@ def queued_selection(root, identifier, *, claim=False):
         if (claim and entry['status'] in ('pending', 'starting')
                 and sum(e['status'] == 'running' for e in data['entries']) >= storage.MAX_PARALLEL_TASKS):
             raise BlockingIOError('기존 실행 중인 작업이 공통 슬롯을 사용 중이다.')
-        try:
-            yield entry
-        finally:
+        if claim and entry['status'] in ('pending', 'starting'):
+            if (entry['status'] == 'starting' and entry.get('worker_pid') != os.getpid()
+                    and system.pid_alive(entry.get('worker_pid'))):
+                raise BlockingIOError('다른 worker가 예약한 작업이다.')
+            entry.update(status='starting', worker_pid=os.getpid())
             queue.save(common, data)
+        entry = dict(entry)
+    try:
+        yield entry
+    finally:
+        with storage.locked(queue.folder(common), wait=True):
+            data = queue.read(common)
+            current = next((e for e in data['entries'] if e['id'] == identifier), None)
+            if (current is not None and current['key'] == entry['key']
+                    and (not claim or current.get('worker_pid') == os.getpid())):
+                current.update(entry)
+                queue.save(common, data)
 
 
 def once(root, queue_id=None):
     with storage.worker_slot(root) as slot, ExitStack() as task_scope:
-        with queued_selection(root, queue_id, claim=True) as queued, storage.locked(root, wait=True):
+        with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
+            try:
+                startup.enter_context(storage.locked(root))
+            except BlockingIOError:
+                if queued is not None:
+                    queued.update(status='pending', reason='locked')
+                return
             if queued is not None and queued['status'] not in ('pending', 'starting'):
                 return
             if queued is not None:
