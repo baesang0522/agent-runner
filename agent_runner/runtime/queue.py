@@ -1,6 +1,5 @@
 """공통 작업 순서. 단계별 원본 상태는 프로젝트에 그대로 보존한다."""
 from datetime import datetime
-from contextlib import nullcontext
 import json
 from pathlib import Path
 
@@ -63,75 +62,81 @@ def record_status(record):
     return status, record.get('reason', '')
 
 
-def reconcile(queue, data, discovered=None, *, readonly=False):
-    """큐 잠금 안에서 호출. 상태 파일은 읽기만 하므로 전환 중단도 재실행 가능하다."""
+def reconcile(queue, data, discovered=None):
+    """원자적으로 교체된 상태를 읽는다. 큐 저장 호출자는 큐 잠금을 보유한다."""
     discovered = discovered or {}
     entries = queue['entries']
     by_id = {entry['id']: entry for entry in entries}
     added, retried = [], []
     for name, project in data['projects'].items():
         root = Path(project['state_dir'])
-        with nullcontext() if readonly else storage.locked(root, wait=True):
-            try:
-                state = storage.load_state(root)
-            except (OSError, ValueError):
-                for entry in entries:
-                    if entry['project'] == name:
-                        entry.update(status='blocked', reason='state_unreadable')
-                continue
-            records = [(k, r) for k, r in state.items() if r.get('role') in ('coder', 'reviewer') and r.get('number')]
-            candidates = [(k, t) for k, t in discovered.get(name, []) if k not in state]
-            for key, task in records + candidates:
-                identifier, origin = identity(project['repo'], key, task, state)
-                entry = by_id.get(identifier)
-                if entry is None:
-                    entry = dict(id=identifier, project=name, repo=project['repo'], key=key,
-                                 requested_at=origin.get('authorized_at') or task.get('authorized_at'),
-                                 steps=[], status='pending', reason='')
-                    by_id[identifier] = entry
-                    added.append(entry)
-                retry_at = task.get('retry_requested_at')
-                new_retry = (task.get('status') == 'retry_pending' and retry_at
-                             and approval_time(retry_at) is not None
-                             and (not entry.get('retry_requested_at') or retry_at > entry['retry_requested_at']))
+        try:
+            state = storage.load_state(root)
+        except (OSError, ValueError):
+            for entry in entries:
+                if entry['project'] == name:
+                    entry.update(status='blocked', reason='state_unreadable')
+            continue
+        records = [(k, r) for k, r in state.items() if r.get('role') in ('coder', 'reviewer') and r.get('number')]
+        candidates = [(k, t) for k, t in discovered.get(name, []) if k not in state]
+        for key, task in records + candidates:
+            identifier, origin = identity(project['repo'], key, task, state)
+            entry = by_id.get(identifier)
+            if entry is None:
+                entry = dict(id=identifier, project=name, repo=project['repo'], key=key,
+                             requested_at=origin.get('authorized_at') or task.get('authorized_at'),
+                             steps=[], status='pending', reason='')
+                by_id[identifier] = entry
+                added.append(entry)
+            if entry['key'] != key:
+                if key in state and record_status(task)[0] == 'running':
+                    entry['key'] = key
+                elif (entry['status'] == 'starting'
+                      or record_status(state.get(entry['key'], {}))[0] == 'running'):
+                    continue
+            retry_at = task.get('retry_requested_at')
+            new_retry = (task.get('status') == 'retry_pending' and retry_at
+                         and approval_time(retry_at) is not None
+                         and (not entry.get('retry_requested_at') or retry_at > entry['retry_requested_at']))
+            if key not in entry['steps'] or (key not in state and entry['key'] != key):
                 if key not in entry['steps']:
                     entry['steps'].append(key)
-                    entry.update(key=key, task=dict(task), status='pending', reason='')
-                if new_retry:
-                    entry.update(key=key, retry_requested_at=retry_at, requested_at=retry_at)
-                    retried.append(entry)
-                if entry['key'] != key:
-                    continue
-                entry['task'] = dict(task)
-                source = source_key(task, state)
-                if source:
-                    entry['task']['source_key'] = source
-                if key in state:
-                    if entry['status'] != 'starting' or task.get('status') != 'retry_pending':
-                        entry['status'], entry['reason'] = record_status(task)
-                else:
-                    if entry['status'] != 'starting':
-                        entry.update(status='pending', reason='')
-                    if approval_time(entry['requested_at']) is None:
-                        entry['requested_at'] = origin.get('authorized_at') or task.get('authorized_at')
-                    if approval_time(entry['requested_at']) is None:
-                        entry.update(status='blocked', reason='authorized_at_missing')
-            if name in discovered:
-                keys = {k for k, _ in discovered[name]}
-                for entry in entries + added:
-                    if (entry['project'] == name and entry['status'] == 'pending'
-                            and entry['key'] not in state and entry['key'] not in keys):
-                        entry.update(status='cancelled', reason='eligibility_changed')
+                entry.update(key=key, task=dict(task), status='pending', reason='')
+            if new_retry:
+                entry.update(key=key, retry_requested_at=retry_at, requested_at=retry_at)
+                retried.append(entry)
+            if entry['key'] != key:
+                continue
+            entry['task'] = dict(task)
+            source = source_key(task, state)
+            if source:
+                entry['task']['source_key'] = source
+            if key in state:
+                if entry['status'] != 'starting' or task.get('status') != 'retry_pending':
+                    entry['status'], entry['reason'] = record_status(task)
+            else:
+                if entry['status'] != 'starting':
+                    entry.update(status='pending', reason='')
+                if approval_time(entry['requested_at']) is None:
+                    entry['requested_at'] = origin.get('authorized_at') or task.get('authorized_at')
+                if approval_time(entry['requested_at']) is None:
+                    entry.update(status='blocked', reason='authorized_at_missing')
+        if name in discovered:
+            keys = {k for k, _ in discovered[name]}
             for entry in entries + added:
-                if (entry['project'] == name and entry['status'] == 'starting'
-                      and not system.pid_alive(entry.get('worker_pid'))):
-                    entry.update(status='pending', reason='dispatch_interrupted')
-                if entry['project'] == name and entry['status'] == 'pending':
-                    service = state.get('_service', {})
-                    if service.get('status') in ('network_wait', 'blocked'):
-                        entry['reason'] = service.get('reason', 'service')
-                    elif entry['reason'] in ('network', 'service'):
-                        entry['reason'] = ''
+                if (entry['project'] == name and entry['status'] == 'pending'
+                        and entry['key'] not in state and entry['key'] not in keys):
+                    entry.update(status='cancelled', reason='eligibility_changed')
+        for entry in entries + added:
+            if (entry['project'] == name and entry['status'] == 'starting'
+                  and not system.pid_alive(entry.get('worker_pid'))):
+                entry.update(status='pending', reason='dispatch_interrupted')
+            if entry['project'] == name and entry['status'] == 'pending':
+                service = state.get('_service', {})
+                if service.get('status') in ('network_wait', 'blocked'):
+                    entry['reason'] = service.get('reason', 'service')
+                elif entry['reason'] in ('network', 'service'):
+                    entry['reason'] = ''
     order = lambda e: (approval_time(e['requested_at']) if approval_time(e['requested_at']) is not None
                        else float('inf'), e['id'])
     entries.extend(sorted(added, key=order))
@@ -175,7 +180,7 @@ def move(data, identifier, direction):
 def snapshot(data):
     """메뉴바 조회는 원자적으로 교체된 로컬 파일만 읽고 상태를 변경하지 않는다."""
     common = Path(data['mail_root'])
-    queue = reconcile(read(common), data, readonly=True)
+    queue = reconcile(read(common), data)
     result = []
     position = 0
     for entry in queue['entries']:

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -90,6 +91,95 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(storage.load_state(self.root / 'a'), state)
         with self.assertRaises(ValueError):
             queue.move(self.data, result['entries'][1]['id'], 'front')
+
+    def test_reapproved_managed_review_preserves_live_step_until_completion(self):
+        coder = self.task(status='done', pr=10, worktree='/mock', head='head')
+        review = dict(role='reviewer', number=10, grant=11, head='head', base='base',
+                      source_key='coder', status='running', worker_pid=os.getpid())
+        state = {'coder': coder, 'old-review': review}
+        storage.save(self.root / 'a' / 'state.json', state)
+        first = self.sync()['entries'][0]
+        pr = dict(number=10, state='open', draft=False, user={'login': 'example'},
+                  head={'sha': 'head', 'ref': 'codex/issue-1-local-agent', 'repo': {'full_name': 'example/a'}},
+                  base={'sha': 'base', 'ref': 'main'}, merged=False, mergeable=True)
+        with patch.object(github, 'pages', side_effect=[[], [pr]]), \
+                patch.object(github, 'api', side_effect=lambda path: {'behind_by': 0} if '/compare/' in path else pr), \
+                patch.object(selection, 'current_base', return_value='base'), \
+                patch.object(selection, 'label_authorization', side_effect=lambda number, label, **kw: 1 if number == 1 else 12):
+            found = {'a': list(selection.candidates(state))}
+        self.assertEqual(len(found['a']), 1)
+        for _ in range(2):
+            entries = self.sync(found)['entries']
+            self.assertEqual(len(entries), 1)
+            self.assertEqual((entries[0]['id'], entries[0]['key'], entries[0]['status']),
+                             (first['id'], 'old-review', 'running'))
+            self.assertEqual(sum(e['status'] == 'running' for e in entries), 1)
+            self.assertEqual(queue.snapshot(self.data)[0]['status'], 'running')
+            with self.assertRaises(ValueError):
+                queue.move(self.data, first['id'], 'front')
+        self.assertEqual(storage.load_state(self.root / 'a'), state)
+        # 이전 버전이 새 후보를 pending으로 덮어쓴 큐도 살아 있는 원본 단계로 복원한다.
+        current = queue.read(self.common)
+        new_key, new_task = found['a'][0]
+        current['entries'][0].update(key=new_key, task=new_task, status='pending')
+        current['entries'][0]['steps'].append(new_key)
+        with storage.locked(queue.folder(self.common)):
+            queue.save(self.common, current)
+        restored = self.sync(found)['entries'][0]
+        self.assertEqual((restored['key'], restored['status']), ('old-review', 'running'))
+        state['old-review']['status'] = 'done'
+        storage.save(self.root / 'a' / 'state.json', state)
+        entry = self.sync(found)['entries'][0]
+        self.assertEqual((entry['key'], entry['status']), (found['a'][0][0], 'pending'))
+        self.assertEqual(entry['steps'], ['coder', 'old-review', found['a'][0][0]])
+
+    def test_new_review_candidate_preserves_launch_reservation(self):
+        storage.save(self.root / 'a' / 'state.json', {'coder': self.task(status='done', pr=10)})
+        review = dict(role='reviewer', number=10, grant=11, head='head', base='base', source_key='coder')
+        current = self.sync({'a': [('review', review)]})
+        current['entries'][0].update(status='starting', worker_pid=os.getpid())
+        with storage.locked(queue.folder(self.common)):
+            queue.save(self.common, current)
+        entry = self.sync({'a': [('new-review', dict(review, grant=12))]})['entries'][0]
+        self.assertEqual((entry['key'], entry['status']), ('review', 'starting'))
+        with self.assertRaises(ValueError):
+            queue.move(self.data, entry['id'], 'front')
+
+    def test_scheduler_dispatches_other_project_while_project_lock_is_held(self):
+        storage.save(self.root / 'a' / 'state.json', {
+            'preparing': self.task(status='running', worker_pid=os.getpid())})
+        found = {'b': [('independent', self.task(2))]}
+        dispatched = threading.Event()
+        errors, results = [], []
+        locks = ExitStack()
+        def scan(data):
+            current = self.sync(found)
+            locks.enter_context(storage.locked(self.root / 'a'))
+            return current
+        def start(command):
+            self.assertEqual(command[command.index('--project') + 1], 'b')
+            dispatched.set()
+            return MagicMock(pid=os.getpid(), poll=lambda: 0, wait=lambda **kw: 0)
+        def schedule():
+            try:
+                results.append(scheduler.schedule(self.root / 'config.json', self.data))
+            except BaseException as exc:
+                errors.append(exc)
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(scheduler, 'scan', side_effect=scan), \
+                patch.object(scheduler.subprocess, 'Popen', side_effect=start), \
+                patch.object(scheduler.time, 'sleep'):
+            thread = threading.Thread(target=schedule, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(dispatched.wait(2), '프로젝트 A 잠금이 B의 빈 슬롯 배정을 막았다.')
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+            finally:
+                locks.close()
+                thread.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [0])
 
     def test_retry_is_appended_and_crash_before_queue_save_recovers_from_state(self):
         state = {'old': self.task(status='blocked', report='preserved', merge_commit='merge')}
