@@ -36,7 +36,8 @@ GitHub Approve·병합·보호 규칙 변경·강제 push·Worktree 삭제는 Ag
 시작 head: {task['head']}, 반영할 {context.BASE} base: {task['base']}, 승인 이벤트: {task['grant']}.
 작업 시작과 push 직전에 Issue의 agent:implement 마지막 이벤트가 같은 소유자 승인인지,
 Issue가 열려 있고 PR이 같은 작성자·소스 저장소·브랜치·기준 브랜치의 열린 PR인지,
-원격 head/base가 위 SHA와 같은지 다시 조회한다. 다르면 덮어쓰지 말고 blocked로 중단한다.
+원격 PR head와 기준 브랜치의 실제 참조(refs/heads/{context.BASE})가 위 SHA와 같은지 다시 조회한다.
+PR 응답의 base.sha는 이전 값일 수 있으므로 기준은 git ls-remote 또는 Git refs API로 확인한다. 다르면 덮어쓰지 말고 blocked로 중단한다.
 로컬 HEAD가 시작 head이고 미커밋·미추적·무시된 파일이 없는지 확인한 다음 지정 base SHA를 git merge --no-overwrite-ignore로 반영한다.
 무시된 파일도 덮어쓰거나 지우지 않는다. 파일 충돌로 진행할 수 없으면 보존하고 중단한다.
 실제 충돌은 기존 기능을 보존하며 해결하고 프로젝트 준비·필수 검증을 모두 실행한 후 커밋·일반 push한다.
