@@ -1,6 +1,7 @@
 """공통 실행기 설정과 프로젝트 간 격리를 검증한다."""
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -13,7 +14,7 @@ from agent_runner.github import client as github, repository, selection, verific
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
 from agent_runner.projects import configuration as project_config, context, registration
-from agent_runner.runtime import state as storage, system
+from agent_runner.runtime import queue, state as storage, system
 from agent_runner.service import scheduler
 
 
@@ -83,11 +84,15 @@ class CommonRunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             project_config.load_config(self.config)
 
-    def test_round_robin_uses_separate_worker_processes(self):
-        child=MagicMock()
+    def test_global_queue_uses_separate_worker_processes(self):
+        child=MagicMock(pid=os.getpid())
         child.wait.return_value=0
         child.poll.return_value=0
-        with patch.object(scheduler.subprocess,'Popen',return_value=child) as start:
+        found = {name: [(name, dict(role='coder', number=1, grant=1, authorized_at='2026-12-01T00:00:00Z'))]
+                 for name in self.data['projects']}
+        with patch.object(scheduler.subprocess,'Popen',return_value=child) as start, \
+                patch.object(system, 'on_ac_power', return_value=True), patch.object(time, 'sleep'), \
+                patch.object(scheduler, 'scan', side_effect=lambda data: queue.synchronize(data, found)):
             scheduler.schedule(self.config,self.data)
             scheduler.schedule(self.config,self.data)
         commands=[c.args[0] for c in start.call_args_list]
@@ -101,9 +106,13 @@ class CommonRunnerTests(unittest.TestCase):
 
     def test_single_project_launches_two_workers_before_waiting(self):
         self.data['projects'].pop('two')
-        child = MagicMock()
+        child = MagicMock(pid=os.getpid())
         child.poll.return_value = 0
-        with patch.object(scheduler.subprocess, 'Popen', return_value=child) as start:
+        found = {'one': [(str(n), dict(role='coder', number=n, grant=n, authorized_at='2026-12-01T00:00:00Z'))
+                         for n in (1, 2)]}
+        with patch.object(scheduler.subprocess, 'Popen', return_value=child) as start, \
+                patch.object(system, 'on_ac_power', return_value=True), patch.object(time, 'sleep'), \
+                patch.object(scheduler, 'scan', side_effect=lambda data: queue.synchronize(data, found)):
             def wait():
                 self.assertEqual(start.call_count, 2)
                 return 0

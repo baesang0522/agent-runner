@@ -21,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=paths.DEFAULT_CONFIG)
     parser.add_argument('--project')
+    parser.add_argument('--queue-id', help=argparse.SUPPRESS)
     parser.add_argument('command', choices=['once', 'install', 'stop', 'check', 'status', 'retry',
                                           'pending', 'register', 'configure-mail', 'mail-test'])
     parser.add_argument('key', nargs='?')
@@ -33,6 +34,8 @@ def main():
     parser.add_argument('--timeout-minutes', type=int, default=60)
     parser.add_argument('--timings', action='store_true', help='status에 실행별 단계 시간 표시')
     args = parser.parse_args()
+    if args.queue_id and (args.command != 'once' or not args.project):
+        parser.error('--queue-id는 프로젝트 worker의 once에서만 사용할 수 있다.')
     if args.timings and args.command != 'status':
         parser.error('--timings는 status에서만 사용할 수 있다.')
     if args.timings and args.key and not args.project:
@@ -66,8 +69,8 @@ def main():
             mail.configure(mail_root, args.sender, args.recipient, args.timeout_minutes)
         elif args.command == 'mail-test':
             mail.mail_test(mail_root)
-        elif args.command == 'once' and not args.project:
-            status = scheduler.schedule(path, data)
+        elif args.command == 'once' and not args.queue_id:
+            status = scheduler.schedule(path, data, project=args.project)
             if not status:
                 scheduler.mark_service_error(mail_root, None)
             if status:
@@ -83,7 +86,7 @@ def main():
                 raise ValueError('이 명령에는 --project ID가 필요하다.')
             root = project_config.select(data, args.project)
             if args.command == 'once':
-                worker.once(root)
+                worker.once(root, queue_id=args.queue_id)
             elif args.command == 'check':
                 repository.prerequisites()
                 print(f'{args.project}: 인증·도구·스킬 확인 완료, 전원 연결={system.on_ac_power()}')

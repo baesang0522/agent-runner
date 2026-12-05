@@ -12,7 +12,7 @@ import sys
 
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration
-from agent_runner.runtime import errors as failures, state as storage, system
+from agent_runner.runtime import errors as failures, queue, state as storage, system
 from agent_runner.service import launchd
 
 
@@ -99,6 +99,7 @@ def snapshot(path):
             item['error'] = f'작업 기록을 읽지 못했어: {exc}'
     tasks.sort(key=lambda t: t['started_at'], reverse=True)
     return {'service': service_status(), 'projects': projects, 'tasks': tasks,
+            'queue': queue.snapshot(data),
             'capacity': storage.MAX_PARALLEL_TASKS, 'checked_at': now.isoformat()}
 
 
@@ -128,15 +129,19 @@ def register_project(path, config_path, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('command', choices=['status', 'inspect', 'register'])
+    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move'])
     parser.add_argument('--path', type=Path)
     parser.add_argument('--id')
+    parser.add_argument('--direction', choices=['front', 'up', 'down'])
     args = parser.parse_args()
     os.umask(0o077)
     try:
         with redirect_stdout(io.StringIO()):
             if args.command == 'status':
                 result = snapshot(args.config)
+            elif args.command == 'move':
+                queue.move(configuration(args.config), args.id, args.direction)
+                result = {'message': '대기 순서를 변경했어.'}
             else:
                 if args.path is None:
                     raise ValueError('프로젝트 폴더를 선택해 줘.')

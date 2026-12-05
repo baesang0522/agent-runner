@@ -1,41 +1,119 @@
-"""별도 worker 프로세스 순환 실행과 서비스 오류 알림."""
+"""공통 큐를 수집하고 빈 worker 슬롯을 보충한다."""
 import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 from agent_runner import paths
+from agent_runner.github import repository, selection
 from agent_runner.notifications import mail
-from agent_runner.runtime import state as storage
+from agent_runner.projects import configuration
+from agent_runner.runtime import errors as failures, queue, state as storage, system
 
 
-def schedule(path, data):
-    """최대 두 작업을 별도 프로세스로 실행하고 다음 프로젝트 순서를 보존한다."""
-    root = Path(data['mail_root'])
-    with storage.locked(root):
-        names = list(data['projects'])
-        if not names:
-            print('등록된 프로젝트 없음', flush=True)
-            return
-        cursor_path = root / 'scheduler.json'
-        cursor = json.loads(cursor_path.read_text()).get('next', 0) if cursor_path.exists() else 0
-        storage.save(cursor_path, {'next': (cursor + storage.MAX_PARALLEL_TASKS) % len(names)})
-        children = []
+SCAN_INTERVAL = 60
+
+
+def scan(data, names=None):
+    found = {}
+    for name in data['projects'] if names is None else names:
+        root = configuration.select(data, name)
         try:
-            for offset in range(storage.MAX_PARALLEL_TASKS):
-                name = names[(cursor + offset) % len(names)]
-                print(f'프로젝트 확인: {name}', flush=True)
-                children.append(subprocess.Popen([
-                    sys.executable, str(paths.HERE / 'runner.py'), '--config', str(path),
-                    '--project', name, 'once']))
-            # shortcut: 한 쌍이 끝나면 다음 주기에 보충한다. 상시 큐가 필요해지면 개선한다.
-            statuses = [child.wait() for child in children]
-            return next((status for status in statuses if status), 0)
+            repository.prerequisites()
+            with storage.locked(root, wait=True):
+                found[name] = list(selection.candidates(storage.load_state(root)))
+                state = storage.load_state(root)
+                state.pop('_service', None)
+                storage.save(root / 'state.json', state)
+                mail.flush_mail(root)
+        except Exception as exc:
+            network = isinstance(exc, failures.GitHubConnectionError)
+            with storage.locked(root, wait=True):
+                state = storage.load_state(root)
+                status = 'network_wait' if network else 'blocked'
+                record = state.setdefault('_service', {})
+                if record.get('status') != status:
+                    record['started_at'] = storage.stamp()
+                record.update(status=status, stage='scan', reason='network' if network else 'service', error=str(exc))
+                storage.save(root / 'state.json', state)
+                if not network:
+                    mail.notice(root, '_service', record)
+                mail.flush_mail(root)
+    return queue.synchronize(data, found)
+
+
+def schedule(path, data, project=None):
+    """공통 순서에서 빈 슬롯을 보충한다. 빈 큐는 다음 서비스 주기까지 쉰다."""
+    root = Path(data['mail_root'])
+    if project is not None and project not in data['projects']:
+        raise ValueError(f'등록되지 않은 프로젝트: {project}')
+    with storage.locked(root):
+        if not data['projects'] or not system.on_ac_power():
+            return 0
+        current = scan(data)
+        last_scan = time.monotonic()
+        children, attempted = {}, set()
+        status = 0
+        try:
+            while True:
+                completed = []
+                for identifier, child in list(children.items()):
+                    result = child.poll()
+                    if result is not None:
+                        status = status or result
+                        child.wait()
+                        del children[identifier]
+                        completed.append(identifier)
+                if completed:
+                    with storage.locked(queue.folder(root), wait=True):
+                        current = queue.read(root)
+                        for entry in current['entries']:
+                            if entry['id'] in completed and entry['status'] == 'starting':
+                                entry.update(status='pending', reason='worker_did_not_start')
+                        queue.save(root, current)
+                current = queue.synchronize(data)
+                if any(e['id'] in completed and e['status'] in ('awaiting', 'done', 'blocked')
+                       for e in current['entries']):
+                    waiting = {e['id'] for e in current['entries']
+                               if e['reason'] in ('locked', 'active_process', 'worker_did_not_start')}
+                    attempted = {token for token in attempted if token[0] not in waiting}
+                now = time.monotonic()
+                due = now - last_scan >= SCAN_INTERVAL
+                handoffs = {e['project'] for e in current['entries']
+                            if e['id'] in completed and e['status'] in ('awaiting', 'done')}
+                if due or handoffs:
+                    current = scan(data, names=None if due else sorted(handoffs))
+                    if due:
+                        last_scan = now
+                        attempted.clear()
+                # Selection and launch reservation share the same lock as menu-bar moves.
+                with storage.locked(queue.folder(root), wait=True):
+                    current = queue.reconcile(queue.read(root), data)
+                    occupied = sum(e['status'] in ('running', 'starting') for e in current['entries'])
+                    for entry in current['entries']:
+                        token = (entry['id'], entry['key'], entry.get('retry_requested_at'))
+                        if (len(children) >= storage.MAX_PARALLEL_TASKS or occupied >= storage.MAX_PARALLEL_TASKS
+                                or entry['status'] != 'pending' or entry['id'] in children or token in attempted
+                                or entry['reason'] in ('network', 'service')
+                                or (project is not None and entry['project'] != project)):
+                            continue
+                        attempted.add(token)
+                        child = subprocess.Popen([
+                            sys.executable, str(paths.HERE / 'runner.py'), '--config', str(path),
+                            '--project', entry['project'], '--queue-id', entry['id'], 'once'])
+                        children[entry['id']] = child
+                        entry.update(status='starting', worker_pid=child.pid)
+                        occupied += 1
+                        queue.save(root, current)
+                if not children:
+                    return status
+                time.sleep(1)
         finally:
-            for child in children:
+            for child in children.values():
                 if child.poll() is None:
                     child.terminate()
-            for child in children:
+            for child in children.values():
                 if child.poll() is None:
                     try:
                         child.wait(timeout=70)

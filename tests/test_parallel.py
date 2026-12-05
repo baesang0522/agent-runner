@@ -14,7 +14,7 @@ from agent_runner.github import client as github, repository, selection
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
 from agent_runner.projects import context
-from agent_runner.runtime import errors as failures, state as storage, system
+from agent_runner.runtime import errors as failures, queue, state as storage, system
 from agent_runner.service import launchd
 
 
@@ -31,7 +31,7 @@ from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, state as storage, system
 
 
-root, common = map(Path, sys.argv[1:])
+root, common = map(Path, sys.argv[1:3])
 context.set_project({'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
                'auto_merge': True, 'required_checks': []}, common, common / 'metrics' / root.name)
 system.on_ac_power = lambda: True
@@ -39,6 +39,15 @@ repository.prerequisites = lambda: None
 mail.send_mail = lambda *args: (_ for _ in ()).throw(AssertionError('mail forbidden'))
 selection.candidates = lambda state: ((k, t) for k, t in json.loads((root / 'jobs.json').read_text()).items()
                               if k not in state)
+def validate(task, state):
+    if (root / 'claim-gate').exists():
+        (root / 'claim-selected').touch()
+        deadline = time.monotonic() + 10
+        while not (root / 'claim-release').exists():
+            if time.monotonic() > deadline:
+                raise RuntimeError('claim timeout')
+            time.sleep(.01)
+selection.validate = validate
 repository.prepare = lambda root, task: root / 'worktrees' / str(task['number'])
 verification.verify_result = lambda task, path: {'pr': task.get('pr', task['number'] + 100)} if task['role'] == 'coder' else {}
 def execute(root, key, task, path, state, slot=None):
@@ -63,7 +72,7 @@ def finalize(root, key, state):
         log.write(key + ' exit\n')
 lifecycle.finalize = finalize
 try:
-    worker.once(root)
+    worker.once(root, queue_id=sys.argv[3] if len(sys.argv) > 3 else None)
 except BlockingIOError:
     pass
 '''
@@ -93,8 +102,11 @@ class ParallelTests(unittest.TestCase):
         root.mkdir(exist_ok=True)
         storage.save(root / 'jobs.json', jobs)
 
-    def start(self, root=None):
-        child = subprocess.Popen([sys.executable, '-c', WORKER, str(root or self.project), str(self.common)],
+    def start(self, root=None, queue_id=None):
+        command = [sys.executable, '-c', WORKER, str(root or self.project), str(self.common)]
+        if queue_id:
+            command.append(queue_id)
+        child = subprocess.Popen(command,
                                  cwd=Path(__file__).resolve().parents[1], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.PIPE, text=True)
         self.children.append(child)
@@ -182,6 +194,59 @@ class ParallelTests(unittest.TestCase):
         child.wait(timeout=5)
         with storage.worker_slot(self.project), storage.worker_slot(self.project):
             pass
+
+    def queued_jobs(self):
+        jobs = {str(n): dict(role='coder', number=n, grant=n, authorized_at='2026-12-01T00:00:00Z')
+                for n in (1, 2, 3)}
+        self.jobs(jobs)
+        data = {'mail_root': str(self.common), 'projects': {'project': dict(
+            context.PROJECT, state_dir=str(self.project))}}
+        entries = queue.synchronize(data, {'project': list(jobs.items())})['entries']
+        return data, entries
+
+    def test_queued_workers_and_manual_once_share_capacity_and_persist_moves(self):
+        data, entries = self.queued_jobs()
+        first = self.start(queue_id=entries[0]['id'])
+        self.started('1')
+        second = self.start(queue_id=entries[1]['id'])
+        self.started('2')
+        with self.assertRaises(ValueError):
+            queue.move(data, entries[0]['id'], 'front')
+        queue.move(data, entries[2]['id'], 'front')
+        third = self.start()
+        self.assertEqual(third.wait(timeout=10), 0, third.stderr.read())
+        self.assertFalse((self.project / '3.started').exists())
+        self.finish('1', first)
+        third = self.start(queue_id=entries[2]['id'])
+        self.started('3')
+        self.assertIsNone(second.poll())
+        self.finish('3', third)
+        self.finish('2', second)
+        self.assertTrue(queue.read(self.common)['manual_order'])
+        self.assertEqual(len(list((self.common / 'metrics' / 'project').glob('*.json'))), 3)
+
+    def test_move_racing_with_claim_waits_then_rejects_running_job(self):
+        data, entries = self.queued_jobs()
+        config = self.root / 'config.json'
+        storage.save(config, data)
+        (self.project / 'claim-gate').touch()
+        child = self.start(queue_id=entries[0]['id'])
+        deadline = time.monotonic() + 10
+        while not (self.project / 'claim-selected').exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        code = ('import json, sys; from agent_runner.runtime import queue; '
+                'queue.move(json.load(open(sys.argv[1])), sys.argv[2], "down")')
+        mover = subprocess.Popen([sys.executable, '-c', code, str(config), entries[0]['id']],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.children.append(mover)
+        time.sleep(.1)
+        self.assertIsNone(mover.poll())
+        (self.project / 'claim-release').touch()
+        self.started('1')
+        self.assertNotEqual(mover.wait(timeout=10), 0)
+        self.assertIn('대기 중인 작업만', mover.stderr.read())
+        self.finish('1', child)
 
     def test_rework_excludes_same_pr_review_and_same_issue_coder(self):
         self.jobs({'rework': dict(role='coder', number=1, pr=10, rework=True, source_key='coder')})

@@ -13,6 +13,26 @@ import SwiftUI
     @Published var registrationMessage: String?
     @Published var registrationFailed = false
     @Published var selectedProject = ""
+    @Published var moving = false
+    @Published var queueError: String?
+
+    func move(_ item: QueuedJob, direction: String) {
+        guard !moving, item.status == "pending" else { return }
+        moving = true
+        queueError = nil
+        Task {
+            defer { moving = false }
+            do {
+                _ = try await Task.detached {
+                    try Backend.request(["move", "--id", item.id, "--direction", direction])
+                }.value
+                refresh()
+            } catch {
+                queueError = error.localizedDescription
+                refresh()
+            }
+        }
+    }
 
     var jobs: [Job] { snapshot?.tasks ?? [] }
     var running: [Job] { jobs.filter { $0.status == "running" } }

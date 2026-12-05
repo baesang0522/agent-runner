@@ -16,6 +16,15 @@ import Foundation
         let auth = try job(role: "service", status: "blocked")
         assert(auth.isServiceNotice && !auth.needsAttention)
         assert(statusName(auth) == "실행기 안내")
+        let queuedData = try JSONSerialization.data(withJSONObject: [
+            "id": "example/project:issue-1:2", "project": "demo", "repo": "example/project",
+            "number": 1, "role": "coder", "status": "pending", "stage": "coder", "position": 1, "reason": ""
+        ])
+        let queued = try JSONDecoder().decode(QueuedJob.self, from: queuedData)
+        assert(queued.position == 1 && queued.number == 1 && queued.status == "pending")
+        assert(statusName(queued.status) == "대기 중")
+        assert(statusName("starting") == "실행 준비 중")
+        assert(queueReason("locked") == "같은 작업 사용 중")
         for role in ["coder", "reviewer"] {
             for status in ["blocked", "interrupted", "unknown", "network_wait"] {
                 let failed = try job(role: role, status: status)
