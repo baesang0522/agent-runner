@@ -1,0 +1,485 @@
+"""공통 큐의 순서·전환·실행 경계를 비민감 임시 상태로 검증한다."""
+from contextlib import ExitStack, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import MagicMock, patch
+
+from agent_runner.execution import codex, worker
+from agent_runner.github import client as github, lifecycle, repository, selection, verification
+from agent_runner.projects import configuration, context
+from agent_runner.runtime import errors as failures, queue, state as storage, system
+from agent_runner.notifications import mail
+from agent_runner.service import scheduler
+
+
+class QueueTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.common = self.root / 'common'
+        self.data = {'mail_root': str(self.common), 'projects': {
+            name: dict(repo=f'example/{name}', actor='example', base_branch='main',
+                       state_dir=str(self.root / name), required_checks=[], auto_merge=False)
+            for name in ('a', 'b')}}
+        for name in self.data['projects']:
+            (self.root / name).mkdir()
+        configuration.select(self.data, 'a')
+
+    def task(self, number=1, at='2026-12-01T00:00:00Z', **extra):
+        return dict(role='coder', number=number, grant=number, authorized_at=at, **extra)
+
+    def sync(self, found=None):
+        return queue.synchronize(self.data, found)
+
+    def test_retry_lock_reason_survives_sync_until_retry_is_claimed(self):
+        task = self.task(status='retry_pending')
+        storage.save(self.root / 'a' / 'state.json', {'retry': task})
+        entry = self.sync()['entries'][0]
+        with self.worker_mocks(), patch.object(selection, 'validate'), storage.locked(self.root / 'a' / 'tasks' / 'issue-1'):
+            worker.once(self.root / 'a', queue_id=entry['id'])
+        self.assertEqual(self.sync()['entries'][0]['reason'], 'locked')
+
+    def test_real_scan_skips_locked_project_without_cancelling_its_candidates(self):
+        entries = self.sync({'a': [('a', self.task())], 'b': [('b', self.task(2))]})['entries']
+        finished = threading.Event()
+        errors = []
+        def scan():
+            try:
+                scheduler.scan(self.data)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+        with self.worker_mocks(), patch.object(selection, 'candidates', return_value=[]):
+            with storage.locked(self.root / 'a'):
+                thread = threading.Thread(target=scan, daemon=True)
+                thread.start()
+                skipped = finished.wait(.5)
+            thread.join(3)
+        self.assertTrue(skipped, '잠긴 A가 다른 프로젝트 스캔을 막음')
+        self.assertEqual(errors, [])
+        states = {e['key']: e['status'] for e in queue.read(self.common)['entries']}
+        self.assertEqual(states, {'a': 'pending', 'b': 'cancelled'})
+
+    def test_worker_skips_project_lock_and_releases_queue_during_remote_validation(self):
+        entries = self.sync({'a': [('a', self.task())], 'b': [('b', self.task(2))]})['entries']
+        finished = threading.Event()
+        errors = []
+        def run():
+            try:
+                worker.once(self.root / 'a', queue_id=entries[0]['id'])
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+        with self.worker_mocks(), patch.object(selection, 'validate'), \
+                patch.object(codex, 'execute', return_value=({'outcome':'done','report':'mock'},'mock')):
+            with storage.locked(self.root / 'a'):
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                skipped = finished.wait(.5)
+            thread.join(3)
+        self.assertTrue(skipped, 'worker가 프로젝트 잠금을 기다림')
+        self.assertEqual(errors, [])
+        self.assertEqual(queue.read(self.common)['entries'][0]['reason'], 'locked')
+        def validate(*args):
+            with storage.locked(queue.folder(self.common)):
+                pass
+            queue.move(self.data, entries[1]['id'], 'front')
+        with self.worker_mocks(), patch.object(selection, 'validate', side_effect=validate), \
+                patch.object(codex, 'execute', return_value=({'outcome':'done','report':'mock'},'mock')) as execute:
+            worker.once(self.root / 'a', queue_id=entries[0]['id'])
+        execute.assert_called_once()
+        self.assertTrue(queue.read(self.common)['manual_order'])
+
+    def test_approval_time_and_ties_ignore_project_discovery_order(self):
+        found = {'a': [('later', self.task(at='2026-12-02T00:00:00Z'))],
+                 'b': [('first', self.task()), ('tie', self.task(2))]}
+        result = self.sync(found)
+        self.assertEqual([e['key'] for e in result['entries']], ['first', 'tie', 'later'])
+        self.assertEqual(result, self.sync(dict(reversed(list(found.items())))))
+        self.assertEqual(len(queue.read(self.common)['entries']), 3)
+
+    def test_move_persists_and_new_batch_appends_sorted(self):
+        found = {'a': [(str(n), self.task(n)) for n in (1, 2, 3)]}
+        entries = self.sync(found)['entries']
+        queue.move(self.data, entries[2]['id'], 'front')
+        self.assertEqual([e['key'] for e in queue.read(self.common)['entries']], ['3', '1', '2'])
+        found['b'] = [('new-late', self.task(5, '2026-12-03T00:00:00Z')),
+                      ('new-early', self.task(4, '2026-11-01T00:00:00Z'))]
+        self.assertEqual([e['key'] for e in self.sync(found)['entries']],
+                         ['3', '1', '2', 'new-early', 'new-late'])
+        queue.move(self.data, entries[2]['id'], 'up')
+        queue.move(self.data, entries[2]['id'], 'down')
+        self.assertEqual(queue.read(self.common)['entries'][1]['key'], '3')
+
+    def test_missing_approval_time_never_uses_discovery_time(self):
+        entry = self.sync({'a': [('unknown', self.task(at=None))]})['entries'][0]
+        self.assertEqual((entry['status'], entry['reason']), ('blocked', 'authorized_at_missing'))
+        self.assertIsNone(entry['requested_at'])
+
+    def test_coder_review_rework_share_identity_and_old_records_survive(self):
+        coder = self.task(status='done', pr=10, worktree='/mock/worktree')
+        storage.save(self.root / 'a' / 'state.json', {'coder': coder})
+        first = self.sync()['entries'][0]
+        review = dict(role='reviewer', number=10, grant=None, head='head', base='base', source_key='coder')
+        entry = self.sync({'a': [('review', review)]})['entries'][0]
+        self.assertEqual(entry['id'], first['id'])
+        self.assertEqual(entry['steps'], ['coder', 'review'])
+        rework = self.task(pr=10, rework=True, source_key='coder', rework_attempt=1)
+        state = {'coder': coder, 'review': dict(review, status='done')}
+        storage.save(self.root / 'a' / 'state.json', state)
+        entries = self.sync({'a': [('rework', rework)]})['entries']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['steps'], ['coder', 'review', 'rework'])
+        self.assertEqual(storage.load_state(self.root / 'a'), state)
+
+    def test_migration_is_repeatable_and_does_not_restart_completed_or_live_work(self):
+        state = {'done': self.task(status='done'),
+                 'live': self.task(2, status='running', worker_pid=os.getpid()),
+                 'stopped': self.task(3, status='running', worker_pid=999999999),
+                 'blocked': self.task(4, status='blocked', reason='ci', merge_commit='merge', cleanup='pending')}
+        storage.save(self.root / 'a' / 'state.json', state)
+        result = self.sync()
+        self.assertEqual([e['status'] for e in result['entries']], ['done', 'running', 'blocked', 'blocked'])
+        self.assertEqual(result, self.sync())
+        self.assertEqual(storage.load_state(self.root / 'a'), state)
+        with self.assertRaises(ValueError):
+            queue.move(self.data, result['entries'][1]['id'], 'front')
+
+    def test_reapproved_managed_review_preserves_live_step_until_completion(self):
+        coder = self.task(status='done', pr=10, worktree='/mock', head='head')
+        review = dict(role='reviewer', number=10, grant=11, head='head', base='base',
+                      source_key='coder', status='running', worker_pid=os.getpid())
+        state = {'coder': coder, 'old-review': review}
+        storage.save(self.root / 'a' / 'state.json', state)
+        first = self.sync()['entries'][0]
+        pr = dict(number=10, state='open', draft=False, user={'login': 'example'},
+                  head={'sha': 'head', 'ref': 'codex/issue-1-local-agent', 'repo': {'full_name': 'example/a'}},
+                  base={'sha': 'base', 'ref': 'main'}, merged=False, mergeable=True)
+        with patch.object(github, 'pages', side_effect=[[], [pr]]), \
+                patch.object(github, 'api', side_effect=lambda path: {'behind_by': 0} if '/compare/' in path else pr), \
+                patch.object(selection, 'current_base', return_value='base'), \
+                patch.object(selection, 'label_authorization', side_effect=lambda number, label, **kw: 1 if number == 1 else 12):
+            found = {'a': list(selection.candidates(state))}
+        self.assertEqual(len(found['a']), 1)
+        for _ in range(2):
+            entries = self.sync(found)['entries']
+            self.assertEqual(len(entries), 1)
+            self.assertEqual((entries[0]['id'], entries[0]['key'], entries[0]['status']),
+                             (first['id'], 'old-review', 'running'))
+            self.assertEqual(sum(e['status'] == 'running' for e in entries), 1)
+            self.assertEqual(queue.snapshot(self.data)[0]['status'], 'running')
+            with self.assertRaises(ValueError):
+                queue.move(self.data, first['id'], 'front')
+        self.assertEqual(storage.load_state(self.root / 'a'), state)
+        # 이전 버전이 새 후보를 pending으로 덮어쓴 큐도 살아 있는 원본 단계로 복원한다.
+        current = queue.read(self.common)
+        new_key, new_task = found['a'][0]
+        current['entries'][0].update(key=new_key, task=new_task, status='pending')
+        current['entries'][0]['steps'].append(new_key)
+        with storage.locked(queue.folder(self.common)):
+            queue.save(self.common, current)
+        restored = self.sync(found)['entries'][0]
+        self.assertEqual((restored['key'], restored['status']), ('old-review', 'running'))
+        state['old-review']['status'] = 'done'
+        storage.save(self.root / 'a' / 'state.json', state)
+        entry = self.sync(found)['entries'][0]
+        self.assertEqual((entry['key'], entry['status']), (found['a'][0][0], 'pending'))
+        self.assertEqual(entry['steps'], ['coder', 'old-review', found['a'][0][0]])
+
+    def test_new_review_candidate_preserves_launch_reservation(self):
+        storage.save(self.root / 'a' / 'state.json', {'coder': self.task(status='done', pr=10)})
+        review = dict(role='reviewer', number=10, grant=11, head='head', base='base', source_key='coder')
+        current = self.sync({'a': [('review', review)]})
+        current['entries'][0].update(status='starting', worker_pid=os.getpid())
+        with storage.locked(queue.folder(self.common)):
+            queue.save(self.common, current)
+        entry = self.sync({'a': [('new-review', dict(review, grant=12))]})['entries'][0]
+        self.assertEqual((entry['key'], entry['status']), ('review', 'starting'))
+        with self.assertRaises(ValueError):
+            queue.move(self.data, entry['id'], 'front')
+
+    def test_scheduler_dispatches_other_project_while_project_lock_is_held(self):
+        storage.save(self.root / 'a' / 'state.json', {
+            'preparing': self.task(status='running', worker_pid=os.getpid())})
+        found = {'b': [('independent', self.task(2))]}
+        dispatched = threading.Event()
+        errors, results = [], []
+        locks = ExitStack()
+        def scan(data):
+            current = self.sync(found)
+            locks.enter_context(storage.locked(self.root / 'a'))
+            return current
+        def start(command):
+            self.assertEqual(command[command.index('--project') + 1], 'b')
+            dispatched.set()
+            return MagicMock(pid=os.getpid(), poll=lambda: 0, wait=lambda **kw: 0)
+        def schedule():
+            try:
+                results.append(scheduler.schedule(self.root / 'config.json', self.data))
+            except BaseException as exc:
+                errors.append(exc)
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(scheduler, 'scan', side_effect=scan), \
+                patch.object(scheduler.subprocess, 'Popen', side_effect=start), \
+                patch.object(scheduler.time, 'sleep'):
+            thread = threading.Thread(target=schedule, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(dispatched.wait(2), '프로젝트 A 잠금이 B의 빈 슬롯 배정을 막았다.')
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+            finally:
+                locks.close()
+                thread.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [0])
+
+    def test_retry_is_appended_and_crash_before_queue_save_recovers_from_state(self):
+        state = {'old': self.task(status='blocked', report='preserved', merge_commit='merge')}
+        storage.save(self.root / 'a' / 'state.json', state)
+        self.sync({'b': [('other', self.task(2))]})
+        with patch.object(queue, 'save', side_effect=OSError('queue write interrupted')):
+            with self.assertRaises(OSError):
+                worker.retry(self.root / 'a', 'old')
+        record = storage.load_state(self.root / 'a')['old']
+        self.assertEqual(record['report'], 'preserved')
+        self.assertEqual(record['merge_commit'], 'merge')
+        self.assertEqual(record['status'], 'retry_pending')
+        entries = self.sync()['entries']
+        self.assertEqual([e['key'] for e in entries], ['other', 'old'])
+        self.assertEqual(entries[-1]['requested_at'], record['retry_requested_at'])
+        self.assertEqual(len(list((self.root / 'a' / 'history').glob('*.json'))), 1)
+        self.assertEqual(entries, self.sync()['entries'])
+
+    def test_move_rechecks_state_after_ui_snapshot(self):
+        task = self.task()
+        entry = self.sync({'a': [('one', task)]})['entries'][0]
+        storage.save(self.root / 'a' / 'state.json', {'one': dict(task, status='running', worker_pid=os.getpid())})
+        with self.assertRaises(ValueError):
+            queue.move(self.data, entry['id'], 'down')
+
+    def test_retry_launch_reservation_is_not_reopened_by_sync_or_move(self):
+        record = self.task(status='retry_pending', retry_requested_at='2026-12-02T00:00:00Z')
+        storage.save(self.root / 'a' / 'state.json', {'retry': record})
+        current = self.sync()
+        entry = current['entries'][0]
+        entry.update(status='starting', worker_pid=os.getpid())
+        with storage.locked(queue.folder(self.common)):
+            queue.save(self.common, current)
+        self.assertEqual(self.sync()['entries'][0]['status'], 'starting')
+        with self.assertRaises(ValueError):
+            queue.move(self.data, entry['id'], 'front')
+        with patch.object(system, 'pid_alive', return_value=False):
+            self.assertEqual(self.sync()['entries'][0]['status'], 'pending')
+
+    def test_failed_scan_preserves_waiting_request_but_successful_absence_cancels(self):
+        entry = self.sync({'a': [('one', self.task())]})['entries'][0]
+        self.assertEqual(self.sync({})['entries'][0]['status'], 'pending')
+        cancelled = self.sync({'a': []})['entries'][0]
+        self.assertEqual((cancelled['id'], cancelled['status']), (entry['id'], 'cancelled'))
+
+    def test_interrupted_atomic_migration_preserves_source_and_retries(self):
+        state = {'old': self.task(status='done', pr=10)}
+        storage.save(self.root / 'a' / 'state.json', state)
+        with patch.object(storage, 'save', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.sync()
+        self.assertEqual(storage.load_state(self.root / 'a'), state)
+        self.assertEqual(len(self.sync()['entries']), 1)
+        self.assertEqual(len(self.sync()['entries']), 1)
+
+    def worker_mocks(self):
+        stack = ExitStack()
+        stack.enter_context(redirect_stdout(io.StringIO()))
+        stack.enter_context(patch.object(system, 'on_ac_power', return_value=True))
+        stack.enter_context(patch.object(repository, 'prerequisites'))
+        stack.enter_context(patch.object(mail, 'flush_mail'))
+        stack.enter_context(patch.object(mail, 'notice'))
+        stack.enter_context(patch.object(repository, 'prepare', return_value=self.root / 'worktree'))
+        stack.enter_context(patch.object(verification, 'verify_result', return_value={'pr': 10, 'head': 'head'}))
+        return stack
+
+    def test_queued_worker_revalidates_revoked_and_closed_issues_before_prepare(self):
+        for remote_state, grant in [('open', None), ('closed', 1)]:
+            with self.subTest(state=remote_state):
+                entry = self.sync({'a': [('one', self.task())]})['entries'][0]
+                with self.worker_mocks(), patch.object(github, 'api', return_value={'state': remote_state}), \
+                        patch.object(selection, 'label_authorization', return_value=grant), \
+                        patch.object(repository, 'prepare') as prepare:
+                    worker.once(self.root / 'a', queue_id=entry['id'])
+                prepare.assert_not_called()
+                self.assertEqual(queue.read(self.common)['entries'][0]['status'], 'cancelled')
+                self.assertNotIn('one', storage.load_state(self.root / 'a'))
+
+    def test_network_failure_at_claim_preserves_request_and_reason(self):
+        entry = self.sync({'a': [('one', self.task())]})['entries'][0]
+        with self.worker_mocks(), patch.object(selection, 'validate', side_effect=failures.GitHubConnectionError('offline')), \
+                patch.object(repository, 'prepare') as prepare:
+            worker.once(self.root / 'a', queue_id=entry['id'])
+        prepare.assert_not_called()
+        saved = queue.read(self.common)['entries'][0]
+        self.assertEqual((saved['status'], saved['reason']), ('pending', 'network'))
+        self.assertEqual(self.sync({})['entries'][0]['id'], entry['id'])
+
+    def test_locked_item_does_not_prevent_next_independent_item_and_move_cannot_interrupt(self):
+        entries = self.sync({'a': [('locked', self.task()), ('next', self.task(2)), ('last', self.task(3))]})['entries']
+        def execute(*args, **kwargs):
+            with self.assertRaises(ValueError):
+                queue.move(self.data, entries[1]['id'], 'front')
+            queue.move(self.data, entries[2]['id'], 'front')
+            return {'outcome': 'done', 'report': 'mock'}, 'mock-report'
+        with self.worker_mocks(), patch.object(selection, 'validate'), \
+                patch.object(codex, 'execute', side_effect=execute) as run, \
+                storage.locked(self.root / 'a' / 'tasks' / 'issue-1'):
+            worker.once(self.root / 'a', queue_id=entries[0]['id'])
+            worker.once(self.root / 'a', queue_id=entries[1]['id'])
+        self.assertEqual(run.call_count, 1)
+        saved = queue.read(self.common)['entries']
+        self.assertEqual(saved[0]['key'], 'last')
+        self.assertEqual(next(e for e in saved if e['key'] == 'locked')['reason'], 'locked')
+        self.assertEqual(next(e for e in saved if e['key'] == 'next')['status'], 'awaiting')
+
+    def test_migrated_live_workers_reserve_capacity_even_without_slot_metadata(self):
+        state = {str(n): self.task(n, status='running', worker_pid=os.getpid()) for n in (1, 2)}
+        storage.save(self.root / 'a' / 'state.json', state)
+        entries = self.sync({'b': [('third', self.task(3))]})['entries']
+        configuration.select(self.data, 'b')
+        with self.worker_mocks(), patch.object(codex, 'execute') as execute, self.assertRaises(BlockingIOError):
+            worker.once(self.root / 'b', queue_id=entries[-1]['id'])
+        execute.assert_not_called()
+
+    def test_managed_reviewer_rechecks_source_issue_authorization(self):
+        source = self.task(status='done', pr=10)
+        review = dict(role='reviewer', number=10, grant=None, head='head', base='base', source_key='coder')
+        pr = dict(head={'sha': 'head'}, base={'sha': 'base'})
+        with patch.object(selection, 'trusted_pr', return_value=True), \
+                patch.object(github, 'api', side_effect=[pr, {'state': 'open'}]), \
+                patch.object(selection, 'label_authorization', return_value=None), self.assertRaises(failures.Blocked):
+            selection.validate(review, {'coder': source})
+
+    def test_review_only_and_merged_cleanup_retries_keep_existing_meaning(self):
+        for merged in (False, True):
+            task = dict(role='reviewer', number=10, grant=3, head='head', base='base', status='blocked',
+                        review_verified=True, verdict='clear', stage='ci', worktree='/mock',
+                        authorized_at='2026-12-01T00:00:00Z', report='preserved')
+            storage.save(self.root / 'a' / 'state.json', {'review': task})
+            worker.retry(self.root / 'a', 'review')
+            entry = self.sync()['entries'][0]
+            pr = dict(merged=merged, head={'sha': 'head'}, base={'sha': 'base'}, merge_commit_sha='merge')
+            with self.worker_mocks(), patch.object(github, 'api', return_value=pr), \
+                    patch.object(selection, 'trusted_pr', return_value=True), \
+                    patch.object(selection, 'label_authorization', return_value=3), \
+                    patch.object(verification, 'merged_pr', return_value=pr), \
+                    patch.object(lifecycle.worktrees, 'cleanup') as cleanup, \
+                    patch.object(system, 'run') as command, patch.object(codex, 'execute') as execute:
+                worker.once(self.root / 'a', queue_id=entry['id'])
+            record = storage.load_state(self.root / 'a')['review']
+            self.assertEqual(record['status'], 'done')
+            self.assertEqual(record['report'], 'preserved')
+            self.assertEqual(cleanup.call_count, int(merged))
+            command.assert_not_called()
+            execute.assert_not_called()
+
+    def test_scheduler_refills_slot_without_waiting_for_slow_child(self):
+        found = {'a': [('slow', self.task()), ('empty', self.task(2)), ('replacement', self.task(3))]}
+        ticks, starts = [0], []
+        class Child:
+            def __init__(child, key):
+                child.key = key
+                child.pid = os.getpid()
+            def poll(child):
+                return 0 if ticks[0] >= {'slow': 4, 'empty': 1, 'replacement': 2}[child.key] else None
+            def wait(child, **kwargs):
+                self.assertIsNotNone(child.poll())
+                return 0
+        def start(command):
+            identifier = command[command.index('--queue-id') + 1]
+            key = next(e['key'] for e in queue.read(self.common)['entries'] if e['id'] == identifier)
+            starts.append((key, ticks[0]))
+            return Child(key)
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(scheduler, 'scan', side_effect=lambda data: queue.synchronize(data, found)) as scan, \
+                patch.object(scheduler.subprocess, 'Popen', side_effect=start), \
+                patch.object(scheduler.time, 'monotonic', side_effect=lambda: ticks[0]), \
+                patch.object(scheduler.time, 'sleep', side_effect=lambda _: ticks.__setitem__(0, ticks[0] + 1)):
+            self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
+        self.assertEqual(starts, [('slow', 0), ('empty', 0), ('replacement', 1)])
+        self.assertEqual(scan.call_count, 1)
+
+    def test_scheduler_retries_skipped_lock_when_running_owner_finishes(self):
+        tasks = {'owner': self.task(), 'waiting': dict(self.task(), grant=2)}
+        found = {'a': list(tasks.items())}
+        ticks, starts = [0], []
+        class Child:
+            pid = os.getpid()
+            def __init__(child, key):
+                child.key = key
+                child.started = ticks[0]
+            def poll(child):
+                finish = 2 if child.key == 'owner' else child.started + 1
+                if ticks[0] < finish:
+                    return None
+                if child.key == 'waiting' and child.started == 0:
+                    current = queue.read(self.common)
+                    entry = next(e for e in current['entries'] if e['key'] == 'waiting')
+                    entry.update(status='pending', reason='locked')
+                    with storage.locked(queue.folder(self.common)):
+                        queue.save(self.common, current)
+                else:
+                    storage.save_task(self.root / 'a', child.key, dict(tasks[child.key], status='done'))
+                return 0
+            def wait(child, **kwargs):
+                return 0
+        def start(command):
+            identifier = command[command.index('--queue-id') + 1]
+            key = next(e['key'] for e in queue.read(self.common)['entries'] if e['id'] == identifier)
+            starts.append((key, ticks[0]))
+            return Child(key)
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(scheduler, 'scan', side_effect=lambda data, **kw: queue.synchronize(data, found)), \
+                patch.object(scheduler.subprocess, 'Popen', side_effect=start), \
+                patch.object(scheduler.time, 'monotonic', side_effect=lambda: ticks[0]), \
+                patch.object(scheduler.time, 'sleep', side_effect=lambda _: ticks.__setitem__(0, ticks[0] + 1)):
+            self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
+        self.assertEqual(starts, [('owner', 0), ('waiting', 0), ('waiting', 2)])
+
+    def test_empty_or_offline_scan_is_bounded_and_does_not_cancel_saved_requests(self):
+        for offline in (False, True):
+            self.sync({'a': [('saved', self.task())]})
+            with patch.object(system, 'on_ac_power', return_value=True), \
+                    patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
+                    patch.object(selection, 'candidates', side_effect=(failures.GitHubConnectionError('offline')
+                                 if offline else lambda state: [])) as candidates, \
+                    patch.object(scheduler.subprocess, 'Popen') as popen:
+                child = popen.return_value
+                child.pid = os.getpid()
+                child.poll.return_value = 0
+                with patch.object(scheduler.time, 'sleep'):
+                    scheduler.schedule(self.root / 'config.json', self.data)
+            self.assertEqual(candidates.call_count, 2)
+            popen.assert_not_called()
+            entry = queue.read(self.common)['entries'][0]
+            self.assertEqual(entry['status'], 'pending' if offline else 'cancelled')
+
+    def test_project_connection_failure_does_not_launch_a_worker_for_every_waiting_item(self):
+        self.sync({'a': [(str(n), self.task(n)) for n in range(1, 21)]})
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(repository, 'prerequisites', side_effect=failures.GitHubConnectionError('offline')) as check, \
+                patch.object(mail, 'flush_mail'), patch.object(scheduler.subprocess, 'Popen') as popen:
+            scheduler.schedule(self.root / 'config.json', self.data)
+        self.assertEqual(check.call_count, 2)
+        popen.assert_not_called()
+        self.assertEqual({(e['status'], e['reason']) for e in queue.read(self.common)['entries']},
+                         {('pending', 'network')})
+
+
+if __name__ == '__main__':
+    unittest.main()

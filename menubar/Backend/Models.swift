@@ -38,6 +38,18 @@ struct Snapshot: Decodable, Sendable {
     let capacity: Int
     let projects: [Project]
     let tasks: [Job]
+    let queue: [QueuedJob]?
+}
+struct QueuedJob: Decodable, Identifiable, Sendable {
+    let id: String
+    let project: String
+    let repo: String
+    let number: Int
+    let role: String
+    let status: String
+    let stage: String
+    let position: Int?
+    let reason: String
 }
 struct Inspection: Decodable, Sendable {
     let path: String

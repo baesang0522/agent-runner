@@ -46,7 +46,7 @@ def worker_slot(root):
                 continue
             path = folder / 'process.json'
             previous = json.loads(path.read_text()) if path.exists() else {}
-            if previous.get('codex_pid') and system.pid_alive(previous['codex_pid']):
+            if any(previous.get(p) and system.pid_alive(previous[p]) for p in ('worker_pid', 'codex_pid')):
                 continue
             save(path, {'worker_pid': os.getpid()})
             try:

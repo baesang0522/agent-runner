@@ -1,5 +1,5 @@
 """한 작업의 선택·실행·인계·중단 기록과 재시도."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from itertools import chain
 import json
 import os
@@ -10,12 +10,55 @@ from agent_runner.github import lifecycle, repository, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
 from agent_runner.projects import context
-from agent_runner.runtime import errors as failures, state as storage, system
+from agent_runner.runtime import errors as failures, queue, state as storage, system
 
 
-def once(root):
+@contextmanager
+def queued_selection(root, identifier, *, claim=False):
+    if identifier is None:
+        yield None
+        return
+    common = context.MAIL_ROOT or root
+    with storage.locked(queue.folder(common), wait=True):
+        data = queue.read(common)
+        entry = next((e for e in data['entries'] if e['id'] == identifier), None)
+        if entry is None or entry['repo'] != context.REPO:
+            raise ValueError('현재 프로젝트의 큐 항목이 아니다.')
+        if (claim and entry['status'] in ('pending', 'starting')
+                and sum(e['status'] == 'running' for e in data['entries']) >= storage.MAX_PARALLEL_TASKS):
+            raise BlockingIOError('기존 실행 중인 작업이 공통 슬롯을 사용 중이다.')
+        if claim and entry['status'] in ('pending', 'starting'):
+            if (entry['status'] == 'starting' and entry.get('worker_pid') != os.getpid()
+                    and system.pid_alive(entry.get('worker_pid'))):
+                raise BlockingIOError('다른 worker가 예약한 작업이다.')
+            entry.update(status='starting', worker_pid=os.getpid())
+            queue.save(common, data)
+        entry = dict(entry)
+    try:
+        yield entry
+    finally:
+        with storage.locked(queue.folder(common), wait=True):
+            data = queue.read(common)
+            current = next((e for e in data['entries'] if e['id'] == identifier), None)
+            if (current is not None and current['key'] == entry['key']
+                    and (not claim or current.get('worker_pid') == os.getpid())):
+                current.update(entry)
+                queue.save(common, data)
+
+
+def once(root, queue_id=None):
     with storage.worker_slot(root) as slot, ExitStack() as task_scope:
-        with storage.locked(root, wait=True):
+        with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
+            try:
+                startup.enter_context(storage.locked(root))
+            except BlockingIOError:
+                if queued is not None:
+                    queued.update(status='pending', reason='locked')
+                return
+            if queued is not None and queued['status'] not in ('pending', 'starting'):
+                return
+            if queued is not None:
+                queued['status'] = 'pending'
             mail.flush_mail(root)
             state = storage.load_state(root)
             active = interrupted = False
@@ -36,23 +79,55 @@ def once(root):
             if state:
                 storage.save(root / 'state.json', state)
             mail.flush_mail(root)
-            if active:
+            if active and queued is None:
                 raise failures.Blocked('active_process')
-            if interrupted:
+            if interrupted and queued is None:
                 raise failures.Blocked('interrupted')
             pending = None
             try:
                 if not system.on_ac_power():
+                    if queued is not None:
+                        queued['reason'] = 'power'
                     print('전원 미연결: 대기', flush=True)
                     return
                 repository.prerequisites()
                 retries = ((k, r) for k, r in state.items() if r.get('status') == 'retry_pending')
-                for key, task in chain(retries, selection.candidates(state)):
+                if queued is not None:
+                    key = queued['key']
+                    task = dict(state.get(key, queued['task']))
+                    source = queue.source_key(task, state)
+                    if source:
+                        task.setdefault('source_key', source)
+                    if key in state and task.get('status') != 'retry_pending':
+                        queued['status'], queued['reason'] = queue.record_status(task)
+                        return
+                    try:
+                        selection.validate(task, state)
+                    except failures.Blocked as exc:
+                        queued.update(status='cancelled', reason=exc.code)
+                        if key in state:
+                            state[key].update(status='blocked', reason=exc.code)
+                            storage.save(root / 'state.json', state)
+                        return
+                    choices = [(key, task)]
+                else:
+                    choices = chain(retries, selection.candidates(state))
+                for key, task in choices:
+                    resources = storage.task_resources(task, state)
+                    if queued is not None and any(
+                            r.get('status') == 'running'
+                            and any(system.pid_alive(r.get(p)) for p in ('worker_pid', 'codex_pid'))
+                            and set(resources).intersection(storage.task_resources(r, state))
+                            for r in state.values() if r.get('role') in ('coder', 'reviewer')):
+                        queued['reason'] = 'active_process'
+                        continue
                     locks = ExitStack()
                     try:
-                        for resource in storage.task_resources(task, state):
+                        for resource in resources:
                             locks.enter_context(storage.locked(root / 'tasks' / resource))
                     except BlockingIOError:
+                        if queued is not None:
+                            queued['reason'] = 'locked'
                         locks.close()
                         continue
                     except BaseException:
@@ -69,6 +144,8 @@ def once(root):
                     record['started_at'] = storage.stamp()
                 record.update(status=status, stage='scan', reason='network' if network else 'service',
                               error=str(exc))
+                if queued is not None:
+                    queued['reason'] = record['reason']
                 storage.save(root / 'state.json', state)
                 if not network:
                     mail.notice(root, '_service', record)
@@ -80,7 +157,9 @@ def once(root):
                 print('승인된 새 작업 없음: 대기', flush=True)
                 return
             key, task = pending
-            resume = task.get('status') == 'retry_pending' and not task.get('rework')
+            resume = task.get('status') == 'retry_pending' and task.get('resume_finalize',
+                task.get('role') == 'reviewer' and bool(task.get('review_verified') or task.get('merge_attempted')
+                                                       or task.get('merge_commit')))
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
@@ -88,6 +167,8 @@ def once(root):
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
             timing_started = timings.start_timing(root, key, record)
             storage.save(root / 'state.json', state)
+            if queued is not None:
+                queued.update(status='running', reason='')
         print(f'시작: {key}', flush=True)
         try:
             if resume:
@@ -147,10 +228,15 @@ def once(root):
                 storage.save(root / 'state.json', latest)
                 mail.flush_mail(root)
             print(json.dumps(record, ensure_ascii=False), flush=True)
+            if queue_id is not None:
+                with queued_selection(root, queue_id) as queued:
+                    queued['status'], queued['reason'] = queue.record_status(record)
+                    queued['task'] = dict(record)
 
 
 def retry(root, key):
-    with storage.locked(root):
+    common = context.MAIL_ROOT or root
+    with storage.locked(queue.folder(common), wait=True), storage.locked(root):
         state = storage.load_state(root)
         if key not in state or state[key]['status'] not in ('blocked', 'running'):
             raise RuntimeError('중단·실패한 작업 키를 지정해야 한다.')
@@ -164,11 +250,26 @@ def retry(root, key):
         history = root / 'history'
         history.mkdir(exist_ok=True)
         storage.save(history / f'{key}-{time.time_ns()}.json', record)
+        record['retry_requested_at'] = storage.stamp()
+        record['resume_finalize'] = (record.get('role') == 'reviewer'
+                                     and bool(record.get('review_verified') or record.get('merge_attempted')
+                                              or record.get('merge_commit')))
         if record.get('rework'):
             record.update(status='retry_pending', base=base, rework_attempt=record['rework_attempt'] + 1)
-        elif record.get('role') == 'reviewer' and (record.get('review_verified') or record.get('merge_attempted')):
-            record.update(status='retry_pending', started_at=storage.stamp())
         else:
-            state.pop(key)
+            record.update(status='retry_pending')
         storage.save(root / 'state.json', state)
+        data = queue.read(common)
+        if record.get('role') in ('coder', 'reviewer') and record.get('number'):
+            identifier, _ = queue.identity(context.REPO, key, record, state)
+            entry = next((e for e in data['entries'] if e['id'] == identifier), None)
+            if entry is not None:
+                entry.update(key=key, task=dict(record), status='pending', reason='',
+                             retry_requested_at=record['retry_requested_at'], requested_at=record['retry_requested_at'])
+                if key not in entry['steps']:
+                    entry['steps'].append(key)
+                data['entries'].remove(entry)
+                data['entries'].append(entry)
+                data['manual_order'] = True
+                queue.save(common, data)
         print('재시도 대기. 기존 파일·보고 보존. 병합 시도 이력은 삭제하지 않습니다.')

@@ -23,6 +23,9 @@ def finalize(root, key, state):
             raise failures.Blocked('review')
         if task.get('verdict') != 'clear' or not task.get('review_verified'):
             raise failures.Blocked('review')
+        if not context.PROJECT.get('auto_merge', False):
+            task.update(status='done', stage='review', review_only=True)
+            return
         task['stage'] = 'ci'
         storage.save(root / 'state.json', state)
         with timings.timed_stage(root, task, 'verify'):

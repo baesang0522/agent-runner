@@ -84,9 +84,10 @@ def candidates(state):
         reworks = [r for r in state.values() if r.get('rework') and r.get('pr') == n]
         if any(r.get('status') != 'done' for r in reworks):
             continue
+        managed_timing = {}
         if (managed and issue_number == managed.get('number') and managed.get('grant')
                 and managed.get('worktree') and managed.get('head') == pr['head']['sha']
-                and label_authorization(issue_number, context.LABELS['coder']) == managed['grant']):
+                and label_authorization(issue_number, context.LABELS['coder'], timing=managed_timing) == managed['grant']):
             latest = github.api(f'repos/{context.REPO}/pulls/{n}')
             if (not trusted_pr(latest) or latest.get('merged')
                     or (latest['head']['sha'], latest['head']['ref'], latest['base']['sha'])
@@ -114,6 +115,7 @@ def candidates(state):
                                     head=head, base=base, previous_head=head, rework=True,
                                     rework_reason=reason, source_key=managed_key,
                                     rework_attempt=max((r['rework_attempt'] for r in reworks), default=0) + 1,
+                                    authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
                                     worktree=managed['worktree'],
                                     **({'review_key': review_key, 'review_report': review['report']}
                                        if feedback else {}))
@@ -125,7 +127,43 @@ def candidates(state):
                 if issue_number:
                     timing['issue'] = issue_number
                 if managed:
+                    timing['source_key'] = managed_key
                     timing['issue'] = managed.get('number')
+                    timing['authorized_at'] = managed.get('authorized_at') or managed_timing.get('authorized_at')
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
                 yield key, dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
+
+
+def validate(task, state):
+    """큐에서 선택한 작업의 승인과 대상을 실행 직전에 다시 확인한다."""
+    if task['role'] == 'coder':
+        if not task.get('grant'):
+            raise failures.Blocked('permission')
+        if task.get('rework'):
+            rework_pr(task)
+            return
+        issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
+        if (issue['state'] != 'open' or 'pull_request' in issue
+                or label_authorization(task['number'], context.LABELS['coder']) != task.get('grant')):
+            raise failures.Blocked('permission')
+        return
+    pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
+    # A lost merge response must still reach finalize's merged-PR verification and cleanup.
+    if pr.get('merged') and task.get('status') == 'retry_pending' and (
+            task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')):
+        return
+    if not trusted_pr(pr):
+        raise failures.Blocked('permission')
+    if (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base']):
+        raise failures.Blocked('sha')
+    source = state.get(task.get('source_key'))
+    if source:
+        issue = github.api(f'repos/{context.REPO}/issues/{source["number"]}')
+        if (issue['state'] != 'open' or not source.get('grant')
+                or label_authorization(source['number'], context.LABELS['coder']) != source['grant']):
+            raise failures.Blocked('permission')
+    elif not task.get('grant'):
+        raise failures.Blocked('permission')
+    if task.get('grant') and label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
+        raise failures.Blocked('permission')

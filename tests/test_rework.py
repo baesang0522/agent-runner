@@ -12,7 +12,7 @@ from agent_runner.execution import codex, prompts, worker
 from agent_runner.github import client as github, lifecycle, repository, selection, verification
 from agent_runner.notifications import mail
 from agent_runner.projects import context
-from agent_runner.runtime import errors as failures, state as storage, system
+from agent_runner.runtime import errors as failures, queue, state as storage, system
 
 
 class ReworkTests(unittest.TestCase):
@@ -70,15 +70,22 @@ class ReworkTests(unittest.TestCase):
 
     def test_feedback_handoff_persists_report_and_uses_same_authorized_pr(self):
         self.behind = 0
+        self.state['coder']['authorized_at'] = '2026-12-01T00:00:00Z'
         review_key = self.add_feedback()
         storage.save(self.root / 'state.json', self.state)
         self.state = storage.load_state(self.root)
-        _, task = self.candidate()[0]
+        key, task = self.candidate()[0]
         self.assertEqual((task['role'], task['number'], task['pr'], task['rework_attempt']),
                          ('coder', 9, 10, 1))
         self.assertEqual(task['rework_reason'], 'review')
         self.assertEqual(task['review_key'], review_key)
         self.assertEqual(task['review_report'], self.state[review_key]['report'])
+        self.assertEqual(task['authorized_at'], self.state['coder']['authorized_at'])
+        data = dict(mail_root=str(self.root), projects={'test': dict(repo=context.REPO, state_dir=str(self.root))})
+        entries = queue.synchronize(data, {'test': [(key, task)]})['entries']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual((entries[0]['key'], entries[0]['status']), (key, 'pending'))
+        self.assertEqual(entries[0]['steps'], ['coder', review_key, key])
         text = prompts.prompt(task, self.path)
         for expected in (task['review_report'], review_key, '회귀 테스트', '권한을 확대', '새 PR을 만들지 않는다'):
             self.assertIn(expected, text)
@@ -121,6 +128,9 @@ class ReworkTests(unittest.TestCase):
         key, task = self.candidate()[0]
         self.state[key] = dict(task, status='blocked', reason='sha')
         storage.save(self.root / 'state.json', self.state)
+        data = dict(mail_root=str(self.root), projects={'test': dict(repo=context.REPO, state_dir=str(self.root))})
+        other = dict(role='coder', number=11, grant=2, authorized_at='2026-12-02T00:00:00Z')
+        queue.synchronize(data, {'test': [('other', other)]})
         self.live_base = 'f' * 40
         with self.mocked_github():
             worker.retry(self.root, key)
@@ -130,6 +140,10 @@ class ReworkTests(unittest.TestCase):
         history = json.loads(next((self.root / 'history').glob('*.json')).read_text())
         self.assertEqual(history['base'], task['base'])
         self.assertEqual(history['rework_attempt'], 1)
+        entries = queue.read(self.root)['entries']
+        self.assertEqual([e['key'] for e in entries], ['other', key])
+        self.assertEqual(entries[-1]['task']['base'], self.live_base)
+        self.assertEqual(entries[-1]['requested_at'], record['retry_requested_at'])
         for change in ('head', 'grant'):
             with self.subTest(change=change):
                 self.state[key]['status'] = 'blocked'

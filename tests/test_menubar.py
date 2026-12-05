@@ -12,7 +12,7 @@ from agent_runner.execution import worker
 from agent_runner.github import client as github
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration
-from agent_runner.runtime import state as storage, system
+from agent_runner.runtime import queue, state as storage, system
 from menubar import bridge
 
 
@@ -116,6 +116,22 @@ class MenuBarTests(unittest.TestCase):
         result = self.snapshot()
         self.assertEqual(result['projects'], [])
         self.assertEqual(result['tasks'], [])
+
+    def test_queue_bridge_displays_order_and_moves_without_external_calls(self):
+        entries = queue.synchronize(self.data, {'demo': [
+            (str(n), dict(role='coder', number=n, grant=n, authorized_at='2026-12-01T00:00:00Z'))
+            for n in (1, 2)]})['entries']
+        with patch.object(github, 'api') as api, patch.object(system, 'run') as run, \
+                patch('sys.argv', ['bridge.py', '--config', str(self.config), 'move',
+                                   '--id', entries[1]['id'], '--direction', 'front']), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(bridge.main(), 0)
+            rows = self.snapshot()['queue']
+        self.assertIn('대기 순서', json.loads(output.getvalue())['message'])
+        self.assertEqual([(r['project'], r['number'], r['stage'], r['position']) for r in rows],
+                         [('demo', 2, 'coder', 1), ('demo', 1, 'coder', 2)])
+        api.assert_not_called()
+        run.assert_not_called()
 
     def test_network_wait_is_exposed_as_service_notice_without_hiding_task_failure(self):
         storage.save(self.state / 'state.json', {
