@@ -110,6 +110,7 @@ def once(root):
                 with timings.timed_stage(root, record, 'verify'):
                     record.update(verification.verify_result(task, path))
                 if task['role'] == 'reviewer':
+                    record['review_completed'] = True
                     if record['verdict'] != 'clear':
                         raise failures.Blocked('review')
                     record['review_verified'] = True

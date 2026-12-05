@@ -256,6 +256,7 @@ class LifecycleTests(unittest.TestCase):
             worker.once(self.root)
         finalize.assert_not_called()
         self.assertEqual(storage.load_state(self.root)['review']['reason'], 'review')
+        self.assertTrue(storage.load_state(self.root)['review']['review_completed'])
         self.assertNotIn('private finding', (self.root / 'notifications.json').read_text())
 
     def test_service_failure_creates_single_pending_mail(self):
