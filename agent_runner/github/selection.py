@@ -85,7 +85,14 @@ def candidates(state):
                 continue
             head, base = latest['head']['sha'], latest['base']['sha']
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
-            reason = None
+            review_key = f'pr-{n}-{head}-{base}-{grant or 0}'
+            review = state.get(review_key, {})
+            feedback = (review.get('role') == 'reviewer' and review.get('number') == n
+                        and (review.get('head'), review.get('base')) == (head, base)
+                        and review.get('status') == 'blocked' and review.get('reason') == 'review'
+                        and review.get('review_completed') and review.get('verdict') == 'changes_requested'
+                        and isinstance(review.get('report'), str) and review['report'].strip())
+            reason = 'review' if feedback else None
             if latest.get('mergeable') is False:
                 reason = 'conflict'
             elif comparison['behind_by'] > 0:
@@ -97,7 +104,9 @@ def candidates(state):
                                     head=head, base=base, previous_head=head, rework=True,
                                     rework_reason=reason, source_key=managed_key,
                                     rework_attempt=max((r['rework_attempt'] for r in reworks), default=0) + 1,
-                                    worktree=managed['worktree'])
+                                    worktree=managed['worktree'],
+                                    **({'review_key': review_key, 'review_report': review['report']}
+                                       if feedback else {}))
                 continue
         if grant or managed:
             head, base = pr['head']['sha'], pr['base']['sha']
