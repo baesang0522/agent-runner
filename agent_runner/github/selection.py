@@ -1,5 +1,6 @@
 """승인 라벨·PR 신뢰 확인과 새 작업 선택."""
 import re
+from urllib.parse import quote
 
 from agent_runner.github import client as github
 from agent_runner.projects import context
@@ -9,7 +10,11 @@ from agent_runner.runtime import errors as failures
 MAX_REWORK_ATTEMPTS = 3
 
 
-def rework_pr(task):
+def current_base():
+    return github.api(f'repos/{context.REPO}/git/ref/heads/{quote(context.BASE, safe="/")}')['object']['sha']
+
+
+def rework_pr(task, *, refresh_base=False):
     """재작업 직전에도 승인 이벤트·원격 PR의 정체성과 SHA를 고정한다."""
     issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
     if (issue['state'] != 'open'
@@ -18,8 +23,12 @@ def rework_pr(task):
     pr = github.api(f'repos/{context.REPO}/pulls/{task["pr"]}')
     if (not trusted_pr(pr) or pr.get('merged')
             or pr['head']['ref'] != f'codex/issue-{task["number"]}-local-agent'
-            or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base'])):
+            or pr['head']['sha'] != task['head']):
         raise failures.Blocked('sha')
+    base = current_base()
+    if not refresh_base and base != task['base']:
+        raise failures.Blocked('sha')
+    pr['base']['sha'] = base
     return pr
 
 
@@ -84,9 +93,17 @@ def candidates(state):
                     or (latest['head']['sha'], latest['head']['ref'], latest['base']['sha'])
                     != (pr['head']['sha'], pr['head']['ref'], pr['base']['sha'])):
                 continue
-            head, base = latest['head']['sha'], latest['base']['sha']
+            head, base = latest['head']['sha'], current_base()
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
-            reason = None
+            review_base = latest['base']['sha']
+            review_key = f'pr-{n}-{head}-{review_base}-{grant or 0}'
+            review = state.get(review_key, {})
+            feedback = (review.get('role') == 'reviewer' and review.get('number') == n
+                        and (review.get('head'), review.get('base')) == (head, review_base)
+                        and review.get('status') == 'blocked' and review.get('reason') == 'review'
+                        and review.get('review_completed') and review.get('verdict') == 'changes_requested'
+                        and isinstance(review.get('report'), str) and review['report'].strip())
+            reason = 'review' if feedback else None
             if latest.get('mergeable') is False:
                 reason = 'conflict'
             elif comparison['behind_by'] > 0:
@@ -99,7 +116,9 @@ def candidates(state):
                                     rework_reason=reason, source_key=managed_key,
                                     rework_attempt=max((r['rework_attempt'] for r in reworks), default=0) + 1,
                                     authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
-                                    worktree=managed['worktree'])
+                                    worktree=managed['worktree'],
+                                    **({'review_key': review_key, 'review_report': review['report']}
+                                       if feedback else {}))
                 continue
         if grant or managed:
             head, base = pr['head']['sha'], pr['base']['sha']

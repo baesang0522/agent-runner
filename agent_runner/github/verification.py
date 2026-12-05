@@ -24,9 +24,9 @@ def verify_result(task, path):
             raise RuntimeError('PR 본문의 Issue 연결을 확인하지 못했다.')
         if task.get('rework'):
             if (pr['number'] != task['pr'] or pr['head']['ref'] != expected
-                    or pr['base']['sha'] != task['base'] or pr['head']['sha'] == task['head']):
+                    or pr['head']['sha'] == task['head']):
                 raise failures.Blocked('sha')
-            selection.rework_pr(dict(task, head=pr['head']['sha']))
+            pr = selection.rework_pr(dict(task, head=pr['head']['sha']))
             for ancestor in (task['head'], task['base']):
                 system.run('git', 'merge-base', '--is-ancestor', ancestor, pr['head']['sha'], cwd=path)
         return {'pr': pr['number'], 'head': pr['head']['sha'], 'base': pr['base']['sha']}
