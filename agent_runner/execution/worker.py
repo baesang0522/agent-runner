@@ -159,12 +159,13 @@ def retry(root, key):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         if record.get('rework') and record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
             raise failures.Blocked('rework_limit')
+        base = selection.rework_pr(record, refresh_base=True)['base']['sha'] if record.get('rework') else None
         timings.interrupt_timing(root, record)
         history = root / 'history'
         history.mkdir(exist_ok=True)
         storage.save(history / f'{key}-{time.time_ns()}.json', record)
         if record.get('rework'):
-            record.update(status='retry_pending', rework_attempt=record['rework_attempt'] + 1)
+            record.update(status='retry_pending', base=base, rework_attempt=record['rework_attempt'] + 1)
         elif record.get('role') == 'reviewer' and (record.get('review_verified') or record.get('merge_attempted')):
             record.update(status='retry_pending', started_at=storage.stamp())
         else:

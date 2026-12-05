@@ -36,6 +36,8 @@ class ReworkTests(unittest.TestCase):
         self.review_grant = None
 
     def api(self, endpoint):
+        if '/git/ref/heads/' in endpoint:
+            return {'object': {'sha': getattr(self, 'live_base', self.pr['base']['sha'])}}
         if '/compare/' in endpoint:
             return {'behind_by': self.behind, 'status': 'diverged' if self.behind else 'ahead'}
         if '/issues/' in endpoint:
@@ -114,6 +116,46 @@ class ReworkTests(unittest.TestCase):
                 review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
                 self.assertFalse(review.get('review_completed'))
                 self.assertEqual(self.candidate(), [])
+
+    def test_retry_refreshes_only_base_and_preserves_history_and_budget(self):
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='blocked', reason='sha')
+        storage.save(self.root / 'state.json', self.state)
+        self.live_base = 'f' * 40
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        record = storage.load_state(self.root)[key]
+        self.assertEqual((record['base'], record['head'], record['rework_attempt']),
+                         (self.live_base, task['head'], 2))
+        history = json.loads(next((self.root / 'history').glob('*.json')).read_text())
+        self.assertEqual(history['base'], task['base'])
+        self.assertEqual(history['rework_attempt'], 1)
+        for change in ('head', 'grant'):
+            with self.subTest(change=change):
+                self.state[key]['status'] = 'blocked'
+                storage.save(self.root / 'state.json', self.state)
+                before = (self.root / 'state.json').read_bytes()
+                self.pr['head']['sha'] = 'e' * 40 if change == 'head' else task['head']
+                self.grant = 2 if change == 'grant' else 1
+                with self.mocked_github(), self.assertRaises(failures.Blocked):
+                    worker.retry(self.root, key)
+                self.assertEqual((self.root / 'state.json').read_bytes(), before)
+
+    def test_stale_pr_base_uses_live_ref_for_selection_prepare_and_completion(self):
+        self.make_repo()
+        self.live_base = self.pr['base']['sha']
+        self.pr['base']['sha'] = self.state['coder']['base']
+        key, task = self.candidate()[0]
+        self.assertEqual(task['base'], self.live_base)
+        with self.mocked_github(), self.local_transport():
+            self.assertEqual(repository.prepare(self.root, task), self.path)
+            self.git('merge', '--no-edit', task['base'], cwd=self.path)
+            self.pr['head']['sha'] = self.git('rev-parse', 'HEAD', cwd=self.path)
+            result = verification.verify_result(task, self.path)
+        self.assertEqual(result['base'], self.live_base)
+        self.live_base = 'e' * 40
+        with self.mocked_github(), self.assertRaises(failures.Blocked):
+            selection.rework_pr(dict(task, head=self.pr['head']['sha']))
 
     def test_base_update_and_feedback_share_one_attempt_budget(self):
         key, task = self.candidate()[0]
@@ -227,7 +269,8 @@ class ReworkTests(unittest.TestCase):
         with patch.object(repository, 'prepare', return_value=self.path):
             for attempt in range(1, 4):
                 if attempt > 1:
-                    worker.retry(self.root, key)
+                    with self.mocked_github():
+                        worker.retry(self.root, key)
                 self.run_worker(failed)
                 record = self.state[key]
                 self.assertEqual((record['status'], record['reason'], record['rework_attempt']),
