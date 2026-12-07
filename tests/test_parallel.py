@@ -32,6 +32,7 @@ from agent_runner.runtime import errors as failures, state as storage, system
 
 
 root, common = map(Path, sys.argv[1:3])
+storage.MAX_PARALLEL_TASKS = int(sys.argv[3])
 context.set_project({'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
                'auto_merge': True, 'required_checks': []}, common, common / 'metrics' / root.name)
 system.on_ac_power = lambda: True
@@ -72,7 +73,7 @@ def finalize(root, key, state):
         log.write(key + ' exit\n')
 lifecycle.finalize = finalize
 try:
-    worker.once(root, queue_id=sys.argv[3] if len(sys.argv) > 3 else None)
+    worker.once(root, queue_id=sys.argv[4] if len(sys.argv) > 4 else None)
 except BlockingIOError:
     pass
 '''
@@ -103,7 +104,8 @@ class ParallelTests(unittest.TestCase):
         storage.save(root / 'jobs.json', jobs)
 
     def start(self, root=None, queue_id=None):
-        command = [sys.executable, '-c', WORKER, str(root or self.project), str(self.common)]
+        command = [sys.executable, '-c', WORKER, str(root or self.project), str(self.common),
+                   str(storage.MAX_PARALLEL_TASKS)]
         if queue_id:
             command.append(queue_id)
         child = subprocess.Popen(command,
@@ -124,6 +126,7 @@ class ParallelTests(unittest.TestCase):
         (self.project / (key + '.release')).touch()
         self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
 
+    @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
     def test_two_same_project_tasks_preserve_state_metrics_and_failure_notice(self):
         self.jobs({'one': dict(role='coder', number=1, fail=True),
                    'two': dict(role='coder', number=2)})
@@ -182,6 +185,7 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual([line.split()[-1] for line in lines], ['enter', 'exit', 'enter', 'exit'])
         self.assertTrue(all(r['merge_commit'] == 'mock-merge' for r in storage.load_state(self.project).values()))
 
+    @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
     def test_slot_lock_survives_parent_handle_close_and_releases_after_child_exit(self):
         with storage.worker_slot(self.project) as slot:
             child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
@@ -195,15 +199,16 @@ class ParallelTests(unittest.TestCase):
         with storage.worker_slot(self.project), storage.worker_slot(self.project):
             pass
 
-    def queued_jobs(self):
+    def queued_jobs(self, count=3):
         jobs = {str(n): dict(role='coder', number=n, grant=n, authorized_at='2026-12-01T00:00:00Z')
-                for n in (1, 2, 3)}
+                for n in range(1, count + 1)}
         self.jobs(jobs)
         data = {'mail_root': str(self.common), 'projects': {'project': dict(
             context.PROJECT, state_dir=str(self.project))}}
         entries = queue.synchronize(data, {'project': list(jobs.items())})['entries']
         return data, entries
 
+    @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
     def test_queued_workers_and_manual_once_share_capacity_and_persist_moves(self):
         data, entries = self.queued_jobs()
         first = self.start(queue_id=entries[0]['id'])
@@ -224,6 +229,34 @@ class ParallelTests(unittest.TestCase):
         self.finish('2', second)
         self.assertTrue(queue.read(self.common)['manual_order'])
         self.assertEqual(len(list((self.common / 'metrics' / 'project').glob('*.json'))), 3)
+
+    def test_four_workers_run_and_fifth_waits_until_slot_is_released(self):
+        self.assertEqual(storage.MAX_PARALLEL_TASKS, 4)
+        data, entries = self.queued_jobs(count=5)
+        running = []
+        for entry in entries[:4]:
+            child = self.start(queue_id=entry['id'])
+            self.started(entry['key'])
+            running.append(child)
+        self.assertTrue(all(child.poll() is None for child in running))
+        self.assertEqual(sum(r['status'] == 'running'
+                             for r in storage.load_state(self.project).values()), 4)
+        for identifier in (entries[4]['id'], None):
+            blocked = self.start(queue_id=identifier)
+            self.assertEqual(blocked.wait(timeout=10), 0, blocked.stderr.read())
+        self.assertFalse((self.project / '5.started').exists())
+        waiting = next(e for e in queue.synchronize(data)['entries'] if e['key'] == '5')
+        self.assertEqual(waiting['status'], 'pending')
+        self.finish('1', running[0])
+        fifth = self.start(queue_id=entries[4]['id'])
+        self.started('5')
+        self.assertTrue(all(child.poll() is None for child in running[1:]))
+        self.assertEqual(sum(r['status'] == 'running'
+                             for r in storage.load_state(self.project).values()), 4)
+        self.finish('5', fifth)
+        for entry, child in zip(entries[1:4], running[1:]):
+            self.finish(entry['key'], child)
+        self.assertEqual([r['status'] for r in storage.load_state(self.project).values()], ['done'] * 5)
 
     def test_move_racing_with_claim_rejects_reserved_job_without_waiting(self):
         data, entries = self.queued_jobs()
@@ -261,6 +294,7 @@ class ParallelTests(unittest.TestCase):
         self.finish('rework', first)
         self.assertEqual(storage.load_state(self.project)['coder']['superseded_by'], 'rework')
 
+    @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
     def test_orphan_process_record_reserves_slot_even_after_fd_closed(self):
         (self.common / 'workers' / '0').mkdir(parents=True)
         storage.save(self.common / 'workers' / '0' / 'process.json', {'codex_pid': os.getpid()})
