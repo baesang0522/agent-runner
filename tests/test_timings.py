@@ -130,7 +130,7 @@ class TimingTests(unittest.TestCase):
                         self.assertEqual(record['reason'], reason)
                         worker.retry(self.root, 'work')
                         retry = storage.load_state(self.root)['work']
-                        self.assertFalse(retry['resume_finalize'])
+                        self.assertEqual(retry['status'], 'retry_pending')
                         record = self.run_once(retry, result=result)
                         self.assertFalse(record.get('review_verified'))
                         finalize.assert_not_called()

@@ -157,9 +157,8 @@ def once(root, queue_id=None):
                 print('승인된 새 작업 없음: 대기', flush=True)
                 return
             key, task = pending
-            resume = task.get('status') == 'retry_pending' and task.get('resume_finalize',
-                task.get('role') == 'reviewer' and bool(task.get('review_verified') or task.get('merge_attempted')
-                                                       or task.get('merge_commit')))
+            resume = (task.get('status') == 'retry_pending' and task['role'] == 'reviewer'
+                      and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
@@ -172,8 +171,7 @@ def once(root, queue_id=None):
         print(f'시작: {key}', flush=True)
         try:
             if resume and not record.get('merge_commit') and not verification.review_has_coverage(record):
-                resume = bool(record.get('merge_attempted') and github.api(
-                    f'repos/{context.REPO}/pulls/{record["number"]}').get('merged'))
+                resume = github.api(f'repos/{context.REPO}/pulls/{record["number"]}').get('merged')
             if resume:
                 with storage.locked(root, wait=True):
                     latest = storage.load_state(root)
@@ -264,9 +262,6 @@ def retry(root, key):
         history.mkdir(exist_ok=True)
         storage.save(history / f'{key}-{time.time_ns()}.json', record)
         record['retry_requested_at'] = storage.stamp()
-        record['resume_finalize'] = (record.get('role') == 'reviewer'
-                                     and bool(record.get('merge_commit') or record.get('merge_attempted')
-                                              or record.get('review_verified') and verification.review_has_coverage(record)))
         if record.get('rework'):
             record.update(status='retry_pending', base=base, rework_attempt=record['rework_attempt'] + 1)
         else:
