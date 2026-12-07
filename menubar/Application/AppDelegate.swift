@@ -86,6 +86,8 @@ import Combine
             popover.contentViewController = host
             popover.contentSize = size
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+            host.view.window?.makeKey()
             fitPanel()
         }
     }
@@ -104,7 +106,6 @@ import Combine
     }
     func popoverDidShow(_ notification: Notification) {
         fitPanel()
-        // A non-activating status popover also needs clicks delivered to other apps.
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
             self?.popover.performClose(nil)
         }
