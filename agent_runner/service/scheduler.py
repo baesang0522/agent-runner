@@ -6,7 +6,7 @@ import sys
 import time
 
 from agent_runner import paths
-from agent_runner.github import repository, selection
+from agent_runner.github import external, repository, selection
 from agent_runner.notifications import mail
 from agent_runner.projects import configuration
 from agent_runner.runtime import errors as failures, queue, state as storage, system
@@ -18,7 +18,9 @@ SCAN_INTERVAL = 60
 def scan(data, names=None):
     found = {}
     blocked_entries = [entry for entry in queue.read(data['mail_root'])['entries']
-                       if (entry['status'], entry['reason']) == ('blocked', 'authorized_at_missing')]
+                       if (entry['status'], entry['reason']) == ('blocked', 'authorized_at_missing')
+                       or entry['status'] in external.CLOSED]
+    observations = {}
     for name in data['projects'] if names is None else names:
         root = configuration.select(data, name)
         try:
@@ -27,10 +29,10 @@ def scan(data, names=None):
                     repository.prerequisites()
                     state = storage.load_state(root)
                     project_repo = data['projects'][name]['repo'].lower()
-                    followups = [entry['task'] for entry in blocked_entries
-                                 if entry['project'] == name and entry['repo'].lower() == project_repo
-                                 and entry['key'] not in state and entry['task'].get('source_key') in state]
-                    found[name] = list(selection.candidates(state, sync_external=True, blocked_followups=followups))
+                    queued = [entry for entry in blocked_entries if entry['project'] == name
+                              and entry['repo'].lower() == project_repo and entry['key'] not in state]
+                    found[name] = list(selection.candidates(state, sync_external=True, queued_entries=queued))
+                    observations.update({(e['id'], e['key']): e['external'] for e in queued if 'external' in e})
                     state.pop('_service', None)
                     storage.save(root / 'state.json', state)
                     mail.flush_mail(root)
@@ -49,7 +51,7 @@ def scan(data, names=None):
         except BlockingIOError:
             # 수집을 보류한 프로젝트의 기존 후보는 취소하지 않는다.
             continue
-    return queue.synchronize(data, found)
+    return queue.synchronize(data, found, observations)
 
 
 def schedule(path, data, project=None):

@@ -66,9 +66,10 @@ def record_status(record, repo):
     return status, record.get('reason', '')
 
 
-def reconcile(queue, data, discovered=None):
+def reconcile(queue, data, discovered=None, observations=None):
     """원자적으로 교체된 상태를 읽는다. 큐 저장 호출자는 큐 잠금을 보유한다."""
     discovered = discovered or {}
+    observations = observations or {}
     entries = queue['entries']
     by_id = {entry['id']: entry for entry in entries}
     added, retried = [], []
@@ -133,19 +134,30 @@ def reconcile(queue, data, discovered=None):
                     entry['requested_at'] = origin.get('authorized_at') or task.get('authorized_at')
                 if approval_time(entry['requested_at']) is None:
                     entry.update(status='blocked', reason='authorized_at_missing')
+        repo = project['repo'].lower()
+        completed = external.completed_pulls(state, repo)
         if name in discovered:
             keys = {k for k, _ in discovered[name]}
             for entry in entries + added:
-                if entry['project'] != name or entry['key'] in state or entry['key'] in keys:
+                if entry['project'] != name or entry['repo'].lower() != repo or entry['key'] in state:
                     continue
-                if (entry['status'] not in ('pending', 'cancelled')
-                        and (entry['status'], entry['reason']) != ('blocked', 'authorized_at_missing')):
+                fact = observations.get((entry['id'], entry['key']), {})
+                if fact:
+                    entry['external'] = fact
+                if entry['key'] in keys:
+                    continue
+                target = external.target_of(entry['task'], state, repo)
+                if entry['status'] in external.CLOSED or entry['reason'] == 'authorized_at_missing':
+                    if fact.get('repo') == repo and target == (fact.get('kind'), fact.get('number')):
+                        if fact.get('status') in external.CLOSED:
+                            entry.update(status=fact['status'], reason='')
+                        elif fact.get('status') == 'open':
+                            entry.update(status='blocked', reason='authorized_at_missing')
+                elif entry['status'] not in ('pending', 'cancelled'):
                     continue
                 if entry['status'] == 'pending':
                     entry.update(status='cancelled', reason='eligibility_changed')
                 # A never-started follow-up can disappear before its earlier step is confirmed closed.
-                repo = project['repo'].lower()
-                target = external.target_of(entry['task'], state, repo)
                 for key in reversed(entry['steps']):
                     record = state.get(key, {})
                     observed = external.observation(record, repo)
@@ -155,10 +167,16 @@ def reconcile(queue, data, discovered=None):
                         entry.update(key=key, task=dict(record), status=status, reason=reason)
                         break
         for entry in entries + added:
-            if (entry['project'] == name and entry['status'] == 'starting'
-                  and not system.pid_alive(entry.get('worker_pid'))):
+            if entry['project'] != name:
+                continue
+            if (completed and entry['repo'].lower() == repo and entry['task'].get('status', 'blocked') == 'blocked'
+                    and (entry['status'] == 'blocked' or entry['status'] in external.CLOSED)
+                    and external.target_of(entry['task'], state, repo) in completed
+                    and not external.has_local_work(entry['task'], 'external_merged')):
+                entry.update(status='cancelled', reason='pr_completed')
+            if entry['status'] == 'starting' and not system.pid_alive(entry.get('worker_pid')):
                 entry.update(status='pending', reason='dispatch_interrupted')
-            if entry['project'] == name and entry['status'] == 'pending':
+            if entry['status'] == 'pending':
                 service = state.get('_service', {})
                 if service.get('status') in ('network_wait', 'blocked'):
                     entry['reason'] = service.get('reason', 'service')
@@ -177,10 +195,10 @@ def reconcile(queue, data, discovered=None):
     return queue
 
 
-def synchronize(data, discovered=None):
+def synchronize(data, discovered=None, observations=None):
     common = Path(data['mail_root'])
     with storage.locked(folder(common), wait=True):
-        queue = reconcile(read(common), data, discovered)
+        queue = reconcile(read(common), data, discovered, observations)
         save(common, queue)
         return queue
 

@@ -53,7 +53,7 @@ def trusted_pr(pr):
             and pr['base']['ref'] == context.BASE)
 
 
-def candidates(state, *, sync_external=False, blocked_followups=()):
+def candidates(state, *, sync_external=False, queued_entries=()):
     issues = github.pages(f'repos/{context.REPO}/issues?state=open&labels=agent%3Aimplement&per_page=100')
     for issue in issues:
         if 'pull_request' in issue:
@@ -140,7 +140,7 @@ def candidates(state, *, sync_external=False, blocked_followups=()):
                 yield key, dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
 
     if sync_external:
-        external.refresh(state, issues, pulls, blocked_followups)
+        external.refresh(state, issues, pulls, queued_entries)
 
 
 def validate(task, state):

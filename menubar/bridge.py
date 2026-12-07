@@ -58,10 +58,17 @@ def snapshot(path):
             state = storage.load_state(root)
             # Earlier failed attempts must not hide the latest successful attempt for the same job.
             latest = {}
+            repo = project['repo'].lower()
+            completed = external.completed_pulls(state, repo)
             for key, record in state.items():
                 identity = (record.get('role'), record.get('number', key))
                 # A closed PR and an outstanding local failure may belong to the same job.
-                if external.display_status(record, project['repo']):
+                if (completed and record.get('status') == 'blocked'
+                        and external.target_of(record, state, repo) in completed):
+                    if not external.has_local_work(record, 'external_merged'):
+                        continue
+                    identity += ('local',)
+                elif external.display_status(record, repo):
                     fact = record['external']
                     identity += (fact['kind'], fact['number'])
                 previous = latest.get(identity)

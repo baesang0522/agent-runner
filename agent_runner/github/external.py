@@ -22,12 +22,16 @@ def observation(record, repo):
     return {}
 
 
+def has_local_work(record, status):
+    return (record.get('stage') == 'cleanup' or record.get('cleanup')
+            or record.get('reason') in ('cleanup', 'active_process') or record.get('merge_commit')
+            or (status != 'pr_closed' and record.get('merge_attempted'))
+            or any(system.pid_alive(record.get(p)) for p in ('worker_pid', 'codex_pid')))
+
+
 def display_status(record, repo):
     status = observation(record, repo).get('status')
-    if (status in CLOSED and record.get('stage') != 'cleanup' and not record.get('cleanup')
-            and record.get('reason') not in ('cleanup', 'active_process')
-            and not record.get('merge_commit') and (status == 'pr_closed' or not record.get('merge_attempted'))
-            and not any(system.pid_alive(record.get(p)) for p in ('worker_pid', 'codex_pid'))):
+    if status in CLOSED and not has_local_work(record, status):
         return status
     return None
 
@@ -76,12 +80,17 @@ def remote_status(kind, number, response):
     return None
 
 
-def refresh(state, issues, pulls, blocked_followups=()):
+def completed_pulls(state, repo):
+    return {target for record in state.values()
+            if record.get('role') == 'reviewer' and record.get('status') == 'done'
+            and record.get('merge_commit') and record.get('cleanup') == 'done'
+            and (target := target_of(record, state, repo))}
+
+
+def refresh(state, issues, pulls, queued_entries=()):
     repo = context.REPO.lower()
     targets = {key: target_of(record, state, repo) for key, record in state.items()}
-    completed_pulls = {targets[key] for key, record in state.items()
-                       if record.get('role') == 'reviewer' and record.get('status') == 'done'
-                       and record.get('merge_commit') and record.get('cleanup') == 'done'}
+    completed = completed_pulls(state, repo)
     linked_pulls = defaultdict(set)
     for key, record in state.items():
         source = record.get('source_key')
@@ -97,13 +106,18 @@ def refresh(state, issues, pulls, blocked_followups=()):
         if target and target[0] == 'issues' and key in linked_pulls:
             links = linked_pulls[key]
             target = next(iter(links)) if len(links) == 1 else None
-        if target and target not in completed_pulls:
+        if target and target not in completed:
             groups[target].append(record)
         else:
             record.pop('external', None)
-    queued_targets = {target_of(task, state, repo) for task in blocked_followups}
+    for entry in queued_entries:
+        target = target_of(entry['task'], state, repo)
+        if target and target not in completed:
+            groups[target].append(entry)
+        else:
+            entry.pop('external', None)
     groups = {target: records for target, records in groups.items()
-              if target in queued_targets or any(r.get('status') == 'blocked' or r.get('external') for r in records)}
+              if any(r.get('status') == 'blocked' or r.get('external') for r in records)}
     if not groups:
         return
     now = datetime.now(timezone.utc)

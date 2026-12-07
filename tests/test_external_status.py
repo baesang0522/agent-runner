@@ -105,6 +105,30 @@ class ExternalStatusTests(unittest.TestCase):
                 self.assertEqual(self.api.call_count, calls)
         self.api.assert_called_with('repos/example/demo/issues/1')
 
+    def test_queue_only_issue_closes_and_reopens_under_original_approval_rules(self):
+        issue = self.response('issues', 1, state='open')
+        grant = dict(id=1, event='labeled', label={'name': 'agent:implement'}, actor={'login': 'example'})
+        self.pages.side_effect = [[issue], [grant], []]
+        self.assertEqual(self.scan()['queue'][0]['reason'], 'authorized_at_missing')
+        self.pages.side_effect = None
+        self.api.return_value = self.response('issues', 1)
+        for _ in range(2):
+            result = self.scan()
+            self.assertEqual(result['tasks'], [])
+            entry, = result['queue']
+            self.assertEqual((entry['status'], entry['reason']), ('issue_closed', ''))
+        self.api.assert_called_once_with('repos/example/demo/issues/1')
+        self.api.return_value = issue
+        with patch.object(external, 'RECHECK_AFTER', timedelta(0)):
+            entry, = self.scan()['queue']
+            self.assertEqual((entry['status'], entry['reason']), ('blocked', 'authorized_at_missing'))
+        self.pages.side_effect = [[issue], [grant], [],
+                                  [issue], [dict(grant, created_at=storage.stamp())], []]
+        self.assertEqual(self.scan()['queue'][0]['reason'], 'authorized_at_missing')
+        entry, = self.scan()['queue']
+        self.assertEqual((entry['status'], entry['reason']), ('pending', ''))
+        self.assertEqual(self.api.call_count, 2)
+
     def test_uncertain_responses_keep_failures_and_throttle_failed_lookups(self):
         storage.save(self.state, {str(n): dict(role='reviewer', number=n, status='blocked')
                                   for n in range(1, 5)})
@@ -272,6 +296,28 @@ class ExternalStatusTests(unittest.TestCase):
                              {'demo:coder': 'done', 'demo:latest': 'done'})
             self.assertEqual(result['queue'], [])
         self.assertEqual(storage.load_state(self.state.parent)['review']['report'], 'changes requested')
+
+    def test_completed_reapproval_retires_only_resolved_standalone_reviews(self):
+        old = dict(role='reviewer', number=10, grant=1, status='blocked', reason='review',
+                   started_at='2026-01-01', report='original review')
+        latest = dict(old, grant=2, started_at='2026-01-02', stage='merge', merge_attempted=True,
+                      reason='merge', report='merge response lost')
+        storage.save(self.state, {'old': old, 'latest': latest})
+        self.api.return_value = self.response('pulls', 10, merged=True)
+        self.assertEqual([e['status'] for e in self.scan()['queue']], ['external_merged', 'blocked'])
+        state = storage.load_state(self.state.parent)
+        state['latest'].update(status='done', stage='cleanup', merge_commit='sha', cleanup='done')
+        state['cleanup'] = dict(old, grant=3, stage='cleanup', reason='cleanup', report='files remain')
+        storage.save(self.state, state)
+        for result in (bridge.snapshot(self.config), self.scan(), self.scan()):
+            self.assertEqual([(e['id'], e['reason']) for e in result['queue']],
+                             [('example/demo:pr-10:3', 'cleanup')])
+            self.assertEqual({t['id']: t['status'] for t in result['tasks']},
+                             {'demo:latest': 'done', 'demo:cleanup': 'blocked'})
+        saved = storage.load_state(self.state.parent)
+        self.assertEqual({k: v for k, v in saved['old'].items() if k != 'external'}, old)
+        self.assertEqual(saved['latest']['report'], 'merge response lost')
+        self.api.assert_called_once()
 
     def test_legacy_coder_uses_explicit_backlink_only_when_it_identifies_one_pr(self):
         coder = dict(role='coder', number=1, status='blocked')
