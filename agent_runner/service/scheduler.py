@@ -17,6 +17,8 @@ SCAN_INTERVAL = 60
 
 def scan(data, names=None):
     found = {}
+    blocked_entries = [entry for entry in queue.read(data['mail_root'])['entries']
+                       if (entry['status'], entry['reason']) == ('blocked', 'authorized_at_missing')]
     for name in data['projects'] if names is None else names:
         root = configuration.select(data, name)
         try:
@@ -24,7 +26,11 @@ def scan(data, names=None):
                 try:
                     repository.prerequisites()
                     state = storage.load_state(root)
-                    found[name] = list(selection.candidates(state, sync_external=True))
+                    project_repo = data['projects'][name]['repo'].lower()
+                    followups = [entry['task'] for entry in blocked_entries
+                                 if entry['project'] == name and entry['repo'].lower() == project_repo
+                                 and entry['key'] not in state and entry['task'].get('source_key') in state]
+                    found[name] = list(selection.candidates(state, sync_external=True, blocked_followups=followups))
                     state.pop('_service', None)
                     storage.save(root / 'state.json', state)
                     mail.flush_mail(root)

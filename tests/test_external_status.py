@@ -1,5 +1,6 @@
 """공통 스캔부터 로컬 메뉴바·큐까지 외부 종료와 원본 실행 상태를 대조한다."""
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -89,6 +90,20 @@ class ExternalStatusTests(unittest.TestCase):
         result = self.scan()
         self.assertEqual([e['status'] for e in result['queue']], ['blocked'])
         self.assertEqual(result['tasks'][0]['status'], 'blocked')
+
+    def test_issue_label_changes_preserve_detail_recheck_interval(self):
+        storage.save(self.state, {'issue-1-1': dict(role='coder', number=1, grant=1, status='blocked')})
+        issue = self.response('issues', 1, state='open')
+        grant = dict(id=1, event='labeled', label={'name': 'agent:implement'}, actor={'login': 'example'})
+        self.api.return_value = issue
+        first = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with patch.object(external, 'datetime') as clock:
+            for minutes, labeled, calls in ((0, False, 1), (13, True, 1), (14, False, 1), (16, False, 2)):
+                self.pages.side_effect = [[issue], [grant], []] if labeled else [[], []]
+                clock.now.return_value = first + timedelta(minutes=minutes)
+                self.assertEqual(self.scan()['queue'][0]['status'], 'blocked')
+                self.assertEqual(self.api.call_count, calls)
+        self.api.assert_called_with('repos/example/demo/issues/1')
 
     def test_uncertain_responses_keep_failures_and_throttle_failed_lookups(self):
         storage.save(self.state, {str(n): dict(role='reviewer', number=n, status='blocked')
@@ -194,10 +209,7 @@ class ExternalStatusTests(unittest.TestCase):
         self.assertIn('issue_closed', history.read_text())
         self.api.assert_called_once()
 
-    def test_missing_approval_time_followup_tracks_confirmed_pr_merge(self):
-        coder = dict(role='coder', number=1, pr=10, grant=1, status='done')
-        review = dict(role='reviewer', number=10, source_key='coder', status='blocked')
-        storage.save(self.state, {'coder': coder, 'review': review})
+    def scan_review_without_approval_time(self):
         pr = self.response('pulls', 10, state='open', draft=False, user={'login': 'example'},
                            head={'repo': {'full_name': 'example/demo'}, 'sha': 'new', 'ref': 'feature'},
                            base={'ref': 'main', 'sha': 'base'})
@@ -205,6 +217,24 @@ class ExternalStatusTests(unittest.TestCase):
         entry, = self.scan()['queue']
         self.assertEqual((entry['status'], entry['reason']), ('blocked', 'authorized_at_missing'))
         self.pages.side_effect = None
+
+    def test_external_merge_before_first_review_clears_queue_warning(self):
+        coder = dict(role='coder', number=1, pr=10, grant=1, status='done')
+        storage.save(self.state, {'coder': coder})
+        self.scan_review_without_approval_time()
+        self.api.return_value = self.response('pulls', 10, merged=True)
+        for _ in range(2):
+            entry, = self.scan()['queue']
+            self.assertEqual((entry['status'], entry['reason']), ('external_merged', ''))
+        self.api.assert_called_once_with('repos/example/demo/pulls/10')
+        saved, = storage.load_state(self.state.parent).values()
+        self.assertEqual({k: v for k, v in saved.items() if k != 'external'}, coder)
+
+    def test_missing_approval_time_followup_tracks_confirmed_pr_merge(self):
+        coder = dict(role='coder', number=1, pr=10, grant=1, status='done')
+        review = dict(role='reviewer', number=10, source_key='coder', status='blocked')
+        storage.save(self.state, {'coder': coder, 'review': review})
+        self.scan_review_without_approval_time()
         self.api.side_effect = [RuntimeError('403'), self.response('pulls', 10, merged=True)]
         with patch.object(external, 'RECHECK_AFTER', external.timedelta(0)):
             self.assertEqual(self.scan()['queue'][0]['reason'], 'authorized_at_missing')

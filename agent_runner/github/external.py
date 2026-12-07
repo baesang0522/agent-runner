@@ -76,7 +76,7 @@ def remote_status(kind, number, response):
     return None
 
 
-def refresh(state, issues, pulls):
+def refresh(state, issues, pulls, blocked_followups=()):
     repo = context.REPO.lower()
     targets = {key: target_of(record, state, repo) for key, record in state.items()}
     completed_pulls = {targets[key] for key, record in state.items()
@@ -101,8 +101,9 @@ def refresh(state, issues, pulls):
             groups[target].append(record)
         else:
             record.pop('external', None)
+    queued_targets = {target_of(task, state, repo) for task in blocked_followups}
     groups = {target: records for target, records in groups.items()
-              if any(r.get('status') == 'blocked' or r.get('external') for r in records)}
+              if target in queued_targets or any(r.get('status') == 'blocked' or r.get('external') for r in records)}
     if not groups:
         return
     now = datetime.now(timezone.utc)
@@ -118,7 +119,7 @@ def refresh(state, issues, pulls):
         value = max(prior, key=lambda v: v.get('attempted_at') or v.get('checked_at', ''), default=target)
         status = remote_status(kind, number, listed.get((kind, number)))
         if status:
-            value = dict(target, status=status, checked_at=stamp)
+            value = dict(value, status=status, checked_at=stamp)
             if status == 'pr_closed':
                 value['attempted_at'] = stamp
         elif value.get('status') != 'external_merged' and value.get('attempted_at', '') <= cutoff:
