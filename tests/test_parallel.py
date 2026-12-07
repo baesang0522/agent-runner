@@ -62,7 +62,8 @@ def execute(root, key, task, path, state, slot=None):
         time.sleep(.01)
     if task.get('fail'):
         raise failures.Blocked('tests')
-    return {'outcome': 'done', 'report': 'mock', 'verdict': 'clear'}, str(root / key)
+    return dict(outcome='done', report='mock', verdict='clear', coverage='preserved',
+                coverage_evidence='mock evidence'), str(root / key)
 codex.execute = execute
 def finalize(root, key, state):
     with (root / 'finalize.log').open('a') as log:

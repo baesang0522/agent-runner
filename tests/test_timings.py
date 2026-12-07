@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from agent_runner import cli
 from agent_runner.execution import codex, worker
+from agent_runner.github import lifecycle
 from agent_runner.github import cleanup as worktrees, client as github, repository, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import context
@@ -42,7 +43,7 @@ class TimingTests(unittest.TestCase):
                 stack.enter_context(patch.object(module, name, return_value=value))
             stack.enter_context(patch.object(codex, 'execute', side_effect=failure, return_value=(
                 result or {'outcome': 'done', 'report': 'PRIVATE', 'verdict': 'clear',
-                           'merge_title': 'fix: 수정'}, 'private-report-path')))
+                           'merge_title': 'fix: 수정', 'coverage': 'preserved', 'coverage_evidence': 'mock evidence'}, 'private-report-path')))
             stack.enter_context(redirect_stdout(io.StringIO()))
             worker.once(self.root)
         return storage.load_state(self.root)['work']
@@ -105,6 +106,34 @@ class TimingTests(unittest.TestCase):
         self.assertEqual(metric['status'], 'blocked')
         self.assertEqual([(s['name'], s['status']) for s in metric['stages']], [('prepare', 'blocked')])
         self.assertNotIn('PRIVATE', json.dumps(metric))
+
+    def test_review_coverage_gate_on_first_run_and_retry(self):
+        task = dict(role='reviewer', number=10, head='a' * 40, base='b' * 40)
+        cases = (
+            ('clear', 'preserved', '동시 실행 한도 2→4 요구에 맞춰 5번째 실행을 차단함을 검증', True, 'none'),
+            ('changes_requested', 'weakened', '실패한 단언 삭제에 요구사항과 대체 검증이 없음', False, 'review'),
+            ('incomplete', 'incomplete', '필수 테스트를 실행할 수 없음', False, 'review'),
+            ('clear', 'approval_required', '필수 CI 완화에 별도 사용자 승인 확인 필요', False, 'requirements'),
+            ('clear', 'preserved', '  ', False, 'review'),
+            ('clear', None, None, False, 'review'),
+        )
+        for verdict, coverage, evidence, allowed, reason in cases:
+            with self.subTest(coverage=coverage, evidence=evidence):
+                storage.save(self.root / 'state.json', {})
+                result = dict(outcome='done', report='모의 Reviewer 결과', verdict=verdict,
+                              coverage=coverage, coverage_evidence=evidence)
+                with patch.object(lifecycle, 'finalize') as finalize:
+                    record = self.run_once(task, result=result)
+                    self.assertEqual(bool(record.get('review_verified')), allowed)
+                    self.assertEqual(finalize.call_count, int(allowed))
+                    if not allowed:
+                        self.assertEqual(record['reason'], reason)
+                        worker.retry(self.root, 'work')
+                        retry = storage.load_state(self.root)['work']
+                        self.assertEqual(retry['status'], 'retry_pending')
+                        record = self.run_once(retry, result=result)
+                        self.assertFalse(record.get('review_verified'))
+                        finalize.assert_not_called()
 
     def test_reviewer_merge_and_cleanup_are_timed(self):
         pr = {'merged': False, 'head': {'sha': 'a' * 40}, 'base': {'sha': 'b' * 40}}
