@@ -200,6 +200,9 @@ def once(root, queue_id=None):
                     if record['coverage'] == 'approval_required':
                         record['verdict'] = 'incomplete'
                         raise failures.Blocked('requirements')
+                    if record['coverage'] == 'incomplete':
+                        record['verdict'] = 'incomplete'
+                        raise failures.Blocked('review')
                     record['review_completed'] = True
                     if not verification.review_has_coverage(record):
                         if record['verdict'] == 'clear':
