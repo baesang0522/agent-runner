@@ -16,6 +16,57 @@ import SwiftUI
     @Published var moving = false
     @Published var queueError: String?
 
+    @Published var draftModels = RoleModels(coder: "", reviewer: "")
+    @Published var savedModels: RoleModels?
+    @Published var modelChoices: [String] = []
+    @Published var catalogError: String?
+    @Published var modelError: String?
+    @Published var loadingModels = false
+    @Published var savingModels = false
+    @Published var didSaveModels = false
+
+    func loadModels() {
+        guard !loadingModels, !savingModels, savedModels == nil || draftModels == savedModels else { return }
+        loadingModels = true
+        modelError = nil
+        didSaveModels = false
+        Task {
+            defer { loadingModels = false }
+            do {
+                let data = try await Task.detached { try Backend.request(["models"]) }.value
+                let response = try Backend.decode(ModelSettings.self, from: data)
+                savedModels = response.models
+                draftModels = response.models
+                modelChoices = response.choices
+                catalogError = response.catalogError
+                modelError = response.modelError
+            } catch {
+                savedModels = nil
+                modelError = error.localizedDescription
+            }
+        }
+    }
+
+    func saveModels() {
+        guard savedModels != nil, !loadingModels, !savingModels, draftModels != savedModels else { return }
+        let models = draftModels
+        savingModels = true
+        didSaveModels = false
+        modelError = nil
+        Task {
+            defer { savingModels = false }
+            do {
+                let data = try await Task.detached {
+                    try Backend.request(["save-models", "--coder=" + models.coder, "--reviewer=" + models.reviewer])
+                }.value
+                savedModels = try Backend.decode(RoleModels.self, from: data)
+                didSaveModels = true
+            } catch {
+                modelError = error.localizedDescription
+            }
+        }
+    }
+
     func move(_ item: QueuedJob, direction: String) {
         guard !moving, item.status == "pending" else { return }
         moving = true

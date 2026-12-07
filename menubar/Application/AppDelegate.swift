@@ -29,7 +29,7 @@ import Combine
         return false
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        store.registering ? .terminateCancel : .terminateNow
+        store.registering || store.savingModels ? .terminateCancel : .terminateNow
     }
 
     // MARK: - 메뉴와 메뉴바 표시

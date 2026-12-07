@@ -10,8 +10,9 @@ import re
 import subprocess
 import sys
 
+from agent_runner.execution import codex
 from agent_runner.metrics import timing as timings
-from agent_runner.projects import configuration as project_config, registration
+from agent_runner.projects import configuration as project_config, registration, settings
 from agent_runner.runtime import errors as failures, queue, state as storage, system
 from agent_runner.service import launchd
 
@@ -82,6 +83,7 @@ def snapshot(path):
                     report_dir = None
                 tasks.append({
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
+                    'requested_model': record.get('requested_model'),
                     'role': role, 'status': status, 'stage': stage,
                     'started_at': record.get('started_at', ''),
                     'elapsed_seconds': elapsed(metric or record, live, now),
@@ -126,11 +128,43 @@ def register_project(path, config_path, name):
     return {'message': f'{name} 등록 완료. 승인 라벨이 붙은 작업부터 자동으로 확인해.'}
 
 
+def model_settings(root):
+    saved = settings.read(root).get('role_models', {})
+    if not isinstance(saved, dict):
+        raise ValueError('Coder·Reviewer 역할별 모델 설정이 필요해.')
+    result = {'models': {}, 'choices': []}
+    errors = []
+    for role in ('coder', 'reviewer'):
+        try:
+            model = settings.role_model(saved, role)
+        except ValueError as exc:
+            value = saved[role]
+            model = value if isinstance(value, str) else f'문자열이 아닌 값: {json.dumps(value, ensure_ascii=False)}'
+            errors.append(str(exc))
+        result['models'][role] = model
+    if errors:
+        result['model_error'] = '\n'.join(errors)
+    try:
+        response = subprocess.run(['codex', 'debug', 'models', *codex.AUTH_OPTIONS], env=codex.codex_env(),
+                                  capture_output=True, text=True, timeout=10, check=True)
+        catalog = json.loads(response.stdout)['models']
+        choices = [m['slug'] for m in catalog
+                   if m['visibility'] == 'list' and settings.MODEL_ID.fullmatch(m['slug'])]
+        if not choices:
+            raise ValueError('빈 모델 목록')
+        result['choices'] = list(dict.fromkeys(choices))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        result['catalog_error'] = 'Codex 모델 목록을 가져오지 못했어. 모델 ID를 직접 입력하거나 기본 설정을 골라 줘.'
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move'])
+    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move', 'models', 'save-models'])
     parser.add_argument('--path', type=Path)
+    parser.add_argument('--coder')
+    parser.add_argument('--reviewer')
     parser.add_argument('--id')
     parser.add_argument('--direction', choices=['front', 'up', 'down'])
     args = parser.parse_args()
@@ -139,6 +173,10 @@ def main():
         with redirect_stdout(io.StringIO()):
             if args.command == 'status':
                 result = snapshot(args.config)
+            elif args.command in ('models', 'save-models'):
+                root = Path(configuration(args.config)['mail_root'])
+                result = (model_settings(root) if args.command == 'models'
+                          else settings.save_models(root, args.coder, args.reviewer))
             elif args.command == 'move':
                 queue.move(configuration(args.config), args.id, args.direction)
                 result = {'message': '대기 순서를 변경했어.'}
@@ -149,8 +187,10 @@ def main():
                           else register_project(args.path, args.config, args.id or ''))
         print(json.dumps(result, ensure_ascii=False))
     except Exception as exc:
-        message = ('실행기가 작업 중이야. 현재 작업이 끝난 뒤 등록을 다시 눌러 줘.'
-                   if isinstance(exc, BlockingIOError) else str(exc))
+        message = str(exc)
+        if isinstance(exc, BlockingIOError):
+            message = ('공통 설정을 사용 중이라 저장하지 못했어. 잠시 뒤 다시 저장해 줘.' if args.command == 'save-models'
+                       else '실행기가 작업 중이야. 현재 작업이 끝난 뒤 등록을 다시 눌러 줘.')
         print(json.dumps({'error': message}, ensure_ascii=False))
         return 1
     return 0

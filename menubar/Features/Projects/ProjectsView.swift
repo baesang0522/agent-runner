@@ -26,6 +26,8 @@ struct ProjectsView: View {
                     Text(message).foregroundStyle(store.registrationFailed ? Color.primary : Color.green).textSelection(.enabled)
                 }
                 Divider()
+                ModelSettingsView(store: store)
+                Divider()
                 Text("등록된 프로젝트").font(.headline)
                 if store.snapshot?.projects.isEmpty == true { Text("등록된 프로젝트 없음").foregroundStyle(.secondary) }
                 ForEach(store.snapshot?.projects ?? []) { project in

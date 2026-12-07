@@ -98,6 +98,8 @@ def main():
             elif args.command == 'retry':
                 worker.retry(root, args.key)
     except BlockingIOError:
+        if args.command in ('configure-mail', 'mail-test'):
+            sys.exit('공통 설정을 사용 중이라 명령을 완료하지 못했어. 잠시 뒤 다시 시도해 줘.')
         print('다른 실행기가 사용 중: 건너뜀')
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, KeyError, TypeError) as exc:
         print(str(exc), file=sys.stderr)

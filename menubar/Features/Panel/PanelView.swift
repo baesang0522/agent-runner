@@ -50,7 +50,7 @@ struct PanelView: View {
                 Spacer()
                 Menu {
                     Text("앱을 종료해도 실행기 작업은 계속돼.")
-                    Button("메뉴바 앱 종료") { NSApp.terminate(nil) }.disabled(store.registering)
+                    Button("메뉴바 앱 종료") { NSApp.terminate(nil) }.disabled(store.registering || store.savingModels)
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 24)
             }
             if let updated = store.updatedAt {
