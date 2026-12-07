@@ -130,8 +130,20 @@ def register_project(path, config_path, name):
 
 def model_settings(root):
     saved = settings.read(root).get('role_models', {})
-    result = {'models': {role: settings.role_model(saved, role) for role in ('coder', 'reviewer')},
-              'choices': []}
+    if not isinstance(saved, dict):
+        raise ValueError('Coder·Reviewer 역할별 모델 설정이 필요해.')
+    result = {'models': {}, 'choices': []}
+    errors = []
+    for role in ('coder', 'reviewer'):
+        try:
+            model = settings.role_model(saved, role)
+        except ValueError as exc:
+            value = saved[role]
+            model = value if isinstance(value, str) else f'문자열이 아닌 값: {json.dumps(value, ensure_ascii=False)}'
+            errors.append(str(exc))
+        result['models'][role] = model
+    if errors:
+        result['model_error'] = '\n'.join(errors)
     try:
         response = subprocess.run(['codex', 'debug', 'models', *codex.AUTH_OPTIONS], env=codex.codex_env(),
                                   capture_output=True, text=True, timeout=10, check=True)

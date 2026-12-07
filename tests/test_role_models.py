@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -53,6 +54,37 @@ class RoleModelTests(unittest.TestCase):
                 self.assertEqual(result['models'], {'coder': 'model-a', 'reviewer': ''})
                 self.assertEqual(result['choices'], [])
                 self.assertTrue(result['catalog_error'])
+
+    def test_invalid_saved_id_can_be_corrected_through_bridge(self):
+        path = self.root / 'settings.json'
+        for invalid in ('bad model', 123):
+            with self.subTest(invalid=invalid), patch('subprocess.run', side_effect=FileNotFoundError()):
+                storage.save(path, {'role_models': {'coder': invalid, 'reviewer': 'model-b'}})
+                result = self.request('models')
+                models = result['models']
+                self.assertIn(str(invalid), models['coder'])
+                self.assertEqual(models['reviewer'], 'model-b')
+                self.assertIn('coder', result['model_error'])
+                self.assertIn('error', self.save(models['coder'], models['reviewer'], code=1))
+                self.assertEqual(settings.read(self.root)['role_models']['coder'], invalid)
+                self.save('model-a', models['reviewer'])
+                reloaded = self.request('models')
+                self.assertEqual(reloaded['models'], {'coder': 'model-a', 'reviewer': 'model-b'})
+                self.assertFalse(reloaded.get('model_error'))
+
+    def test_mail_cli_reports_settings_lock_contention(self):
+        runner = [sys.executable, str(Path(__file__).resolve().parents[1] / 'runner.py'),
+                  '--config', str(self.config)]
+        configure = ['configure-mail', '--sender', 'a@example.com', '--recipient', 'b@example.com']
+        with settings.edit(self.root):
+            for args in (configure, ['mail-test']):
+                with self.subTest(command=args[0]):
+                    result = subprocess.run([*runner, *args], capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('사용 중', result.stderr)
+            self.assertEqual(settings.read(self.root), {})
+        subprocess.run([*runner, *configure], check=True, timeout=10)
+        self.assertEqual(settings.read(self.root)['sender'], 'a@example.com')
 
     def test_saves_preserve_other_settings_and_fail_atomically(self):
         path = self.root / 'settings.json'

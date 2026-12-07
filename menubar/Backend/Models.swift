@@ -68,4 +68,5 @@ struct ModelSettings: Decodable, Sendable {
     let models: RoleModels
     let choices: [String]
     let catalogError: String?
+    let modelError: String?
 }

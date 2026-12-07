@@ -39,6 +39,7 @@ import SwiftUI
                 draftModels = response.models
                 modelChoices = response.choices
                 catalogError = response.catalogError
+                modelError = response.modelError
             } catch {
                 savedModels = nil
                 modelError = error.localizedDescription
