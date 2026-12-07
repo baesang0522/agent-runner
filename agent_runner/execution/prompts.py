@@ -46,7 +46,9 @@ GitHub Approve·병합·보호 규칙 변경·강제 push·Worktree 삭제는 Ag
 Issue가 열려 있고 PR이 같은 작성자·소스 저장소·브랜치·기준 브랜치의 열린 PR인지,
 원격 PR head와 기준 브랜치의 실제 참조(refs/heads/{context.BASE})가 위 SHA와 같은지 다시 조회한다.
 PR 응답의 base.sha는 이전 값일 수 있으므로 기준은 git ls-remote 또는 Git refs API로 확인한다. 다르면 덮어쓰지 말고 blocked로 중단한다.
-로컬 HEAD가 시작 head이고 미커밋·미추적·무시된 파일이 없는지 확인한 다음 지정 base SHA를 git merge --no-overwrite-ignore로 반영한다.
+로컬 HEAD가 시작 head인지 확인하고 git status --porcelain=v1 --untracked-files=all --ignored=matching으로 변경을 확인한다.
+준비 검사와 동일하게 !! .pytest_cache/, !! .ruff_cache/, !! .mypy_cache/ 항목만 예외로 둔다. 나머지 항목이 있으면 보존하고 중단한다.
+이 검사를 통과하면 지정 base SHA를 git merge --no-overwrite-ignore로 반영한다.
 무시된 파일도 덮어쓰거나 지우지 않는다. 파일 충돌로 진행할 수 없으면 보존하고 중단한다.
 실제 충돌은 기존 기능을 보존하며 해결하고 프로젝트 준비·필수 검증을 모두 실행한 후 커밋·일반 push한다.
 rebase·reset·강제 push로 기존 커밋을 바꾸지 않는다. 해결 불가·검증 실패이면 파일을 보존하고 blocked로 보고한다.

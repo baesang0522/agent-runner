@@ -97,7 +97,7 @@ CI·권한·병합 검사 자체의 완화는 `approval_required`로 표시하�
 
 재작업 기준 SHA는 PR 응답의 과거 base가 아니라 기준 브랜치의 실제 Git 참조에서 조회한다. 기준 SHA가 바뀐 사실만으로 충돌로 판정하지 않는다. GitHub 커밋 비교에서 PR에 빠진 기준 커밋이 있으면 `behind`, PR 상세 조회에서 실제 병합 충돌이 확인되면 `conflict`로 기록한다. 이미 최신 기준을 포함한 PR은 새 head/base의 독립 검토만 수행한다. CI 실패·권한·보호 규칙 오류·외부 head 변경은 충돌 해결 요청으로 바꾸지 않는다.
 
-자동 재작업은 실행기의 성공한 Coder 기록, 같은 Issue 전용 브랜치·Worktree, 기록과 일치하는 원격 head, 아직 유효한 원래 `agent:implement` 승인 이벤트가 있는 PR에만 적용한다. 리뷰 라벨만 승인된 PR이나 외부에서 head를 바꾼 PR은 자동 수정하지 않는다. 실행 직전에 Issue·승인·PR·head/base·로컬 HEAD를 다시 확인하며 미커밋·미추적·무시된 파일이 있으면 Coder 실행 전에 중단한다. 따라서 재생성 가능한 의존성·캐시도 Worktree 밖에 두어야 한다. Coder도 시작과 push 직전에 승인과 원격 상태를 확인하고, 달라졌으면 파일을 보존하고 중단한다.
+자동 재작업은 실행기의 성공한 Coder 기록, 같은 Issue 전용 브랜치·Worktree, 기록과 일치하는 원격 head, 아직 유효한 원래 `agent:implement` 승인 이벤트가 있는 PR에만 적용한다. 리뷰 라벨만 승인된 PR이나 외부에서 head를 바꾼 PR은 자동 수정하지 않는다. 실행 직전에 Issue·승인·PR·head/base·로컬 HEAD를 다시 확인하며 미커밋·미추적·무시된 파일이 있으면 Coder 실행 전에 중단하고 해당 경로를 로컬 기록에 남긴다. 재작업 준비에서는 Git이 무시하는 Worktree 최상위 `.pytest_cache/`, `.ruff_cache/`, `.mypy_cache/` 디렉터리만 예외로 처리하고 그대로 보존한다. 의존성과 캐시는 병합 후 정리를 위해 Worktree 밖에 둔다. Coder도 시작과 push 직전에 승인과 원격 상태를 확인하고, 달라졌으면 파일을 보존하고 중단한다.
 
 Coder는 기존 PR과 Worktree에서 설정된 기준 브랜치의 확인된 SHA를 로컬 `git merge --no-overwrite-ignore`로 반영하고, 충돌 해결·프로젝트 필수 테스트·커밋·일반 push를 수행한다. 무시된 파일도 덮어쓰지 않으며 새 PR 생성·rebase·강제 push는 하지 않는다. 실행기는 완료 후 기존 PR 번호·로컬/원격 head·base·승인을 다시 대조하고, 기존 head와 기준 커밋이 새 head의 조상인지 검사한다. 이후 새 detached Worktree의 독립 Reviewer를 실행하고 기존 CI·보호 규칙·최신 SHA 검증을 그대로 적용한다. 같은 Issue/PR의 Coder·Reviewer·병합은 공통 작업 잠금으로 겹치지 않는다.
 

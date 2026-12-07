@@ -29,6 +29,6 @@ class GitHubConnectionError(RuntimeError):
 
 
 class Blocked(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, detail=None):
         self.code = code
-        super().__init__(REASONS[code])
+        super().__init__(detail if detail is not None else REASONS[code])
