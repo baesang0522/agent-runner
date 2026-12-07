@@ -8,6 +8,12 @@ from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, system
 
 
+def review_has_coverage(record):
+    evidence = record.get('coverage_evidence')
+    return (record.get('verdict') == 'clear' and record.get('coverage') == 'preserved'
+            and isinstance(evidence, str) and bool(evidence.strip()))
+
+
 def verify_result(task, path):
     if task['role'] == 'coder':
         branch = system.run('git', 'branch', '--show-current', cwd=path)

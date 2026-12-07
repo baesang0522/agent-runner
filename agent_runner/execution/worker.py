@@ -6,7 +6,7 @@ import os
 import time
 
 from agent_runner.execution import codex
-from agent_runner.github import lifecycle, repository, selection, verification
+from agent_runner.github import client as github, lifecycle, repository, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -171,12 +171,18 @@ def once(root, queue_id=None):
                 queued.update(status='running', reason='')
         print(f'시작: {key}', flush=True)
         try:
+            if resume and not record.get('merge_commit') and not verification.review_has_coverage(record):
+                resume = bool(record.get('merge_attempted') and github.api(
+                    f'repos/{context.REPO}/pulls/{record["number"]}').get('merged'))
             if resume:
                 with storage.locked(root, wait=True):
                     latest = storage.load_state(root)
                     latest[key] = record
                     lifecycle.finalize(root, key, latest)
             else:
+                if task['role'] == 'reviewer':
+                    for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
+                        record.pop(field, None)
                 with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
                     path = repository.prepare(root, task)
                 record['worktree'] = str(path)
@@ -185,14 +191,21 @@ def once(root, queue_id=None):
                     result, folder = codex.execute(root, key, task, path, state, slot=slot)
                     record.update(report=result['report'], report_dir=folder,
                                   verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
+                    if task['role'] == 'reviewer':
+                        record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
                     if result['outcome'] != 'done':
                         code = result.get('reason')
                         raise failures.Blocked(code if code in failures.REASONS else 'agent')
                 with timings.timed_stage(root, record, 'verify'):
                     record.update(verification.verify_result(task, path))
                 if task['role'] == 'reviewer':
+                    if record['coverage'] == 'approval_required':
+                        record['verdict'] = 'incomplete'
+                        raise failures.Blocked('requirements')
                     record['review_completed'] = True
-                    if record['verdict'] != 'clear':
+                    if not verification.review_has_coverage(record):
+                        if record['verdict'] == 'clear':
+                            record['verdict'] = 'incomplete'
                         raise failures.Blocked('review')
                     record['review_verified'] = True
                     storage.save_task(root, key, record)
@@ -252,8 +265,8 @@ def retry(root, key):
         storage.save(history / f'{key}-{time.time_ns()}.json', record)
         record['retry_requested_at'] = storage.stamp()
         record['resume_finalize'] = (record.get('role') == 'reviewer'
-                                     and bool(record.get('review_verified') or record.get('merge_attempted')
-                                              or record.get('merge_commit')))
+                                     and bool(record.get('merge_commit') or record.get('merge_attempted')
+                                              or record.get('review_verified') and verification.review_has_coverage(record)))
         if record.get('rework'):
             record.update(status='retry_pending', base=base, rework_attempt=record['rework_attempt'] + 1)
         else:

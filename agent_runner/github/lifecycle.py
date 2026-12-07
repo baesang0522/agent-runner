@@ -21,7 +21,7 @@ def finalize(root, key, state):
         if any(r.get('rework') and r.get('pr') == task['number'] and r.get('status') != 'done'
                for r in state.values()):
             raise failures.Blocked('review')
-        if task.get('verdict') != 'clear' or not task.get('review_verified'):
+        if not task.get('review_verified') or not verification.review_has_coverage(task):
             raise failures.Blocked('review')
         if not context.PROJECT.get('auto_merge', False):
             task.update(status='done', stage='review', review_only=True)

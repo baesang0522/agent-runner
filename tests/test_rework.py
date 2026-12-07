@@ -322,7 +322,8 @@ class ReworkTests(unittest.TestCase):
     def test_pending_or_failed_rework_blocks_old_merge_retry_but_not_merged_cleanup(self):
         key, rework = self.candidate()[0]
         old = dict(role='reviewer', number=10, head=rework['head'], base=rework['base'],
-                   verdict='clear', review_verified=True, worktree=str(self.path))
+                   verdict='clear', review_verified=True, coverage='preserved',
+                   coverage_evidence='mock evidence', worktree=str(self.path))
         state = dict(self.state, review=old)
         for status in ('running', 'blocked', 'retry_pending'):
             state[key] = dict(rework, status=status)
@@ -409,7 +410,8 @@ class ReworkTests(unittest.TestCase):
                 self.assertNotEqual(path, self.path)
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
-            return dict(outcome='done', verdict='clear', report='mock verified'), 'mock-logs'
+            return dict(outcome='done', verdict='clear', report='mock verified',
+                        coverage='preserved', coverage_evidence='mock evidence'), 'mock-logs'
 
         with self.local_transport():
             self.run_worker(execute)
@@ -450,7 +452,8 @@ class ReworkTests(unittest.TestCase):
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
                 return dict(outcome='done', verdict='changes_requested' if reviews <= rejects else 'clear',
-                            report=f'finding {reviews}', merge_title='fix: 검토 지적 수정'), 'mock-logs'
+                            report=f'finding {reviews}', coverage='preserved', coverage_evidence='mock evidence',
+                            merge_title='fix: 검토 지적 수정'), 'mock-logs'
             self.assertEqual(task['review_report'], f'finding {reviews}')
             self.assertEqual(task['rework_attempt'], reviews)
             (path / 'coder.txt').write_text(f'fix for finding {reviews}\n')

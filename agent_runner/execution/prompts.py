@@ -12,6 +12,13 @@ SCHEMA = {'type': 'object', 'properties': {
     'reason': {'type': 'string', 'enum': ['none', 'tests', 'quota', 'permission', 'requirements', 'review', 'ci', 'operation']},
 }, 'required': ['outcome', 'report', 'verdict', 'merge_title', 'reason'], 'additionalProperties': False}
 
+REVIEW_FIELDS = {
+    'coverage': {'type': 'string', 'enum': ['preserved', 'weakened', 'incomplete', 'approval_required']},
+    'coverage_evidence': {'type': 'string'},
+}
+REVIEW_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], **REVIEW_FIELDS},
+                     required=[*SCHEMA['required'], *REVIEW_FIELDS])
+
 
 def prompt(task, path):
     commands = '\n'.join(context.PROJECT.get('setup_commands', []) + context.PROJECT.get('test_commands', []))
@@ -65,8 +72,18 @@ PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR
 검토 head SHA: {task['head']}, base SHA: {task['base']}. 준비된 별도 detached Worktree를 사용한다.
 소스 수정·커밋·push·PR 생성·GitHub 댓글 게시를 하지 않는다. 검토 결과는 로컬 report로만 남긴다.
 기준 {context.BASE}의 지침과 요구사항, 연결된 코드·테스트·diff를 확인하고 필요한 검증을 직접 실행한다.
+지정된 base SHA와 head SHA를 직접 비교해 테스트 삭제·skip 추가·assert 약화와 실행 범위 축소를 확인한다.
+CI 정의와 실행 명령·선택 조건·설정 등 실제 어떤 검증이 실행되는지에 영향을 주는 변경도 추적한다.
+coverage_evidence에 파일·변경 내용·관련 요구사항·검증 근거를 연결한다. 사라진 검증은 기존에 확인하던 동작과
+대체 검증 위치 또는 제거가 정당한 이유를 적는다. 실행 결과와 미검증을 기록하고, 관련 변경이 없다면 확인한 범위를 적는다.
+테스트 개수나 CI 통과 자체를 검증 보존의 근거로 쓰지 않는다. 요구사항이 바뀌어도 필요한 동작을 계속 검증하면 허용한다.
+coverage는 검증 보존 근거가 충분하면 preserved, 근거 없는 약화가 확인되면 weakened, 필요한 확인을 못 했으면 incomplete다.
+weakened는 changes_requested, incomplete는 incomplete로 판정한다.
+CI·권한·병합 검사 자체를 완화하면 coverage=approval_required, verdict=incomplete로 보류하고
+완화 대상과 필요한 별도 사용자 승인 범위를 근거에 기록한다. 일반 구현 라벨과 자체 판단은 승인 근거가 아니다.
+현재 실행기에는 구체적인 완화에 대한 별도 승인 확인 경로가 없다.
 gh pr checks로 CI 상태도 별도로 기록한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
-문제가 없고 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.
+문제가 없고 coverage=preserved이며 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.
 clear이면 현재 PR 전체 변경을 설명하는 한국어 Conventional Commits merge_title을 작성한다.
 실행기는 clear 판정 후 최신 head/base·CI·미해결 리뷰·보호 규칙을 재확인하고 병합·정리한다.
