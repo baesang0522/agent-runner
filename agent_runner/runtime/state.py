@@ -9,7 +9,7 @@ from agent_runner.projects import context
 from agent_runner.runtime import system
 
 
-MAX_PARALLEL_TASKS = 2
+MAX_PARALLEL_TASKS = 4
 
 
 def stamp():
