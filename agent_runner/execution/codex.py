@@ -56,6 +56,7 @@ def execute(root, key, task, path, state, slot=None):
     env['GH_PROMPT_DISABLED'] = '1'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     env['UV_PROJECT_ENVIRONMENT'] = str(root / 'python-envs' / f'{task["role"]}-{task["number"]}')
+    env['RUFF_CACHE_DIR'] = str(root / 'caches' / 'ruff' / f'{task["role"]}-{task["number"]}')
     timeout = context.PROJECT.get('task_timeout_seconds', mail.settings(root).get('task_timeout_seconds', 3600))
     started = time.monotonic()
     for name in ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN'):
