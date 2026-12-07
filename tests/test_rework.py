@@ -549,6 +549,38 @@ class ReworkTests(unittest.TestCase):
                 self.pr, self.grant = copy.deepcopy(saved), 1
         self.assertEqual((self.path / 'keep.txt').read_text(), 'preserve')
 
+    def test_prepare_accepts_only_ignored_root_tool_cache_directories(self):
+        self.make_repo()
+        _, task = self.candidate()[0]
+        cache_names = ('.pytest_cache', '.ruff_cache', '.mypy_cache')
+        (self.repo / '.git' / 'info' / 'exclude').write_text(
+            '\n'.join((*cache_names, 'private.txt')) + '\n')
+        for name in cache_names:
+            cache = self.path / name
+            cache.mkdir()
+            (cache / 'data').write_text('cache')
+
+        with self.mocked_github(), self.local_transport():
+            self.assertEqual(repository.prepare(self.root, task), self.path)
+            for name in cache_names:
+                self.assertEqual((self.path / name / 'data').read_text(), 'cache')
+
+            for relative in ('private.txt', 'nested/.pytest_cache/data'):
+                with self.subTest(relative=relative):
+                    file = self.path / relative
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text('preserve')
+                    with self.assertRaisesRegex(failures.Blocked, relative.removesuffix('/data')):
+                        repository.prepare(self.root, task)
+                    self.assertEqual(file.read_text(), 'preserve')
+                    file.unlink()
+
+            (self.path / 'nested/.pytest_cache').rmdir()
+            (self.path / '.ruff_cache').rename(self.root / 'preserved-cache')
+            (self.path / '.ruff_cache').symlink_to(self.root / 'preserved-cache', target_is_directory=True)
+            with self.assertRaisesRegex(failures.Blocked, r'!! \.ruff_cache$'):
+                repository.prepare(self.root, task)
+
     def test_completion_rejects_missing_base_wrong_pr_or_external_change(self):
         self.make_repo()
         _, task = self.candidate()[0]
