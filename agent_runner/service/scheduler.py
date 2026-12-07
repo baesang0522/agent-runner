@@ -23,8 +23,8 @@ def scan(data, names=None):
             with storage.locked(root):
                 try:
                     repository.prerequisites()
-                    found[name] = list(selection.candidates(storage.load_state(root)))
                     state = storage.load_state(root)
+                    found[name] = list(selection.candidates(state, sync_external=True))
                     state.pop('_service', None)
                     storage.save(root / 'state.json', state)
                     mail.flush_mail(root)

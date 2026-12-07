@@ -3,6 +3,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 
+from agent_runner.github import external
 from agent_runner.runtime import state as storage, system
 
 
@@ -51,7 +52,10 @@ def identity(repo, key, task, state):
     return f'{repo.lower()}:{kind}-{task["number"]}:{task.get("grant") or key}', task
 
 
-def record_status(record):
+def record_status(record, repo):
+    closed = external.display_status(record, repo)
+    if closed:
+        return closed, ''
     status = record.get('status', 'blocked')
     if status == 'running' and not any(system.pid_alive(record.get(p)) for p in ('worker_pid', 'codex_pid')):
         return 'blocked', 'interrupted'
@@ -89,10 +93,15 @@ def reconcile(queue, data, discovered=None):
                 by_id[identifier] = entry
                 added.append(entry)
             if entry['key'] != key:
-                if key in state and record_status(task)[0] == 'running':
+                current = state.get(entry['key'], {})
+                task_status = record_status(task, project['repo'])[0]
+                current_status = record_status(current, project['repo'])[0]
+                if key in state and (task_status == 'running' or
+                                     (current_status in external.CLOSED and task_status in ('blocked', 'pending'))):
                     entry['key'] = key
-                elif (entry['status'] == 'starting'
-                      or record_status(state.get(entry['key'], {}))[0] == 'running'):
+                elif (entry['status'] == 'starting' or current_status == 'running'
+                      or (task_status in external.CLOSED and current.get('status') in ('blocked', 'retry_pending')
+                          and current_status not in external.CLOSED)):
                     continue
             retry_at = task.get('retry_requested_at')
             new_retry = (task.get('status') == 'retry_pending' and retry_at
@@ -113,7 +122,7 @@ def reconcile(queue, data, discovered=None):
                 entry['task']['source_key'] = source
             if key in state:
                 if entry['status'] != 'starting' or task.get('status') != 'retry_pending':
-                    status, reason = record_status(task)
+                    status, reason = record_status(task, project['repo'])
                     if status == 'pending' and entry['status'] == 'pending' and not new_retry:
                         reason = reason or entry['reason']
                     entry['status'], entry['reason'] = status, reason
@@ -127,9 +136,22 @@ def reconcile(queue, data, discovered=None):
         if name in discovered:
             keys = {k for k, _ in discovered[name]}
             for entry in entries + added:
-                if (entry['project'] == name and entry['status'] == 'pending'
-                        and entry['key'] not in state and entry['key'] not in keys):
+                if (entry['project'] != name or entry['status'] not in ('pending', 'cancelled')
+                        or entry['key'] in state or entry['key'] in keys):
+                    continue
+                if entry['status'] == 'pending':
                     entry.update(status='cancelled', reason='eligibility_changed')
+                # A never-started follow-up can disappear before its earlier step is confirmed closed.
+                repo = project['repo'].lower()
+                target = external.target_of(entry['task'], state, repo)
+                for key in reversed(entry['steps']):
+                    record = state.get(key, {})
+                    observed = external.observation(record, repo)
+                    if (observed.get('status') in external.CLOSED
+                            and target == (observed['kind'], observed['number'])):
+                        status, reason = record_status(record, repo)
+                        entry.update(key=key, task=dict(record), status=status, reason=reason)
+                        break
         for entry in entries + added:
             if (entry['project'] == name and entry['status'] == 'starting'
                   and not system.pid_alive(entry.get('worker_pid'))):

@@ -10,6 +10,10 @@ struct DetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(job.project) · \(job.title)").font(.title2.bold())
                 Text(job.isServiceNotice ? statusName(job) : "\(statusName(job)) · \(stageName(job.stage)) · \(duration(job.elapsedSeconds))")
+                if let external = job.external {
+                    Text("\(external.kind == "pulls" ? "PR" : "Issue") #\(external.number) · \(external.status == "external_merged" ? "병합 확인" : statusName(external.status)) · 마지막 확인 \(external.checkedTime)")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 if let model = job.requestedModel {
                     Text("요청 모델 · \(model.isEmpty ? "Codex 기본 설정 사용" : model)")
                 }
@@ -19,6 +23,9 @@ struct DetailView: View {
                     if let directory = job.reportDir {
                         Button("로그 폴더 열기") { NSWorkspace.shared.open(URL(fileURLWithPath: directory, isDirectory: true)) }
                     }
+                }
+                if job.externallyClosed, let execution = job.executionStatus {
+                    Text("당시 실행 결과 · \(execution == "blocked" ? "중단" : statusName(execution))").font(.headline)
                 }
                 if !job.reason.isEmpty { Text(job.reason).foregroundStyle(job.needsAttention ? Color.orange : Color.primary) }
                 if !job.error.isEmpty { Text(job.error).font(.callout).textSelection(.enabled) }

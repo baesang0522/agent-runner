@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from agent_runner.execution import codex
+from agent_runner.github import external
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration, settings
 from agent_runner.runtime import errors as failures, queue, state as storage, system
@@ -59,6 +60,10 @@ def snapshot(path):
             latest = {}
             for key, record in state.items():
                 identity = (record.get('role'), record.get('number', key))
+                # A closed PR and an outstanding local failure may belong to the same job.
+                if external.display_status(record, project['repo']):
+                    fact = record['external']
+                    identity += (fact['kind'], fact['number'])
                 previous = latest.get(identity)
                 if previous is None or record.get('started_at', '') >= previous[1].get('started_at', ''):
                     latest[identity] = (key, record)
@@ -76,7 +81,10 @@ def snapshot(path):
                 stages = metric.get('stages', [])
                 stage = stages[-1]['name'] if stages else record.get('stage', '')
                 number, role = record.get('number'), record.get('role', 'service')
+                observed = external.observation(record, project['repo'])
                 pr = number if role == 'reviewer' else record.get('pr')
+                if not pr and observed.get('kind') == 'pulls':
+                    pr = observed['number']
                 issue = number if role == 'coder' else record.get('issue')
                 report_dir = record.get('report_dir')
                 if report_dir and not Path(report_dir).resolve().is_relative_to((root / 'reports').resolve()):
@@ -84,7 +92,9 @@ def snapshot(path):
                 tasks.append({
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
                     'requested_model': record.get('requested_model'),
-                    'role': role, 'status': status, 'stage': stage,
+                    'role': role, 'status': external.display_status(record, project['repo']) or status,
+                    'external': observed or None,
+                    'execution_status': status, 'stage': stage,
                     'started_at': record.get('started_at', ''),
                     'elapsed_seconds': elapsed(metric or record, live, now),
                     'reason': failures.REASONS.get(record.get('reason'), record.get('reason', '')),

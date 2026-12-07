@@ -12,7 +12,8 @@ func stageName(_ stage: String) -> String {
 }
 func statusName(_ status: String) -> String {
     ["running": "실행 중", "done": "완료", "blocked": "확인 필요", "retry_pending": "재시도 대기",
-     "interrupted": "프로세스 확인 필요", "starting": "실행 준비 중", "pending": "대기 중", "awaiting": "후속 단계 확인 중"][status] ?? "상태 확인 필요"
+     "external_merged": "외부 PR 병합", "pr_closed": "병합 없이 PR 종료", "issue_closed": "Issue 종료",
+     "open": "열림", "interrupted": "프로세스 확인 필요", "starting": "실행 준비 중", "pending": "대기 중", "awaiting": "후속 단계 확인 중"][status] ?? "상태 확인 필요"
 }
 
 func statusName(_ job: Job) -> String {

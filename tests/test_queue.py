@@ -512,7 +512,7 @@ class QueueTests(unittest.TestCase):
             with patch.object(system, 'on_ac_power', return_value=True), \
                     patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
                     patch.object(selection, 'candidates', side_effect=(failures.GitHubConnectionError('offline')
-                                 if offline else lambda state: [])) as candidates, \
+                                 if offline else lambda state, **kwargs: [])) as candidates, \
                     patch.object(scheduler.subprocess, 'Popen') as popen:
                 child = popen.return_value
                 child.pid = os.getpid()

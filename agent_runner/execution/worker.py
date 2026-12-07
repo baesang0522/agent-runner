@@ -99,7 +99,7 @@ def once(root, queue_id=None):
                     if source:
                         task.setdefault('source_key', source)
                     if key in state and task.get('status') != 'retry_pending':
-                        queued['status'], queued['reason'] = queue.record_status(task)
+                        queued['status'], queued['reason'] = queue.record_status(task, context.REPO)
                         return
                     try:
                         selection.validate(task, state)
@@ -245,7 +245,7 @@ def once(root, queue_id=None):
             print(json.dumps(record, ensure_ascii=False), flush=True)
             if queue_id is not None:
                 with queued_selection(root, queue_id) as queued:
-                    queued['status'], queued['reason'] = queue.record_status(record)
+                    queued['status'], queued['reason'] = queue.record_status(record, context.REPO)
                     queued['task'] = dict(record)
 
 
@@ -265,6 +265,7 @@ def retry(root, key):
         history = root / 'history'
         history.mkdir(exist_ok=True)
         storage.save(history / f'{key}-{time.time_ns()}.json', record)
+        record.pop('external', None)
         record['retry_requested_at'] = storage.stamp()
         if record.get('rework'):
             record.update(status='retry_pending', base=base, rework_attempt=record['rework_attempt'] + 1)
