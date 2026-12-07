@@ -20,12 +20,10 @@ def configure(root, sender, recipient, timeout_minutes):
             raise ValueError('유효한 발신·수신 이메일 주소가 필요하다.')
     if timeout_minutes <= 0:
         raise ValueError('작업 제한 시간은 양수여야 한다.')
-    with storage.locked(root):
-        config = common.read(root)
+    with storage.locked(root), common.edit(root) as config:
         config.setdefault('keychain_service', 'LocalAgentRunner.smtp')
         config.pop('smtp_test_accepted_at', None)
         config.update(sender=sender, recipient=recipient, task_timeout_seconds=timeout_minutes * 60)
-        storage.save(root / 'settings.json', config)
 
 
 def gmail_password(output):
@@ -114,8 +112,7 @@ def flush_mail(root):
 
 def mail_test(root):
     import uuid
-    with storage.locked(root):
-        config = settings(root)
+    with storage.locked(root), common.edit(root) as config:
         if not config.get('sender') or not config.get('recipient'):
             raise RuntimeError('configure-mail로 주소를 먼저 등록해야 한다.')
         try:
@@ -126,5 +123,4 @@ def mail_test(root):
         except Exception as exc:
             raise RuntimeError(f'SMTP 테스트 실패: {type(exc).__name__}. 키체인·Gmail 인증·네트워크를 확인하세요.') from None
         config['smtp_test_accepted_at'] = storage.stamp()
-        storage.save(root / 'settings.json', config)
-        print('SMTP 서버가 테스트 메일을 접수했습니다. 실제 받은편지함 도착은 별도 확인하세요.')
+    print('SMTP 서버가 테스트 메일을 접수했습니다. 실제 받은편지함 도착은 별도 확인하세요.')

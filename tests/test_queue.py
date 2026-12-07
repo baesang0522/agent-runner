@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -11,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from agent_runner.execution import codex, worker
 from agent_runner.github import client as github, lifecycle, repository, selection, verification
-from agent_runner.projects import configuration, context
+from agent_runner.projects import configuration, context, settings
 from agent_runner.runtime import errors as failures, queue, state as storage, system
 from agent_runner.notifications import mail
 from agent_runner.service import scheduler
@@ -398,6 +400,46 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(cleanup.call_count, int(merged))
             command.assert_not_called()
             self.assertEqual(execute.call_count, int(fresh_review))
+
+    def test_model_saved_while_coder_runs_reaches_next_scheduled_reviewer(self):
+        self.data['projects'].pop('b')
+        config = self.root / 'projects.json'
+        storage.save(config, self.data)
+        settings.save_models(self.common, 'coder-model', 'old-reviewer')
+        coder = self.task()
+        reviewer = dict(role='reviewer', number=10, source_key='coder')
+        coder_child, reviewer_child = MagicMock(pid=os.getpid()), MagicMock(pid=os.getpid())
+        coder_child.poll.return_value = reviewer_child.poll.return_value = 0
+
+        def finish_coder():
+            storage.save_task(self.root / 'a', 'coder', dict(coder, status='done', pr=10))
+
+        coder_child.wait.side_effect = finish_coder
+
+        def while_worker_runs(_):
+            if launch.call_count == 1:
+                result = subprocess.run([sys.executable, '-m', 'menubar.bridge', '--config', str(config),
+                                         'save-models', '--coder=coder-model', '--reviewer=new-reviewer'],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            else:
+                entry, = queue.read(self.common)['entries']
+                self.assertEqual(entry['key'], 'review')
+                with patch.object(codex.prompts, 'prompt', return_value='test'), \
+                        patch.object(subprocess, 'Popen', side_effect=FileNotFoundError) as start, \
+                        self.assertRaises(FileNotFoundError):
+                    codex.execute(self.root / 'a', 'review', entry['task'], self.root, {'review': {}})
+                args = start.call_args.args[0]
+                self.assertEqual(args[args.index('--model') + 1], 'new-reviewer')
+
+        with self.worker_mocks(), patch.object(selection, 'candidates', side_effect=[
+                [('coder', coder)], [('review', reviewer)]]), patch.object(scheduler, 'subprocess') as processes, \
+                patch.object(scheduler.time, 'sleep', side_effect=while_worker_runs):
+            launch = processes.Popen
+            launch.side_effect = [coder_child, reviewer_child]
+            self.assertEqual(scheduler.schedule(config, self.data), 0)
+        self.assertEqual(launch.call_count, 2)
+        coder_child.terminate.assert_not_called()
 
     def test_scheduler_refills_slot_without_waiting_for_slow_child(self):
         slow = [(f'slow-{n}', self.task(n)) for n in range(1, storage.MAX_PARALLEL_TASKS)]

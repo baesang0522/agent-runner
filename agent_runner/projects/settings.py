@@ -1,4 +1,5 @@
 """프로젝트 사이에 공유하는 settings.json과 역할별 모델 선택."""
+from contextlib import contextmanager
 import json
 import re
 
@@ -11,6 +12,14 @@ MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 def read(root):
     path = root / 'settings.json'
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+@contextmanager
+def edit(root):
+    with storage.locked(root / 'settings'):
+        config = read(root)
+        yield config
+        storage.save(root / 'settings.json', config)
 
 
 def role_model(models, role):
@@ -26,8 +35,6 @@ def save_models(root, coder, reviewer):
     models = {'coder': coder, 'reviewer': reviewer}
     for role in models:
         role_model(models, role)
-    with storage.locked(root):
-        config = read(root)
+    with edit(root) as config:
         config['role_models'] = models
-        storage.save(root / 'settings.json', config)
     return models

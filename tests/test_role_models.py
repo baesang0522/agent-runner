@@ -66,8 +66,13 @@ class RoleModelTests(unittest.TestCase):
         self.assertEqual(expected['extra'], 123)
         for bad in ['--oss', 'a/b', 'a b', 'a\nb', 'a;id', 'a' * 129]:
             self.assertIn('error', self.save('', bad, code=1))
-        with storage.locked(self.root):
+        with settings.edit(self.root):
             self.assertIn('error', self.save('', '', code=1))
+            with self.assertRaises(BlockingIOError):
+                mail.configure(self.root, 'a@example.com', 'b@example.com', 1)
+            with self.assertRaises(BlockingIOError), patch.object(mail, 'send_mail') as send:
+                mail.mail_test(self.root)
+            send.assert_not_called()
         with patch.object(storage, 'save', side_effect=OSError('disk full')):
             self.assertIn('disk full', self.save('', '', code=1)['error'])
         self.assertEqual(mail.settings(self.root), expected)
