@@ -5,6 +5,17 @@ struct Stage: Decodable, Sendable {
     let status: String
     let elapsedSeconds: Double?
 }
+struct ExternalStatus: Decodable, Sendable {
+    let kind: String
+    let number: Int
+    let status: String
+    let checkedAt: String
+    var checkedTime: String {
+        let date = try? Date(checkedAt, strategy: .iso8601.year().month().day()
+            .time(includingFractionalSeconds: true).timeZone(separator: .colon))
+        return date?.formatted(date: .abbreviated, time: .shortened) ?? checkedAt
+    }
+}
 struct Job: Decodable, Identifiable, Sendable {
     let id: String
     let project: String
@@ -12,6 +23,8 @@ struct Job: Decodable, Identifiable, Sendable {
     let number: Int?
     let role: String
     let requestedModel: String?
+    let external: ExternalStatus?
+    let executionStatus: String?
     let status: String
     let stage: String
     let elapsedSeconds: Double?
@@ -25,7 +38,10 @@ struct Job: Decodable, Identifiable, Sendable {
     let stages: [Stage]
     var title: String { "\(role == "coder" ? "Issue" : role == "reviewer" ? "PR" : "실행기")\(number.map { " #\($0)" } ?? "")" }
     var isServiceNotice: Bool { role == "service" }
-    var needsAttention: Bool { !isServiceNotice && !["running", "done", "retry_pending"].contains(status) }
+    var externallyClosed: Bool { ["external_merged", "pr_closed", "issue_closed"].contains(status) }
+    var needsAttention: Bool {
+        !isServiceNotice && !externallyClosed && !["running", "done", "retry_pending"].contains(status)
+    }
 }
 struct Project: Decodable, Identifiable, Sendable {
     let id: String

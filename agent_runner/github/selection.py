@@ -2,7 +2,7 @@
 import re
 from urllib.parse import quote
 
-from agent_runner.github import client as github
+from agent_runner.github import client as github, external
 from agent_runner.projects import context
 from agent_runner.runtime import errors as failures
 
@@ -53,7 +53,7 @@ def trusted_pr(pr):
             and pr['base']['ref'] == context.BASE)
 
 
-def candidates(state):
+def candidates(state, *, sync_external=False, queued_entries=()):
     issues = github.pages(f'repos/{context.REPO}/issues?state=open&labels=agent%3Aimplement&per_page=100')
     for issue in issues:
         if 'pull_request' in issue:
@@ -66,7 +66,7 @@ def candidates(state):
             if key not in state:
                 yield key, dict(timing, role='coder', number=n, grant=grant)
     pulls = github.pages(f'repos/{context.REPO}/pulls?state=open&per_page=100')
-    for pr in pulls:
+    for index, pr in enumerate(pulls):
         if not trusted_pr(pr):
             continue
         n = pr['number']
@@ -89,6 +89,8 @@ def candidates(state):
                 and managed.get('worktree') and managed.get('head') == pr['head']['sha']
                 and label_authorization(issue_number, context.LABELS['coder'], timing=managed_timing) == managed['grant']):
             latest = github.api(f'repos/{context.REPO}/pulls/{n}')
+            if sync_external:
+                pulls[index] = latest
             if (not trusted_pr(latest) or latest.get('merged')
                     or (latest['head']['sha'], latest['head']['ref'], latest['base']['sha'])
                     != (pr['head']['sha'], pr['head']['ref'], pr['base']['sha'])):
@@ -136,6 +138,9 @@ def candidates(state):
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
                 yield key, dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
+
+    if sync_external:
+        external.refresh(state, issues, pulls, queued_entries)
 
 
 def validate(task, state):

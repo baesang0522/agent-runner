@@ -25,6 +25,12 @@ import Foundation
         assert(statusName(queued.status) == "대기 중")
         assert(statusName("starting") == "실행 준비 중")
         assert(queueReason("locked") == "같은 작업 사용 중")
+        for (status, label) in [("external_merged", "외부 PR 병합"), ("pr_closed", "병합 없이 PR 종료"),
+                                ("issue_closed", "Issue 종료")] {
+            let closed = try job(role: "reviewer", status: status)
+            assert(closed.externallyClosed && !closed.needsAttention)
+            assert(statusName(closed) == label && statusName(status) == label)
+        }
         for role in ["coder", "reviewer"] {
             for status in ["blocked", "interrupted", "unknown", "network_wait"] {
                 let failed = try job(role: role, status: status)
