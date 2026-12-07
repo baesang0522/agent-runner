@@ -348,9 +348,10 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(next(e for e in saved if e['key'] == 'next')['status'], 'awaiting')
 
     def test_migrated_live_workers_reserve_capacity_even_without_slot_metadata(self):
-        state = {str(n): self.task(n, status='running', worker_pid=os.getpid()) for n in (1, 2)}
+        state = {str(n): self.task(n, status='running', worker_pid=os.getpid())
+                 for n in range(1, storage.MAX_PARALLEL_TASKS + 1)}
         storage.save(self.root / 'a' / 'state.json', state)
-        entries = self.sync({'b': [('third', self.task(3))]})['entries']
+        entries = self.sync({'b': [('next', self.task(storage.MAX_PARALLEL_TASKS + 1))]})['entries']
         configuration.select(self.data, 'b')
         with self.worker_mocks(), patch.object(codex, 'execute') as execute, self.assertRaises(BlockingIOError):
             worker.once(self.root / 'b', queue_id=entries[-1]['id'])
@@ -389,14 +390,16 @@ class QueueTests(unittest.TestCase):
             execute.assert_not_called()
 
     def test_scheduler_refills_slot_without_waiting_for_slow_child(self):
-        found = {'a': [('slow', self.task()), ('empty', self.task(2)), ('replacement', self.task(3))]}
+        slow = [(f'slow-{n}', self.task(n)) for n in range(1, storage.MAX_PARALLEL_TASKS)]
+        found = {'a': slow + [('empty', self.task(storage.MAX_PARALLEL_TASKS)),
+                              ('replacement', self.task(storage.MAX_PARALLEL_TASKS + 1))]}
         ticks, starts = [0], []
         class Child:
             def __init__(child, key):
                 child.key = key
                 child.pid = os.getpid()
             def poll(child):
-                return 0 if ticks[0] >= {'slow': 4, 'empty': 1, 'replacement': 2}[child.key] else None
+                return 0 if ticks[0] >= {'empty': 1, 'replacement': 2}.get(child.key, 4) else None
             def wait(child, **kwargs):
                 self.assertIsNotNone(child.poll())
                 return 0
@@ -411,7 +414,7 @@ class QueueTests(unittest.TestCase):
                 patch.object(scheduler.time, 'monotonic', side_effect=lambda: ticks[0]), \
                 patch.object(scheduler.time, 'sleep', side_effect=lambda _: ticks.__setitem__(0, ticks[0] + 1)):
             self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
-        self.assertEqual(starts, [('slow', 0), ('empty', 0), ('replacement', 1)])
+        self.assertEqual(starts, [(key, 0) for key, _ in slow] + [('empty', 0), ('replacement', 1)])
         self.assertEqual(scan.call_count, 1)
 
     def test_scheduler_retries_skipped_lock_when_running_owner_finishes(self):
