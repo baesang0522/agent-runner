@@ -71,7 +71,8 @@ class ReworkTests(unittest.TestCase):
     def test_feedback_handoff_persists_report_and_uses_same_authorized_pr(self):
         self.behind = 0
         self.state['coder']['authorized_at'] = '2026-12-01T00:00:00Z'
-        review_key = self.add_feedback()
+        evidence = 'tests/test_panel.py에서 두께 단언이 삭제됨. 같은 입력으로 두께를 다시 검증해야 함.'
+        review_key = self.add_feedback(coverage='weakened', coverage_evidence=evidence)
         storage.save(self.root / 'state.json', self.state)
         self.state = storage.load_state(self.root)
         key, task = self.candidate()[0]
@@ -89,6 +90,7 @@ class ReworkTests(unittest.TestCase):
         text = prompts.prompt(task, self.path)
         for expected in (task['review_report'], review_key, '회귀 테스트', '권한을 확대', '새 PR을 만들지 않는다'):
             self.assertIn(expected, text)
+        self.assertIn(evidence, text.split('<review_report>', 1)[1].split('</review_report>', 1)[0])
         self.behind = 1
         _, update = self.candidate()[0]
         self.assertEqual(update['rework_reason'], 'behind')
@@ -96,7 +98,8 @@ class ReworkTests(unittest.TestCase):
 
     def test_only_completed_current_review_with_findings_can_request_fixes(self):
         self.behind = 0
-        for change in ({'verdict': 'incomplete'}, {'verdict': 'clear'}, {'reason': 'tests'},
+        for change in ({'verdict': 'incomplete'}, {'coverage': 'incomplete'},
+                       {'verdict': 'clear'}, {'reason': 'tests'},
                        {'reason': 'operation'}, {'status': 'running'}, {'report': ''},
                        {'report': '  '}, {'report': None}, {'review_completed': False},
                        {'head': 'f' * 40}, {'base': 'f' * 40}):
@@ -123,6 +126,20 @@ class ReworkTests(unittest.TestCase):
                 review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
                 self.assertFalse(review.get('review_completed'))
                 self.assertEqual(self.candidate(), [])
+
+    def test_incomplete_coverage_cannot_trigger_automatic_rework(self):
+        self.behind = 0
+        storage.save(self.root / 'state.json', self.state)
+        result = dict(outcome='done', verdict='changes_requested', report='finding',
+                      coverage='incomplete', coverage_evidence='필수 테스트를 실행하지 못함')
+        with patch.object(repository, 'prepare', return_value=self.path), \
+                patch.object(verification, 'verify_result', return_value={}):
+            self.run_worker(lambda *args, **kwargs: (result, 'mock-logs'))
+        review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
+        self.assertEqual((review['status'], review['reason'], review['verdict']),
+                         ('blocked', 'review', 'incomplete'))
+        self.assertFalse(review.get('review_completed'))
+        self.assertEqual(self.candidate(), [])
 
     def test_retry_refreshes_only_base_and_preserves_history_and_budget(self):
         key, task = self.candidate()[0]
@@ -322,7 +339,8 @@ class ReworkTests(unittest.TestCase):
     def test_pending_or_failed_rework_blocks_old_merge_retry_but_not_merged_cleanup(self):
         key, rework = self.candidate()[0]
         old = dict(role='reviewer', number=10, head=rework['head'], base=rework['base'],
-                   verdict='clear', review_verified=True, worktree=str(self.path))
+                   verdict='clear', review_verified=True, coverage='preserved',
+                   coverage_evidence='mock evidence', worktree=str(self.path))
         state = dict(self.state, review=old)
         for status in ('running', 'blocked', 'retry_pending'):
             state[key] = dict(rework, status=status)
@@ -409,7 +427,8 @@ class ReworkTests(unittest.TestCase):
                 self.assertNotEqual(path, self.path)
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
-            return dict(outcome='done', verdict='clear', report='mock verified'), 'mock-logs'
+            return dict(outcome='done', verdict='clear', report='mock verified',
+                        coverage='preserved', coverage_evidence='mock evidence'), 'mock-logs'
 
         with self.local_transport():
             self.run_worker(execute)
@@ -450,7 +469,8 @@ class ReworkTests(unittest.TestCase):
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
                 return dict(outcome='done', verdict='changes_requested' if reviews <= rejects else 'clear',
-                            report=f'finding {reviews}', merge_title='fix: 검토 지적 수정'), 'mock-logs'
+                            report=f'finding {reviews}', coverage='preserved', coverage_evidence='mock evidence',
+                            merge_title='fix: 검토 지적 수정'), 'mock-logs'
             self.assertEqual(task['review_report'], f'finding {reviews}')
             self.assertEqual(task['rework_attempt'], reviews)
             (path / 'coder.txt').write_text(f'fix for finding {reviews}\n')

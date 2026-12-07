@@ -49,7 +49,7 @@ def execute(root, key, task, path, state, slot=None):
     folder = root / 'reports' / key / str(time.time_ns())
     folder.mkdir(parents=True)
     output, schema = folder / 'result.json', folder / 'schema.json'
-    storage.save(schema, prompts.SCHEMA)
+    storage.save(schema, prompts.REVIEW_SCHEMA if task['role'] == 'reviewer' else prompts.SCHEMA)
     (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
     env = os.environ.copy()
     env['GIT_TERMINAL_PROMPT'] = '0'

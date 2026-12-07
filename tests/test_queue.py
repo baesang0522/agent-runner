@@ -367,27 +367,37 @@ class QueueTests(unittest.TestCase):
             selection.validate(review, {'coder': source})
 
     def test_review_only_and_merged_cleanup_retries_keep_existing_meaning(self):
-        for merged in (False, True):
+        for merged, legacy, attempted in ((False, False, False), (False, True, True), (True, True, True),
+                                          (False, True, False), (True, True, False)):
             task = dict(role='reviewer', number=10, grant=3, head='head', base='base', status='blocked',
-                        review_verified=True, verdict='clear', stage='ci', worktree='/mock',
+                        review_verified=True, verdict='clear', coverage='preserved',
+                        coverage_evidence='mock evidence', stage='ci', worktree='/mock',
                         authorized_at='2026-12-01T00:00:00Z', report='preserved')
+            if legacy:
+                del task['coverage']
+                del task['coverage_evidence']
+            if attempted:
+                task['merge_attempted'] = True
+            fresh_review = legacy and not merged
             storage.save(self.root / 'a' / 'state.json', {'review': task})
             worker.retry(self.root / 'a', 'review')
             entry = self.sync()['entries'][0]
-            pr = dict(merged=merged, head={'sha': 'head'}, base={'sha': 'base'}, merge_commit_sha='merge')
+            pr = dict(merged=merged, head={'sha': 'head', 'repo': {'full_name': context.REPO}},
+                      base={'sha': 'base', 'ref': context.BASE}, merge_commit_sha='merge')
             with self.worker_mocks(), patch.object(github, 'api', return_value=pr), \
-                    patch.object(selection, 'trusted_pr', return_value=True), \
+                    patch.object(selection, 'trusted_pr', return_value=not merged), \
                     patch.object(selection, 'label_authorization', return_value=3), \
-                    patch.object(verification, 'merged_pr', return_value=pr), \
                     patch.object(lifecycle.worktrees, 'cleanup') as cleanup, \
-                    patch.object(system, 'run') as command, patch.object(codex, 'execute') as execute:
+                    patch.object(system, 'run') as command, patch.object(codex, 'execute', return_value=(
+                        dict(outcome='done', report='fresh review', verdict='clear', coverage='preserved',
+                             coverage_evidence='fresh evidence'), 'mock-logs')) as execute:
                 worker.once(self.root / 'a', queue_id=entry['id'])
             record = storage.load_state(self.root / 'a')['review']
             self.assertEqual(record['status'], 'done')
-            self.assertEqual(record['report'], 'preserved')
+            self.assertEqual(record['report'], 'fresh review' if fresh_review else 'preserved')
             self.assertEqual(cleanup.call_count, int(merged))
             command.assert_not_called()
-            execute.assert_not_called()
+            self.assertEqual(execute.call_count, int(fresh_review))
 
     def test_scheduler_refills_slot_without_waiting_for_slow_child(self):
         slow = [(f'slow-{n}', self.task(n)) for n in range(1, storage.MAX_PARALLEL_TASKS)]

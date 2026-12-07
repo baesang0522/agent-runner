@@ -20,7 +20,8 @@ H, B = 'a' * 40, 'b' * 40
 
 def task(**updates):
     return dict(role='reviewer', number=10, head=H, base=B, verdict='clear',
-                review_verified=True, worktree='/tmp/review-worktree', merge_title='fix: 오류 처리 보완', **updates)
+                review_verified=True, coverage='preserved', coverage_evidence='mock evidence',
+                worktree='/tmp/review-worktree', merge_title='fix: 오류 처리 보완') | updates
 
 
 def pr(merged=False):
@@ -177,8 +178,20 @@ class LifecycleTests(unittest.TestCase):
             lifecycle.finalize(self.root, 'review', {'review': old})
         run.assert_not_called()
 
+    def test_finalize_blocks_clear_records_without_current_coverage_evidence(self):
+        for coverage, evidence in ((None, None), ('preserved', ' '), ('incomplete', 'missing test'),
+                                   ('approval_required', 'required CI weakened')):
+            record = task(coverage=coverage, coverage_evidence=evidence, merge_attempted=True)
+            with self.subTest(coverage=coverage, evidence=evidence), \
+                    patch.object(github, 'api', return_value=pr()), patch.object(system, 'run') as run, \
+                    patch.object(verification, 'ci_gate') as ci, self.assertRaises(failures.Blocked) as error:
+                lifecycle.finalize(self.root, 'review', {'review': record})
+            self.assertEqual(error.exception.code, 'review')
+            run.assert_not_called()
+            ci.assert_not_called()
+
     def test_lost_merge_response_retry_only_cleans(self):
-        state = {'review': task(status='blocked', merge_attempted=True)}
+        state = {'review': task(status='blocked', merge_attempted=True, coverage=None, coverage_evidence=None)}
         storage.save(self.root / 'state.json', state)
         worker.retry(self.root, 'review')
         state = storage.load_state(self.root)
