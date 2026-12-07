@@ -279,6 +279,8 @@ class ReworkTests(unittest.TestCase):
         for expected in ('PR #10', 'git merge --no-overwrite-ignore', task['head'], task['base'],
                          'push 직전', '승인', '새 PR', '강제 push'):
             self.assertIn(expected, text)
+        for entry in repository.REWORK_CACHE_ENTRIES:
+            self.assertIn(entry, text)
 
     def run_worker(self, execute):
         with self.mocked_github(), patch.object(repository, 'prerequisites'), \
