@@ -11,6 +11,9 @@ from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, system
 
 
+REWORK_CACHE_ENTRIES = {'!! .pytest_cache/', '!! .ruff_cache/', '!! .mypy_cache/'}
+
+
 def prerequisites():
     if sys.platform != 'darwin':
         raise RuntimeError('이 실행기는 macOS 전용이다.')
@@ -56,8 +59,11 @@ def prepare(root, task):
             if (system.run('git', 'rev-parse', 'HEAD', cwd=path) != task['head']
                     or system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=repo) != task['base']):
                 raise failures.Blocked('sha')
-            if system.run('git', 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', cwd=path):
-                raise failures.Blocked('operation')
+            status = system.run('git', 'status', '--porcelain=v1', '--untracked-files=all',
+                                '--ignored=matching', cwd=path)
+            remaining = [entry for entry in status.splitlines() if entry not in REWORK_CACHE_ENTRIES]
+            if remaining:
+                raise failures.Blocked('operation', '재작업 Worktree에 남은 변경: ' + ', '.join(remaining))
             selection.rework_pr(task)
     else:
         pr = github.api(f'repos/{context.REPO}/pulls/{n}')
