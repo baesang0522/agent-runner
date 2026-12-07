@@ -26,7 +26,7 @@ def display_status(record, repo):
     status = observation(record, repo).get('status')
     if (status in CLOSED and record.get('stage') != 'cleanup' and not record.get('cleanup')
             and record.get('reason') not in ('cleanup', 'active_process')
-            and not record.get('merge_commit') and not record.get('merge_attempted')
+            and not record.get('merge_commit') and (status == 'pr_closed' or not record.get('merge_attempted'))
             and not any(system.pid_alive(record.get(p)) for p in ('worker_pid', 'codex_pid'))):
         return status
     return None
@@ -79,6 +79,9 @@ def remote_status(kind, number, response):
 def refresh(state, issues, pulls):
     repo = context.REPO.lower()
     targets = {key: target_of(record, state, repo) for key, record in state.items()}
+    completed_pulls = {targets[key] for key, record in state.items()
+                       if record.get('role') == 'reviewer' and record.get('status') == 'done'
+                       and record.get('merge_commit') and record.get('cleanup') == 'done'}
     linked_pulls = defaultdict(set)
     for key, record in state.items():
         source = record.get('source_key')
@@ -94,7 +97,7 @@ def refresh(state, issues, pulls):
         if target and target[0] == 'issues' and key in linked_pulls:
             links = linked_pulls[key]
             target = next(iter(links)) if len(links) == 1 else None
-        if target:
+        if target and target not in completed_pulls:
             groups[target].append(record)
         else:
             record.pop('external', None)

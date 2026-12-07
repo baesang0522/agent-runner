@@ -136,8 +136,10 @@ def reconcile(queue, data, discovered=None):
         if name in discovered:
             keys = {k for k, _ in discovered[name]}
             for entry in entries + added:
-                if (entry['project'] != name or entry['status'] not in ('pending', 'cancelled')
-                        or entry['key'] in state or entry['key'] in keys):
+                if entry['project'] != name or entry['key'] in state or entry['key'] in keys:
+                    continue
+                if (entry['status'] not in ('pending', 'cancelled')
+                        and (entry['status'], entry['reason']) != ('blocked', 'authorized_at_missing')):
                     continue
                 if entry['status'] == 'pending':
                     entry.update(status='cancelled', reason='eligibility_changed')

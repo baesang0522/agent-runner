@@ -194,6 +194,55 @@ class ExternalStatusTests(unittest.TestCase):
         self.assertIn('issue_closed', history.read_text())
         self.api.assert_called_once()
 
+    def test_missing_approval_time_followup_tracks_confirmed_pr_merge(self):
+        coder = dict(role='coder', number=1, pr=10, grant=1, status='done')
+        review = dict(role='reviewer', number=10, source_key='coder', status='blocked')
+        storage.save(self.state, {'coder': coder, 'review': review})
+        pr = self.response('pulls', 10, state='open', draft=False, user={'login': 'example'},
+                           head={'repo': {'full_name': 'example/demo'}, 'sha': 'new', 'ref': 'feature'},
+                           base={'ref': 'main', 'sha': 'base'})
+        self.pages.side_effect = [[], [pr], []]
+        entry, = self.scan()['queue']
+        self.assertEqual((entry['status'], entry['reason']), ('blocked', 'authorized_at_missing'))
+        self.pages.side_effect = None
+        self.api.side_effect = [RuntimeError('403'), self.response('pulls', 10, merged=True)]
+        with patch.object(external, 'RECHECK_AFTER', external.timedelta(0)):
+            self.assertEqual(self.scan()['queue'][0]['reason'], 'authorized_at_missing')
+            for _ in range(2):
+                result = self.scan()
+                self.assertEqual({t['status'] for t in result['tasks']}, {'external_merged'})
+                self.assertEqual([(e['status'], e['reason']) for e in result['queue']], [('external_merged', '')])
+
+    def test_unmerged_close_after_failed_merge_preserves_attempt_history(self):
+        record = dict(role='reviewer', number=10, status='blocked', stage='merge', reason='merge',
+                      merge_attempted=True, report='merge failed')
+        storage.save(self.state, {'review': record})
+        self.api.return_value = self.response('pulls', 10, merged=False)
+        result = self.scan()
+        task, = result['tasks']
+        self.assertEqual((task['status'], task['execution_status']), ('pr_closed', 'blocked'))
+        self.assertEqual([e['status'] for e in result['queue']], ['pr_closed'])
+        saved = storage.load_state(self.state.parent)['review']
+        self.assertEqual({k: v for k, v in saved.items() if k != 'external'}, record)
+
+    def test_completed_local_merge_represents_earlier_review_of_same_pr(self):
+        coder = dict(role='coder', number=1, pr=10, status='done')
+        review = dict(role='reviewer', number=10, source_key='coder', status='blocked', reason='review',
+                      started_at='2026-01-01', report='changes requested')
+        storage.save(self.state, {'coder': coder, 'review': review})
+        self.api.return_value = self.response('pulls', 10, merged=True)
+        self.assertEqual(self.scan()['queue'][0]['status'], 'external_merged')
+        state = storage.load_state(self.state.parent)
+        state['latest'] = dict(role='reviewer', number=10, source_key='coder', status='done',
+                               started_at='2026-01-02', merge_commit='sha', cleanup='done')
+        storage.save(self.state, state)
+        for _ in range(2):
+            result = self.scan()
+            self.assertEqual({t['id']: t['status'] for t in result['tasks']},
+                             {'demo:coder': 'done', 'demo:latest': 'done'})
+            self.assertEqual(result['queue'], [])
+        self.assertEqual(storage.load_state(self.state.parent)['review']['report'], 'changes requested')
+
     def test_legacy_coder_uses_explicit_backlink_only_when_it_identifies_one_pr(self):
         coder = dict(role='coder', number=1, status='blocked')
         review = dict(role='reviewer', number=10, issue=1, source_key='old-coder', status='blocked')
