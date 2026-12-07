@@ -4,13 +4,12 @@ import re
 import subprocess
 import time
 
-from agent_runner.projects import context
+from agent_runner.projects import context, settings as common
 from agent_runner.runtime import errors as failures, state as storage
 
 
 def settings(root):
-    path = (context.MAIL_ROOT or root) / 'settings.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    return common.read(context.MAIL_ROOT or root)
 
 
 def configure(root, sender, recipient, timeout_minutes):
@@ -22,10 +21,11 @@ def configure(root, sender, recipient, timeout_minutes):
     if timeout_minutes <= 0:
         raise ValueError('작업 제한 시간은 양수여야 한다.')
     with storage.locked(root):
-        service = settings(root).get('keychain_service', 'LocalAgentRunner.smtp')
-        storage.save(root / 'settings.json', {'sender': sender, 'recipient': recipient,
-                                     'keychain_service': service,
-                                     'task_timeout_seconds': timeout_minutes * 60})
+        config = common.read(root)
+        config.setdefault('keychain_service', 'LocalAgentRunner.smtp')
+        config.pop('smtp_test_accepted_at', None)
+        config.update(sender=sender, recipient=recipient, task_timeout_seconds=timeout_minutes * 60)
+        storage.save(root / 'settings.json', config)
 
 
 def gmail_password(output):

@@ -1,0 +1,33 @@
+"""프로젝트 사이에 공유하는 settings.json과 역할별 모델 선택."""
+import json
+import re
+
+from agent_runner.runtime import state as storage
+
+
+MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+
+
+def read(root):
+    path = root / 'settings.json'
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def role_model(models, role):
+    if role not in ('coder', 'reviewer') or not isinstance(models, dict):
+        raise ValueError('Coder·Reviewer 역할별 모델 설정이 필요해.')
+    model = models.get(role, '')
+    if not isinstance(model, str) or (model and not MODEL_ID.fullmatch(model)):
+        raise ValueError(f'{role} 모델 ID는 영문·숫자로 시작하는 128자 이내 영문·숫자·마침표·밑줄·하이픈이어야 해.')
+    return model
+
+
+def save_models(root, coder, reviewer):
+    models = {'coder': coder, 'reviewer': reviewer}
+    for role in models:
+        role_model(models, role)
+    with storage.locked(root):
+        config = read(root)
+        config['role_models'] = models
+        storage.save(root / 'settings.json', config)
+    return models

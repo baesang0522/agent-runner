@@ -178,6 +178,7 @@ def once(root, queue_id=None):
                     latest[key] = record
                     lifecycle.finalize(root, key, latest)
             else:
+                record.pop('requested_model', None)
                 if task['role'] == 'reviewer':
                     for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                         record.pop(field, None)

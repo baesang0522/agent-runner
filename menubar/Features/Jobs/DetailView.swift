@@ -10,6 +10,9 @@ struct DetailView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(job.project) · \(job.title)").font(.title2.bold())
                 Text(job.isServiceNotice ? statusName(job) : "\(statusName(job)) · \(stageName(job.stage)) · \(duration(job.elapsedSeconds))")
+                if let model = job.requestedModel {
+                    Text("요청 모델 · \(model.isEmpty ? "Codex 기본 설정 사용" : model)")
+                }
                 HStack {
                     if let link = job.issueUrl, let url = URL(string: link) { Link("Issue 열기", destination: url) }
                     if let link = job.prUrl, let url = URL(string: link) { Link("PR 열기", destination: url) }

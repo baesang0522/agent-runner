@@ -11,6 +11,7 @@ struct Job: Decodable, Identifiable, Sendable {
     let repo: String
     let number: Int?
     let role: String
+    let requestedModel: String?
     let status: String
     let stage: String
     let elapsedSeconds: Double?
@@ -56,4 +57,15 @@ struct Inspection: Decodable, Sendable {
     let repo: String
     let suggestedId: String
     let registeredId: String?
+}
+
+struct RoleModels: Decodable, Equatable, Sendable {
+    var coder: String
+    var reviewer: String
+}
+
+struct ModelSettings: Decodable, Sendable {
+    let models: RoleModels
+    let choices: [String]
+    let catalogError: String?
 }
