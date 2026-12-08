@@ -44,7 +44,7 @@ def process_info(pid, field='lstart'):
     except PermissionError:
         pass
     try:
-        result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', f'{field}='],
+        result = subprocess.run(['/bin/ps', '-ww', '-p', str(pid), '-o', f'{field}='],
                                 text=True, capture_output=True, timeout=2,
                                 env=dict(os.environ, LC_ALL='C', TZ='UTC'))
     except (OSError, subprocess.TimeoutExpired):

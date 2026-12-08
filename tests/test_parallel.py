@@ -349,15 +349,17 @@ class ParallelTests(unittest.TestCase):
         self.children.append(orphan)
         started = system.process_info(orphan.pid)
         self.assertIsNotNone(started)
-        state = {'orphan': dict(role='coder', number=99, status='running',
-                               codex_pid=orphan.pid, codex_started=started)}
-        storage.save(self.project / 'state.json', state)
-        child = self.start(queue_id=entries[0]['id'])
-        self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
-        self.assertIsNone(orphan.poll())
-        self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
-        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
-        self.assertEqual(waiting['status'], 'pending')
+        for start_token in (started, None):
+            with self.subTest(start_token=start_token):
+                state = {'orphan': dict(role='coder', number=99, status='running',
+                                       codex_pid=orphan.pid, codex_started=start_token)}
+                storage.save(self.project / 'state.json', state)
+                child = self.start(queue_id=entries[0]['id'])
+                self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+                self.assertIsNone(orphan.poll())
+                self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
+                waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
+                self.assertEqual(waiting['status'], 'pending')
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()

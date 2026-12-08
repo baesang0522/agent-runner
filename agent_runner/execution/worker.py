@@ -3,7 +3,6 @@ from contextlib import ExitStack, contextmanager
 from itertools import chain
 import json
 import os
-from pathlib import Path
 import time
 
 from agent_runner.execution import codex
@@ -143,9 +142,8 @@ def codex_active(root, record):
         return current_start == record['codex_started']
     if storage.codex_slot_active(root, pid):
         return True
-    # The original process group can survive its leader, even if its slot descriptor closed.
-    return system.process_group_alive(pid) and (
-        system.process_info(pid) is None or Path(system.process_info(pid, 'comm') or '').name.startswith('codex'))
+    # A surviving group, including a legacy wrapper, retains the project if its identity is unknown.
+    return system.process_group_alive(pid)
 
 
 def record_interruption(root, key, record):
