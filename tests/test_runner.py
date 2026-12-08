@@ -104,20 +104,22 @@ class CommonRunnerTests(unittest.TestCase):
         self.assertEqual(commands[0][-1],'once')
         self.assertEqual(len(commands), 4)
 
-    def test_single_project_launches_two_workers_before_waiting(self):
+    def test_single_project_waits_before_launching_second_worker(self):
         self.data['projects'].pop('two')
         child = MagicMock(pid=os.getpid())
         child.poll.return_value = 0
         found = {'one': [(str(n), dict(role='coder', number=n, grant=n, authorized_at='2026-12-01T00:00:00Z'))
                          for n in (1, 2)]}
+        waited_after = []
         with patch.object(scheduler.subprocess, 'Popen', return_value=child) as start, \
                 patch.object(system, 'on_ac_power', return_value=True), patch.object(time, 'sleep'), \
                 patch.object(scheduler, 'scan', side_effect=lambda data: queue.synchronize(data, found)):
             def wait():
-                self.assertEqual(start.call_count, 2)
+                waited_after.append(start.call_count)
                 return 0
             child.wait.side_effect = wait
             self.assertEqual(scheduler.schedule(self.config, self.data), 0)
+        self.assertEqual(waited_after, [1, 2])
         self.assertTrue(all('one' in call.args[0] for call in start.call_args_list))
 
     def test_overlapping_scheduler_does_not_start_another_worker(self):

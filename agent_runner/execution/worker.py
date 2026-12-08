@@ -132,10 +132,11 @@ def once(root, queue_id=None):
                 queued['status'] = 'pending'
             mail.flush_mail(root)
             state = storage.load_state(root)
-            active = interrupted = False
+            busy = active = interrupted = False
             for key, record in state.items():
                 if record.get('status') == 'running':
                     if record.get('worker_pid') and system.pid_alive(record['worker_pid']):
+                        busy = True
                         continue
                     interrupted = True
                     alive = system.pid_alive(record.get('codex_pid'))
@@ -154,6 +155,10 @@ def once(root, queue_id=None):
                 raise failures.Blocked('active_process')
             if interrupted and queued is None:
                 raise failures.Blocked('interrupted')
+            if busy or active:
+                if queued is not None:
+                    queued['reason'] = 'active_process'
+                return
             pending = None
             try:
                 if not system.on_ac_power():
@@ -185,14 +190,6 @@ def once(root, queue_id=None):
                     choices = chain(retries, selection.candidates(state))
                 for key, task in choices:
                     resources = storage.task_resources(task, state)
-                    if any(
-                            r.get('status') == 'running'
-                            and any(system.pid_alive(r.get(p)) for p in ('worker_pid', 'codex_pid'))
-                            and set(resources).intersection(storage.task_resources(r, state))
-                            for r in state.values() if r.get('role') in ('coder', 'reviewer')):
-                        if queued is not None:
-                            queued['reason'] = 'active_process'
-                        continue
                     locks = ExitStack()
                     try:
                         for resource in resources:

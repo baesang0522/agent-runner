@@ -211,7 +211,7 @@ class QueueTests(unittest.TestCase):
     def test_scheduler_dispatches_other_project_while_project_lock_is_held(self):
         storage.save(self.root / 'a' / 'state.json', {
             'preparing': self.task(status='running', worker_pid=os.getpid())})
-        found = {'b': [('independent', self.task(2))]}
+        found = {'a': [('waiting', self.task(2))], 'b': [('independent', self.task(2))]}
         dispatched = threading.Event()
         errors, results = [], []
         locks = ExitStack()
@@ -441,10 +441,9 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(launch.call_count, 2)
         coder_child.terminate.assert_not_called()
 
-    def test_scheduler_refills_slot_without_waiting_for_slow_child(self):
-        slow = [(f'slow-{n}', self.task(n)) for n in range(1, storage.MAX_PARALLEL_TASKS)]
-        found = {'a': slow + [('empty', self.task(storage.MAX_PARALLEL_TASKS)),
-                              ('replacement', self.task(storage.MAX_PARALLEL_TASKS + 1))]}
+    def test_scheduler_refills_each_project_without_waiting_for_other_projects(self):
+        found = {'a': [('slow', self.task(1)), ('same-project', self.task(2))],
+                 'b': [('empty', self.task(1)), ('replacement', self.task(2))]}
         ticks, starts = [0], []
         class Child:
             def __init__(child, key):
@@ -466,12 +465,13 @@ class QueueTests(unittest.TestCase):
                 patch.object(scheduler.time, 'monotonic', side_effect=lambda: ticks[0]), \
                 patch.object(scheduler.time, 'sleep', side_effect=lambda _: ticks.__setitem__(0, ticks[0] + 1)):
             self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
-        self.assertEqual(starts, [(key, 0) for key, _ in slow] + [('empty', 0), ('replacement', 1)])
+        self.assertEqual(starts, [('slow', 0), ('empty', 0), ('replacement', 1), ('same-project', 4)])
         self.assertEqual(scan.call_count, 1)
 
     def test_scheduler_retries_skipped_lock_when_running_owner_finishes(self):
-        tasks = {'owner': self.task(), 'waiting': dict(self.task(), grant=2)}
-        found = {'a': list(tasks.items())}
+        tasks = {'owner': self.task(), 'waiting': self.task(2)}
+        projects = {'owner': 'a', 'waiting': 'b'}
+        found = {projects[key]: [(key, task)] for key, task in tasks.items()}
         ticks, starts = [0], []
         class Child:
             pid = os.getpid()
@@ -489,7 +489,7 @@ class QueueTests(unittest.TestCase):
                     with storage.locked(queue.folder(self.common)):
                         queue.save(self.common, current)
                 else:
-                    storage.save_task(self.root / 'a', child.key, dict(tasks[child.key], status='done'))
+                    storage.save_task(self.root / projects[child.key], child.key, dict(tasks[child.key], status='done'))
                 return 0
             def wait(child, **kwargs):
                 return 0

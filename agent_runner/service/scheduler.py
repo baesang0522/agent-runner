@@ -102,11 +102,14 @@ def schedule(path, data, project=None):
                 with storage.locked(queue.folder(root), wait=True):
                     current = queue.reconcile(queue.read(root), data)
                     occupied = sum(e['status'] in ('running', 'starting') for e in current['entries'])
+                    busy_projects = {e['project'] for e in current['entries']
+                                     if e['status'] in ('running', 'starting') or e['id'] in children}
                     for entry in current['entries']:
                         token = (entry['id'], entry['key'], entry.get('retry_requested_at'),
                                  entry['task'].get('base_recoveries', 0))
                         if (len(children) >= storage.MAX_PARALLEL_TASKS or occupied >= storage.MAX_PARALLEL_TASKS
                                 or entry['status'] != 'pending' or entry['id'] in children or token in attempted
+                                or entry['project'] in busy_projects
                                 or entry['reason'] in ('network', 'service')
                                 or (project is not None and entry['project'] != project)):
                             continue
@@ -116,6 +119,7 @@ def schedule(path, data, project=None):
                             '--project', entry['project'], '--queue-id', entry['id'], 'once'])
                         children[entry['id']] = child
                         entry.update(status='starting', worker_pid=child.pid)
+                        busy_projects.add(entry['project'])
                         occupied += 1
                         queue.save(root, current)
                 if not children:

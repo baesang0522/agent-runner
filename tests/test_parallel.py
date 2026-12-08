@@ -33,7 +33,7 @@ from agent_runner.runtime import errors as failures, state as storage, system
 
 root, common = map(Path, sys.argv[1:3])
 storage.MAX_PARALLEL_TASKS = int(sys.argv[3])
-context.set_project({'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
+context.set_project({'repo': f'example/{root.name}', 'actor': 'example', 'base_branch': 'main',
                'auto_merge': True, 'required_checks': []}, common, common / 'metrics' / root.name)
 system.on_ac_power = lambda: True
 repository.prerequisites = lambda: None
@@ -118,37 +118,38 @@ class ParallelTests(unittest.TestCase):
         self.children.append(child)
         return child
 
-    def started(self, key):
+    def started(self, key, root=None):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if (self.project / (key + '.started')).exists():
+            if ((root or self.project) / (key + '.started')).exists():
                 return
             time.sleep(.01)
         self.fail(f'worker did not start: {key}')
 
-    def finish(self, key, child):
-        (self.project / (key + '.release')).touch()
+    def finish(self, key, child, root=None):
+        ((root or self.project) / (key + '.release')).touch()
         self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
 
     @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
-    def test_two_same_project_tasks_preserve_state_metrics_and_failure_notice(self):
+    def test_project_waits_for_failure_then_preserves_state_metrics_and_notice(self):
         self.jobs({'one': dict(role='coder', number=1, fail=True),
                    'two': dict(role='coder', number=2)})
         first = self.start()
         self.started('one')
-        second = self.start()
-        self.started('two')
-        state = storage.load_state(self.project)
-        self.assertEqual([r['status'] for r in state.values()], ['running', 'running'])
+        blocked = self.start()
+        self.assertEqual(blocked.wait(timeout=10), 0, blocked.stderr.read())
+        self.assertNotIn('two', storage.load_state(self.project))
         self.assertIn('coder:', timings.timing_status(self.project))
         other = self.root / 'other'
         self.jobs({'three': dict(role='coder', number=3)}, other)
         third = self.start(other)
-        self.assertEqual(third.wait(timeout=10), 0, third.stderr.read())
-        self.assertFalse((other / 'three.started').exists())
+        self.started('three', other)
         self.finish('one', first)
-        self.assertEqual(storage.load_state(self.project)['two']['status'], 'running')
+        second = self.start()
+        self.started('two')
+        self.assertIsNone(third.poll())
         self.finish('two', second)
+        self.finish('three', third, other)
         state = storage.load_state(self.project)
         self.assertEqual((state['one']['status'], state['two']['status']), ('blocked', 'done'))
         self.assertTrue(all(r.get('report_dir') for r in state.values()))
@@ -166,12 +167,11 @@ class ParallelTests(unittest.TestCase):
         self.jobs({'reapproved': dict(role='coder', number=1, grant=2),
                    'independent': dict(role='coder', number=2)})
         second = self.start()
-        self.started('independent')
-        self.assertNotIn('reapproved', storage.load_state(self.project))
-        self.finish('independent', second)
+        self.assertEqual(second.wait(timeout=10), 0, second.stderr.read())
+        self.assertEqual(set(storage.load_state(self.project)), {'first'})
         self.finish('first', first)
 
-    def test_same_pr_new_sha_and_its_issue_wait_while_other_review_can_finish(self):
+    def test_all_reviews_and_issues_wait_for_running_review_in_same_project(self):
         self.jobs({'review': dict(role='reviewer', number=10, issue=1, head='old', base='base')})
         first = self.start()
         self.started('review')
@@ -179,15 +179,12 @@ class ParallelTests(unittest.TestCase):
                    'same-issue': dict(role='coder', number=1),
                    'other-review': dict(role='reviewer', number=20, head='other', base='base')})
         second = self.start()
-        self.started('other-review')
-        self.assertEqual(set(storage.load_state(self.project)), {'review', 'other-review'})
-        for key in ('review', 'other-review'):
-            (self.project / (key + '.release')).touch()
-        for child in (first, second):
-            self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+        self.assertEqual(second.wait(timeout=10), 0, second.stderr.read())
+        self.assertEqual(set(storage.load_state(self.project)), {'review'})
+        self.finish('review', first)
         lines = (self.project / 'finalize.log').read_text().splitlines()
-        self.assertEqual([line.split()[-1] for line in lines], ['enter', 'exit', 'enter', 'exit'])
-        self.assertTrue(all(r['merge_commit'] == 'mock-merge' for r in storage.load_state(self.project).values()))
+        self.assertEqual(lines, ['review enter', 'review exit'])
+        self.assertEqual(storage.load_state(self.project)['review']['merge_commit'], 'mock-merge')
 
     @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
     def test_slot_lock_survives_parent_handle_close_and_releases_after_child_exit(self):
@@ -213,12 +210,13 @@ class ParallelTests(unittest.TestCase):
         return data, entries
 
     @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
-    def test_queued_workers_and_manual_once_share_capacity_and_persist_moves(self):
+    def test_queued_and_manual_workers_share_project_limit_and_persist_moves(self):
         data, entries = self.queued_jobs()
         first = self.start(queue_id=entries[0]['id'])
         self.started('1')
         second = self.start(queue_id=entries[1]['id'])
-        self.started('2')
+        self.assertEqual(second.wait(timeout=10), 0, second.stderr.read())
+        self.assertEqual(queue.synchronize(data)['entries'][1]['status'], 'pending')
         with self.assertRaises(ValueError):
             queue.move(data, entries[0]['id'], 'front')
         queue.move(data, entries[2]['id'], 'front')
@@ -228,39 +226,36 @@ class ParallelTests(unittest.TestCase):
         self.finish('1', first)
         third = self.start(queue_id=entries[2]['id'])
         self.started('3')
-        self.assertIsNone(second.poll())
+        self.assertFalse((self.project / '2.started').exists())
         self.finish('3', third)
+        second = self.start(queue_id=entries[1]['id'])
+        self.started('2')
         self.finish('2', second)
         self.assertTrue(queue.read(self.common)['manual_order'])
         self.assertEqual(len(list((self.common / 'metrics' / 'project').glob('*.json'))), 3)
 
     def test_four_workers_run_and_fifth_waits_until_slot_is_released(self):
         self.assertEqual(storage.MAX_PARALLEL_TASKS, 4)
-        data, entries = self.queued_jobs(count=5)
+        projects = [self.root / f'project-{n}' for n in range(5)]
         running = []
-        for entry in entries[:4]:
-            child = self.start(queue_id=entry['id'])
-            self.started(entry['key'])
+        for number, project in enumerate(projects):
+            self.jobs({'run': dict(role='coder', number=number + 1)}, project)
+        for project in projects[:4]:
+            child = self.start(project)
+            self.started('run', project)
             running.append(child)
         self.assertTrue(all(child.poll() is None for child in running))
-        self.assertEqual(sum(r['status'] == 'running'
-                             for r in storage.load_state(self.project).values()), 4)
-        for identifier in (entries[4]['id'], None):
-            blocked = self.start(queue_id=identifier)
-            self.assertEqual(blocked.wait(timeout=10), 0, blocked.stderr.read())
-        self.assertFalse((self.project / '5.started').exists())
-        waiting = next(e for e in queue.synchronize(data)['entries'] if e['key'] == '5')
-        self.assertEqual(waiting['status'], 'pending')
-        self.finish('1', running[0])
-        fifth = self.start(queue_id=entries[4]['id'])
-        self.started('5')
+        blocked = self.start(projects[4])
+        self.assertEqual(blocked.wait(timeout=10), 0, blocked.stderr.read())
+        self.assertEqual(storage.load_state(projects[4]), {})
+        self.finish('run', running[0], projects[0])
+        fifth = self.start(projects[4])
+        self.started('run', projects[4])
         self.assertTrue(all(child.poll() is None for child in running[1:]))
-        self.assertEqual(sum(r['status'] == 'running'
-                             for r in storage.load_state(self.project).values()), 4)
-        self.finish('5', fifth)
-        for entry, child in zip(entries[1:4], running[1:]):
-            self.finish(entry['key'], child)
-        self.assertEqual([r['status'] for r in storage.load_state(self.project).values()], ['done'] * 5)
+        self.finish('run', fifth, projects[4])
+        for project, child in zip(projects[1:4], running[1:]):
+            self.finish('run', child, project)
+        self.assertEqual([storage.load_state(p)['run']['status'] for p in projects], ['done'] * 5)
 
     def test_move_racing_with_claim_rejects_reserved_job_without_waiting(self):
         data, entries = self.queued_jobs()
@@ -292,9 +287,8 @@ class ParallelTests(unittest.TestCase):
                    'same-issue': dict(role='coder', number=1),
                    'independent': dict(role='coder', number=2)})
         second = self.start()
-        self.started('independent')
-        self.assertEqual(set(storage.load_state(self.project)), {'coder', 'rework', 'independent'})
-        self.finish('independent', second)
+        self.assertEqual(second.wait(timeout=10), 0, second.stderr.read())
+        self.assertEqual(set(storage.load_state(self.project)), {'coder', 'rework'})
         self.finish('rework', first)
         self.assertEqual(storage.load_state(self.project)['coder']['superseded_by'], 'rework')
 
@@ -306,6 +300,16 @@ class ParallelTests(unittest.TestCase):
             self.assertEqual(slot[0].name, '1')
             with storage.worker_slot(self.project):
                 self.fail('orphan slot reused')
+
+    def test_orphan_coder_keeps_other_jobs_in_its_project_pending(self):
+        data, entries = self.queued_jobs()
+        state = {'orphan': dict(role='coder', number=99, status='running', codex_pid=os.getpid())}
+        storage.save(self.project / 'state.json', state)
+        child = self.start(queue_id=entries[0]['id'])
+        self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+        self.assertEqual(set(storage.load_state(self.project)), {'orphan'})
+        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
+        self.assertEqual(waiting['status'], 'pending')
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()
