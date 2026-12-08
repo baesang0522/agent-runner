@@ -346,7 +346,7 @@ def retry(root, key):
         if key not in state or state[key]['status'] not in ('blocked', 'running'):
             raise RuntimeError('중단·실패한 작업 키를 지정해야 한다.')
         record = state[key]
-        if system.pid_alive(record.get('worker_pid')) or storage.codex_active(record, common):
+        if worker_active(root, record, state) or storage.codex_active(record, common):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         updates = {}
         if record.get('checkpoint'):

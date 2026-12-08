@@ -373,6 +373,12 @@ class ParallelTests(unittest.TestCase):
                 self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
                 waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
                 self.assertEqual(waiting['status'], 'pending')
+        stale = dict(role='coder', number=99, status='blocked', reason='interrupted',
+                     codex_pid=orphan.pid, finished_at='2020-01-01T00:00:00+00:00')
+        storage.save(self.project / 'state.json', {'orphan': stale})
+        child = self.start(queue_id=entries[0]['id'])
+        self.started('1')
+        self.finish('1', child)
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()
@@ -400,8 +406,9 @@ class ParallelTests(unittest.TestCase):
 
     def test_retry_and_install_cannot_change_active_worker(self):
         self.project.mkdir()
-        storage.save(self.project / 'state.json', {'one': dict(status='running', worker_pid=os.getpid())})
-        with self.assertRaises(RuntimeError):
+        storage.save(self.project / 'state.json', {
+            'one': dict(role='coder', number=1, status='running', worker_pid=os.getpid())})
+        with storage.locked(self.project / 'tasks' / 'issue-1'), self.assertRaises(RuntimeError):
             worker.retry(self.project, 'one')
         data = {'mail_root': str(self.common), 'projects': {'one': {
             'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
@@ -410,6 +417,13 @@ class ParallelTests(unittest.TestCase):
                 patch.object(repository, 'install') as install, self.assertRaises(RuntimeError):
             launchd.install_service(self.root / 'projects.json', data)
         install.assert_not_called()
+
+    def test_retry_of_old_record_ignores_reused_worker_pid_without_task_lock(self):
+        self.project.mkdir()
+        storage.save(self.project / 'state.json', {
+            'old': dict(role='coder', number=1, status='blocked', reason='interrupted', worker_pid=os.getpid())})
+        worker.retry(self.project, 'old')
+        self.assertEqual(storage.load_state(self.project)['old']['status'], 'retry_pending')
 
 
 if __name__ == '__main__':

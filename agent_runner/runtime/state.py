@@ -88,7 +88,16 @@ def recorded_codex_active(record):
         if current := system.process_info(pid):
             return current == started
     # A surviving group can still belong to the old run when its leader is gone.
-    return system.process_group_alive(pid)
+    if not system.process_group_alive(pid):
+        return False
+    if (finished := record.get('finished_at')) and (current := system.process_info(pid)):
+        try:
+            group_started = datetime.strptime(current, '%a %b %d %H:%M:%S %Y').replace(tzinfo=timezone.utc)
+            if group_started > datetime.fromisoformat(finished):
+                return False
+        except (ValueError, TypeError):
+            pass
+    return True
 
 
 def codex_slot_active(common, pid, started=None):
