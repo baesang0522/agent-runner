@@ -365,6 +365,7 @@ class ParallelTests(unittest.TestCase):
         self.project.mkdir()
         with storage.worker_slot(self.project) as slot, \
                 patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(system, 'process_info', return_value=None), \
                 patch.object(time, 'monotonic', side_effect=[0, 4000]), \
                 patch.object(subprocess, 'Popen', side_effect=[child, awake]) as popen, \
                 patch.object(codex, 'stop_process'), self.assertRaises(failures.Blocked):

@@ -233,6 +233,7 @@ class LocalAgentTests(unittest.TestCase):
         process.pid = 123
         state = {'issue-9-1': {'status': 'running'}}
         with patch.object(system, 'on_ac_power', side_effect=[True, False]), \
+                patch.object(system, 'process_info', return_value='fixture start'), \
                 patch.object(subprocess, 'Popen', side_effect=[process, awake]) as popen, \
                 patch.object(codex, 'stop_process') as stop, \
                 patch.dict(os.environ, {'CODEX_API_KEY': 'not-a-real-key', 'OPENAI_API_KEY': 'dummy'}):
@@ -245,6 +246,7 @@ class LocalAgentTests(unittest.TestCase):
         self.assertNotIn('OPENAI_API_KEY', env)
         self.assertIn('123', popen.call_args_list[1].args[0])
         self.assertEqual(storage.load_state(self.root)['issue-9-1']['codex_pid'], 123)
+        self.assertEqual(storage.load_state(self.root)['issue-9-1']['codex_started'], 'fixture start')
 
     def test_already_gone_process_group_is_reaped_without_error(self):
         process = MagicMock(pid=123)

@@ -250,6 +250,7 @@ class LifecycleTests(unittest.TestCase):
         process.poll.return_value = None
         state = {'key': {}}
         with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(system, 'process_info', return_value=None), \
                 patch.object(time, 'monotonic', side_effect=[0, 61]), \
                 patch.object(subprocess, 'Popen', side_effect=[process, awake]), patch.object(codex, 'stop_process') as stop:
             with self.assertRaisesRegex(failures.Blocked, '제한 시간'):
