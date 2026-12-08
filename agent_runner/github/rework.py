@@ -31,7 +31,8 @@ def sandboxed_hooks(root, path, task):
             # A merge can introduce a new version of a tracked hook.
             command = shlex.join([sandbox, 'sandbox', '-C', str(path),
                                   '--permission-profile', ':workspace', '--include-managed-config',
-                                  '--', '/usr/bin/env', '-u', 'GIT_CONFIG_PARAMETERS', str(hook)])
+                                  '--', '/usr/bin/env', '-u', 'GIT_CONFIG_PARAMETERS',
+                                  '-u', 'GIT_LITERAL_PATHSPECS', str(hook)])
             script = proxy / name
             script.write_text(f'#!/bin/sh\n[ -x {shlex.quote(str(hook))} ] || exit 0\n'
                               f'{command} "$@" || {{ echo {name} > {shlex.quote(str(failed))}; exit 1; }}\n')

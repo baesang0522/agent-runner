@@ -867,6 +867,9 @@ class ReworkTests(unittest.TestCase):
         self.git('update-ref', '-d', 'refs/remotes/origin/release')
         hook_runs = {}
         fetch_hook = self.root / 'fetch-hook-ran'
+        pre_commit = self.repo / '.git/hooks/pre-commit'
+        pre_commit.write_text("#!/bin/sh\ngit ls-files -- '*.txt' | grep -qx shared.txt\n")
+        pre_commit.chmod(0o755)
         for name in ('pre-push', 'reference-transaction'):
             marker = self.root / (name + '-runs')
             hook = self.repo / '.git/hooks' / name
