@@ -188,18 +188,19 @@ class ParallelTests(unittest.TestCase):
 
     @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
     def test_slot_lock_survives_parent_handle_close_and_releases_after_child_exit(self):
+        gone_leader = 999999999
         with storage.worker_slot(self.project) as slot:
             child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
                                      pass_fds=(slot[1],), start_new_session=True, stderr=subprocess.PIPE, text=True)
             self.children.append(child)
-            storage.save(slot[0] / 'process.json', {'codex_pid': child.pid})
-        self.assertTrue(storage.codex_slot_active(self.project, child.pid))
+            storage.save(slot[0] / 'process.json', {'codex_pid': gone_leader})
+        self.assertTrue(storage.codex_slot_active(self.common, gone_leader))
         with storage.worker_slot(self.project), self.assertRaises(BlockingIOError):
             with storage.worker_slot(self.project):
                 self.fail('third worker started')
         child.terminate()
         child.wait(timeout=5)
-        self.assertFalse(storage.codex_slot_active(self.project, child.pid))
+        self.assertFalse(storage.codex_slot_active(self.common, gone_leader))
         with storage.worker_slot(self.project), storage.worker_slot(self.project):
             pass
 
@@ -316,15 +317,27 @@ class ParallelTests(unittest.TestCase):
             with storage.worker_slot(self.project):
                 self.fail('orphan slot reused')
 
+    def test_reused_coder_pid_does_not_reserve_a_free_global_slot(self):
+        folder = self.common / 'workers' / '0'
+        folder.mkdir(parents=True)
+        storage.save(folder / 'process.json', {'codex_pid': os.getpid(), 'codex_started': 'previous process'})
+        with patch.object(system, 'process_info', return_value='current process'), storage.worker_slot(self.project) as slot:
+            self.assertEqual(slot[0], folder)
+
     def test_orphan_coder_keeps_other_jobs_in_its_project_pending(self):
         data, entries = self.queued_jobs()
+        gone_leader = 999999999
         state = {'orphan': dict(role='coder', number=99, status='running',
-                               worker_pid=os.getpid(), codex_pid=os.getpid())}
+                               worker_pid=os.getpid(), codex_pid=gone_leader)}
         storage.save(self.project / 'state.json', state)
         with storage.worker_slot(self.project) as slot:
-            storage.save(slot[0] / 'process.json', {'codex_pid': os.getpid()})
+            storage.save(slot[0] / 'process.json', {'codex_pid': gone_leader})
             child = self.start(queue_id=entries[0]['id'])
             self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+            with self.assertRaisesRegex(RuntimeError, '기존 Codex'):
+                worker.retry(self.project, 'orphan')
+            orphan = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
+            self.assertEqual(orphan['status'], 'running')
         self.assertEqual(set(storage.load_state(self.project)), {'orphan'})
         self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
         waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])

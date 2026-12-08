@@ -87,7 +87,9 @@ def execute(root, key, task, path, state, slot=None):
             state[key]['codex_pid'] = process.pid
             state[key]['codex_started'] = system.process_info(process.pid)
             if slot:
-                storage.save(slot[0] / 'process.json', {'worker_pid': os.getpid(), 'codex_pid': process.pid})
+                slot_record = slot[0] / 'process.json'
+                storage.save(slot_record, json.loads(slot_record.read_text()) |
+                             {'codex_pid': process.pid, 'codex_started': state[key]['codex_started']})
             storage.save_task(root, key, state[key])
             awake = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-s', '-w', str(process.pid)])
             process.stdin.write(prompts.prompt(task, path))

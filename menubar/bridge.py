@@ -82,7 +82,11 @@ def snapshot(path):
                 if status == 'running':
                     status = metric.get('status', status)
                 worker = record.get('worker_pid') or metric.get('runner_pid')
-                live = status == 'running' and system.pid_alive(worker or record.get('codex_pid'))
+                codex_live = (status in ('running', 'blocked', 'retry_pending')
+                              and storage.codex_active(record, data['mail_root']))
+                if codex_live:
+                    status = 'running'
+                live = status == 'running' and (codex_live or system.pid_alive(worker))
                 if status == 'running' and not live:
                     status = 'interrupted'
                 stages = metric.get('stages', [])
@@ -99,7 +103,7 @@ def snapshot(path):
                 tasks.append({
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
                     'requested_model': record.get('requested_model'),
-                    'role': role, 'status': external.display_status(record, project['repo']) or status,
+                    'role': role, 'status': status if codex_live else external.display_status(record, project['repo']) or status,
                     'external': observed or None,
                     'execution_status': status, 'stage': stage,
                     'started_at': record.get('started_at', ''),

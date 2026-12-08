@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import fcntl
 import json
 import os
+from pathlib import Path
 
 from agent_runner.projects import context
 from agent_runner.runtime import system
@@ -46,36 +47,76 @@ def worker_slot(root):
                 continue
             path = folder / 'process.json'
             previous = json.loads(path.read_text()) if path.exists() else {}
-            if any(previous.get(p) and system.pid_alive(previous[p]) for p in ('worker_pid', 'codex_pid')):
+            worker_pid = previous.get('worker_pid')
+            worker_started = previous.get('worker_started')
+            if worker_pid and (system.process_info(worker_pid) == worker_started if worker_started
+                               else system.pid_alive(worker_pid)):
                 continue
-            save(path, {'worker_pid': os.getpid()})
+            if slot_codex_active(previous):
+                continue
+            save(path, {'worker_pid': os.getpid(), 'worker_started': system.process_info(os.getpid())})
             try:
                 yield folder, handle.fileno()
             finally:
                 current = json.loads(path.read_text())
-                if not system.pid_alive(current.get('codex_pid')):
-                    path.unlink()
+                if not slot_codex_active(current):
+                    handle.close()
+                    try:
+                        with locked(folder):
+                            if path.exists() and json.loads(path.read_text()) == current:
+                                path.unlink()
+                    except BlockingIOError:
+                        pass
             return
     raise BlockingIOError('동시 실행 한도에 도달했다.')
 
 
-def codex_slot_active(root, pid):
+def slot_codex_active(record):
+    pid = record.get('codex_pid')
     if not pid:
         return False
-    for path in ((context.MAIL_ROOT or root) / 'workers').glob('*/process.json'):
+    if record.get('codex_started'):
+        return recorded_codex_active(record)
+    return system.pid_alive(pid)
+
+
+def recorded_codex_active(record):
+    pid = record.get('codex_pid')
+    if not pid:
+        return False
+    if started := record.get('codex_started'):
+        if current := system.process_info(pid):
+            return current == started
+    # A surviving group can still belong to the old run when its leader is gone.
+    return system.process_group_alive(pid)
+
+
+def codex_slot_active(common, pid, started=None):
+    if not pid:
+        return False
+    for path in (Path(common) / 'workers').glob('*/process.json'):
         try:
             process = json.loads(path.read_text())
         except FileNotFoundError:
             continue
         if process.get('codex_pid') != pid:
             continue
+        if started and process.get('codex_started') and process['codex_started'] != started:
+            continue
         try:
-            with locked(path.parent):
-                pass
+            with (path.parent / 'runner.lock').open('rb') as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            continue
         except BlockingIOError:
             # Codex inherits the slot descriptor, so the lock can outlive the worker.
             return True
     return False
+
+
+def codex_active(record, common):
+    return (codex_slot_active(common, record.get('codex_pid'), record.get('codex_started'))
+            or recorded_codex_active(record))
 
 
 def save_task(root, key, record):
