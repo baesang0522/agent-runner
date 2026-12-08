@@ -1,0 +1,207 @@
+"""재작업의 병합·파일 인계·커밋 기록. 상태가 어긋나면 파일을 보존한다."""
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+
+from agent_runner.execution.codex import task_env
+from agent_runner.github import repository, selection
+from agent_runner.github.repository import entries, local_git as git
+from agent_runner.runtime import errors as failures, state as storage
+
+
+@contextmanager
+def sandboxed_hooks(root, path):
+    # Ask Git for the effective project hook directory before overriding it for host writes.
+    directory = Path(subprocess.check_output(
+        ['git', 'rev-parse', '--path-format=absolute', '--git-path', 'hooks'], cwd=path, text=True).strip())
+    with tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
+        proxy = Path(tmp)
+        failed = proxy / 'failed'
+        executable = shutil.which('codex')
+        sandbox = str(Path(executable).resolve()) if executable else '/usr/bin/false'
+        for name in ('post-index-change', 'reference-transaction', 'pre-merge-commit', 'pre-commit',
+                     'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-merge'):
+            hook = directory / name
+            # A merge can introduce a new version of a tracked hook.
+            command = shlex.join([sandbox, 'sandbox', '-C', str(path),
+                                  '--permission-profile', ':workspace', '--include-managed-config',
+                                  '--', '/usr/bin/env', '-u', 'GIT_CONFIG_PARAMETERS', str(hook)])
+            script = proxy / name
+            script.write_text(f'#!/bin/sh\n[ -x {shlex.quote(str(hook))} ] || exit 0\n'
+                              f'{command} "$@" || {{ echo {name} > {shlex.quote(str(failed))}; exit 1; }}\n')
+            script.chmod(0o700)
+        try:
+            yield proxy
+        finally:
+            if failed.exists():
+                raise failures.Blocked('tests', f'격리된 Git 훅 실패: {failed.read_text().strip()}')
+
+
+def working_paths(path):
+    rows = entries(path, 'status', '--porcelain=v1', '--no-renames', '--untracked-files=all', '--ignored=matching')
+    changed = set()
+    for row in rows:
+        if row in repository.REWORK_CACHE_ENTRIES:
+            continue
+        if row.startswith('!! '):
+            raise failures.Blocked('operation', f'보존할 무시된 파일: {row[3:]}')
+        if row[1] != ' ':
+            changed.add(row[3:])
+    return changed
+
+
+def file_hash(path, name):
+    file = path / name
+    if (not name or Path(name).is_absolute() or '..' in Path(name).parts or '.git' in Path(name).parts
+            or file.parent.resolve() != file.parent or file.is_symlink()):
+        raise failures.Blocked('operation', f'안전하게 확인할 수 없는 경로: {name!r}')
+    if not file.exists():
+        return 'deleted'
+    if not file.is_file():
+        raise failures.Blocked('operation', f'일반 파일이 아닌 경로: {name!r}')
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def file_state(path, names):
+    return {n: [file_hash(path, n), os.access(path / n, os.X_OK)] for n in names}
+
+
+def index_hash(path):
+    return hashlib.sha256(git(path, 'ls-files', '--stage', '-z').stdout).hexdigest()
+
+
+def identity(key, task):
+    return dict(key=key, issue=task['number'], worktree=task['worktree'],
+                start=task.get('checkpoint', {}).get('head', task['head']),
+                remote=task['head'], base=task['base'], grant=task['grant'], pr=task['pr'])
+
+
+def check_transaction(root, key, task, *, files=True):
+    tx = task['transaction']
+    if any(tx.get(k) != v for k, v in identity(key, task).items()):
+        raise failures.Blocked('sha', '저장한 병합 작업의 식별 정보가 다르다.')
+    if tx['phase'] == 'verify':
+        return repository.check_rework_tree(root, task, tx['commit'])
+    if tx['phase'] != 'edit':
+        raise failures.Blocked('operation', 'Git 변경 경계에서 중단됐다. Worktree와 기록을 수동 확인해야 한다.')
+    path, git_dir = repository.rework_location(root, task, tx['start'], merging=tx['merging'])
+    if tx['merging']:
+        marker = git_dir / 'MERGE_HEAD'
+        if (marker.read_text().splitlines() != [tx['base']]
+                or [marker.stat().st_ino, marker.stat().st_ctime_ns] != tx['merge_id']):
+            raise failures.Blocked('sha', '실행기가 준비한 병합 상태가 다르다.')
+    if index_hash(path) != tx['index']:
+        raise failures.Blocked('operation', '인계한 index가 변경됐다.')
+    if files:
+        names = working_paths(path)
+        if names != tx['files'].keys() or file_state(path, names) != tx['files']:
+            raise failures.Blocked('operation', '인계 기록과 작업 파일이 다르다. 변경을 보존했다.')
+    return path
+
+
+def begin(root, key, task, path):
+    start = identity(key, task)
+    repository.check_rework_tree(root, task, start['start'])
+    selection.rework_pr(task)
+    tx = dict(start, run_id=task['timing']['run_id'], phase='preparing')
+    task['transaction'] = tx
+    storage.save_task(root, key, task)
+    ancestor = git(path, 'merge-base', '--is-ancestor', tx['base'], 'HEAD', check=False)
+    if ancestor.returncode not in (0, 1):
+        raise failures.Blocked('operation', os.fsdecode(ancestor.stderr))
+    merging = ancestor.returncode == 1
+    if merging:
+        with sandboxed_hooks(root, path) as hooks:
+            result = git(path, 'merge', '-s', 'ort', '--no-ff', '--no-commit', '--no-autostash',
+                         '--no-overwrite-ignore', '--no-gpg-sign', tx['base'],
+                         hooks=hooks, env=task_env(root, task), check=False)
+        if result.returncode and (result.returncode != 1 or not git(path, 'ls-files', '-u').stdout):
+            raise failures.Blocked('operation', os.fsdecode(result.stderr) or '기준 커밋 병합 실패')
+    _, git_dir = repository.rework_location(root, task, tx['start'], merging=merging)
+    if merging:
+        marker = git_dir / 'MERGE_HEAD'
+        if marker.read_text().splitlines() != [tx['base']]:
+            raise failures.Blocked('sha', '지정된 SHA의 병합이 아니다.')
+        tx['merge_id'] = [marker.stat().st_ino, marker.stat().st_ctime_ns]
+    stages = {}
+    for entry in entries(path, 'ls-files', '-u'):
+        meta, name = entry.split('\t', 1)
+        mode, _, stage = meta.split()
+        stages.setdefault(name, []).append((mode, stage))
+    tx.update(conflicts=sorted(stages), merging=merging)
+    for name, modes in stages.items():
+        if ({stage for _, stage in modes} not in ({'1', '2', '3'}, {'2', '3'})
+                or any(m not in ('100644', '100755') for m, _ in modes)
+                or (path / name).is_symlink() or not (path / name).is_file()
+                or b'\0' in (data := (path / name).read_bytes()) or not re.search(rb'^<{7,} ', data, re.M)):
+            raise failures.Blocked('requirements', f'텍스트 내용 병합으로 확인할 수 없는 충돌: {name!r}')
+    if working_paths(path) != stages.keys():
+        raise failures.Blocked('operation', '병합 결과에 출처 불명 파일이 있다.')
+    tx.update(phase='edit', index=index_hash(path), files=file_state(path, stages))
+    storage.save_task(root, key, task)
+
+
+def remember_progress(root, key, task):
+    """실패한 세션에서는 기존 충돌 파일 안에서 진행한 수정만 재개할 수 있다."""
+    path = check_transaction(root, key, task, files=False)
+    tx = task['transaction']
+    names = working_paths(path)
+    if names == set(tx['conflicts']):
+        tx['files'] = file_state(path, names)
+        storage.save_task(root, key, task)
+
+
+def commit(root, key, task, changes):
+    tx = task['transaction']
+    path = check_transaction(root, key, task, files=False)
+    selection.rework_pr(task, refresh_base=True)
+    names = working_paths(path)
+    if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
+                                            for c in changes):
+        raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
+    manifest = {c['path']: c.get('sha256') for c in changes}
+    if (len(manifest) != len(changes) or names != manifest.keys() or not set(tx['conflicts']) <= names
+            or any(file_hash(path, n) != manifest[n] for n in names)):
+        raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
+    for name in tx['conflicts']:
+        if manifest[name] != 'deleted':
+            data = (path / name).read_bytes()
+            if b'\0' in data or re.search(rb'^(?:<{7,}|={7,}|>{7,}|\|{7,})(?: |\r?$)', data, re.M):
+                raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
+    existing = repository.existing_commits(path)
+    check_transaction(root, key, task, files=False)
+    tx.update(phase='committing', changes=manifest)
+    storage.save_task(root, key, task)
+    env = task_env(root, task)
+    env['GIT_REFLOG_ACTION'] = tx['run_id']
+    with sandboxed_hooks(root, path) as hooks:
+        if names:
+            git(path, 'add', '-A', '--', *sorted(names), hooks=hooks, env=env)
+        if (working_paths(path) or git(path, 'ls-files', '-u').stdout
+                or any(file_hash(path, n) != manifest[n] for n in names)):
+            raise failures.Blocked('operation', 'stage 뒤 미반영 변경이나 미해결 index가 있다.')
+        tree = git(path, 'write-tree').stdout.strip()
+        if tx['merging'] or names:
+            if tx['merging'] and not tx['conflicts']:
+                git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=env)
+            git(path, 'commit', '--no-gpg-sign', '-m', f"fix: PR #{task['pr']} 재작업 반영",
+                hooks=hooks, env=env)
+            if tx['merging'] and not tx['conflicts']:
+                git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
+            parents = git(path, 'show', '-s', '--format=%P', 'HEAD').stdout.decode().split()
+            if parents != [tx['start'], *([tx['base']] if tx['merging'] else [])]:
+                raise failures.Blocked('sha', '완성된 커밋의 부모가 다르다.')
+    if git(path, 'rev-parse', 'HEAD^{tree}').stdout.strip() != tree:
+        raise failures.Blocked('sha', 'stage한 내용과 커밋이 다르다.')
+    head = git(path, 'rev-parse', 'HEAD').stdout.decode().strip()
+    if head != tx['start'] and head in existing:
+        raise failures.Blocked('sha', '실행 전에 존재한 커밋을 새 커밋으로 채택할 수 없다.')
+    repository.check_rework_tree(root, task, head)
+    tx.update(phase='verify', commit=head)
+    storage.save_task(root, key, task)

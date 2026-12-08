@@ -1,6 +1,7 @@
 """격리된 Codex 프로세스 실행과 종료·시간 제한 처리."""
 import json
 import os
+from pathlib import Path
 import signal
 import subprocess
 import time
@@ -21,8 +22,26 @@ def codex_env():
     return env
 
 
-def codex_command(path, output, schema, model=''):
-    return ['codex', 'exec', '--approve-for-me',
+def task_env(root, task):
+    env = codex_env()
+    if task.get('rework'):
+        env['GIT_OPTIONAL_LOCKS'] = '0'
+        env['LC_ALL'] = 'C'
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env['GH_PROMPT_DISABLED'] = '1'
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env['UV_PROJECT_ENVIRONMENT'] = str(root / 'python-envs' / f'{task["role"]}-{task["number"]}')
+    env['RUFF_CACHE_DIR'] = str(root / 'caches' / 'ruff' / f'{task["role"]}-{task["number"]}')
+    return env
+
+
+def codex_command(path, output, schema, model='', *, rework_dirs=()):
+    permissions = ['--approve-for-me']
+    if rework_dirs:
+        permissions = ['--sandbox', 'workspace-write', '-c', 'approval_policy="never"']
+        for directory in rework_dirs:
+            permissions.extend(['--add-dir', str(directory)])
+    return ['codex', 'exec', *permissions,
             *AUTH_OPTIONS, *(['--model', model] if model else []),
             '-c', 'sandbox_workspace_write.network_access=true',
             '--cd', str(path), '--output-schema', str(schema),
@@ -57,17 +76,11 @@ def execute(root, key, task, path, state, slot=None):
     folder.mkdir(parents=True)
     output, schema = folder / 'result.json', folder / 'schema.json'
     result_schema = prompts.REVIEW_SCHEMA if task['role'] == 'reviewer' else prompts.SCHEMA
-    storage.save(schema, prompts.REWORK_SCHEMA if task.get('rework') else result_schema)
-    (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
-    env = codex_env()
     if task.get('rework'):
-        env['GIT_REFLOG_ACTION'] = state[key]['timing']['run_id']
-        env['LC_ALL'] = 'C'
-    env['GIT_TERMINAL_PROMPT'] = '0'
-    env['GH_PROMPT_DISABLED'] = '1'
-    env['PYTHONDONTWRITEBYTECODE'] = '1'
-    env['UV_PROJECT_ENVIRONMENT'] = str(root / 'python-envs' / f'{task["role"]}-{task["number"]}')
-    env['RUFF_CACHE_DIR'] = str(root / 'caches' / 'ruff' / f'{task["role"]}-{task["number"]}')
+        result_schema = prompts.EDIT_SCHEMA if task.get('rework_phase') == 'edit' else prompts.REWORK_SCHEMA
+    storage.save(schema, result_schema)
+    (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
+    env = task_env(root, task)
     if not system.on_ac_power():
         raise RuntimeError('작업 시작 전 전원 연결이 해제됐다.')
     config = settings.read(context.MAIL_ROOT or root)
@@ -79,7 +92,16 @@ def execute(root, key, task, path, state, slot=None):
     with (folder / 'execution.log').open('w') as log:
         print(f'{role} 요청 모델: {requested}', file=log, flush=True)
         state[key].update(requested_model=model, report_dir=str(folder))
-        process = subprocess.Popen(codex_command(path, output, schema, model), stdin=subprocess.PIPE,
+        rework_dirs = []
+        if task.get('rework'):
+            for name in ('UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR'):
+                directory = Path(env[name])
+                if directory.resolve() != root.resolve() / directory.relative_to(root):
+                    raise failures.Blocked('permission', '작업별 환경 경로가 지정한 위치와 다르다.')
+                directory.mkdir(parents=True, exist_ok=True)
+                rework_dirs.append(directory)
+        command = codex_command(path, output, schema, model, rework_dirs=rework_dirs)
+        process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                    stdout=log, stderr=log, text=True, env=env, start_new_session=True,
                                    pass_fds=(slot[1],) if slot else ())
         awake = None

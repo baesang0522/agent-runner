@@ -158,7 +158,13 @@ class RoleModelTests(unittest.TestCase):
             self.assertEqual(start.call_count, 2)
             args = start.call_args_list[0].args[0]
             if rework:
-                self.assertEqual(start.call_args_list[0].kwargs['env']['GIT_REFLOG_ACTION'], 'fixture-run')
+                dirs = [args[i + 1] for i, arg in enumerate(args) if arg == '--add-dir']
+                self.assertEqual(dirs, [str(self.project / 'python-envs/coder-1'),
+                                        str(self.project / 'caches/ruff/coder-1')])
+                self.assertNotIn('--approve-for-me', args)
+                self.assertIn('approval_policy="never"', args)
+                self.assertEqual(args[args.index('--sandbox') + 1], 'workspace-write')
+                self.assertEqual(start.call_args_list[0].kwargs['env']['GIT_OPTIONAL_LOCKS'], '0')
             if model:
                 self.assertEqual(args[args.index('--model') + 1], model)
             else:

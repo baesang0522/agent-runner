@@ -1,6 +1,7 @@
 """기준 갱신 재작업·승인·재시작 경계를 외부 서비스 없이 검증한다."""
 from contextlib import ExitStack
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,14 +11,27 @@ import unittest
 from unittest.mock import patch
 
 from agent_runner.execution import codex, prompts, worker
-from agent_runner.github import client as github, lifecycle, repository, selection, verification
+from agent_runner.github import client as github, lifecycle, repository, rework, selection, verification
 from agent_runner.notifications import mail
 from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, queue, state as storage, system
 
 
+class StateLocationTests(unittest.TestCase):
+    def test_shared_temporary_state_is_not_trusted_for_rework(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(failures.Blocked):
+            repository.check_state_location(Path(tmp))
+
+
 class ReworkTests(unittest.TestCase):
     def setUp(self):
+        git_config = patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        git_config.start()
+        self.addCleanup(git_config.stop)
+        # GitHub and Codex are simulated in this temporary project, including its trusted state root.
+        location = patch.object(repository, 'check_state_location')
+        location.start()
+        self.addCleanup(location.stop)
         context.set_project(dict(repo='example/project', actor='example', base_branch='release',
                                  required_checks=[], auto_merge=True))
         self.temp = tempfile.TemporaryDirectory()
@@ -274,66 +288,240 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(storage.task_resources(dict(role='reviewer', number=10), self.state),
                          ['pr-10', 'issue-9'])
 
-    def test_prompt_requires_existing_pr_merge_and_pre_push_checks(self):
-        _, task = self.candidate()[0]
-        text = prompts.prompt(task, self.path)
-        for expected in ('PR #10', 'git merge --no-overwrite-ignore', 'git push --dry-run', task['head'], task['base'],
-                         'push 직전', '승인', '새 PR', '강제 push'):
-            self.assertIn(expected, text)
-        for entry in repository.REWORK_CACHE_ENTRIES:
-            self.assertIn(entry, text)
+    def test_runner_hands_over_only_files_then_tests_the_committed_head(self):
+        self.make_repo(conflict=True)
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        calls = []
 
-    def run_prompt_base_update(self, task):
-        text = prompts.prompt(task, self.path)
-        self.assertIn('```sh\n', text, '재작업 지시문에 실행할 기준 갱신 명령이 필요하다.')
-        script = text.split('```sh\n', 1)[1].split('```', 1)[0]
-        return subprocess.run(['sh', '-c', script], cwd=self.path, text=True, capture_output=True,
-                              env=dict(os.environ, GIT_TRACE='1', GIT_MERGE_AUTOEDIT='no'))
+        def execute(root, key, task, path, state, slot=None):
+            calls.append(task.get('rework_phase'))
+            if task.get('rework_phase') == 'edit':
+                self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), task['base'])
+                self.assertEqual(task['transaction']['conflicts'], ['shared.txt'])
+                (path / 'shared.txt').write_text('PR A merged\ncoder change\n')
+                return self.edit_result('shared.txt')
+            self.assertEqual(self.git('status', '--porcelain', cwd=path), '')
+            self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
+            return self.verified(path)
 
-    def test_review_and_checkpoint_skip_merge_when_head_contains_base(self):
-        self.make_repo()
-        self.behind = 0
-        self.pr['base']['sha'] = self.state['coder']['base']
-        self.add_feedback()
-        _, task = self.candidate()[0]
-        def assert_skipped(task):
-            result = self.run_prompt_base_update(task)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"git merge-base --is-ancestor {task['base']} HEAD", result.stderr)
-            self.assertNotIn('built-in: git merge ', result.stderr)
+        with self.local_transport():
+            self.run_worker(execute)
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key])
+        self.assertEqual(calls, ['edit', 'verify'])
 
-        assert_skipped(task)
-        self.git('commit', '--allow-empty', '-qm', 'review fix', cwd=self.path)
-        checkpoint = dict(head=self.git('rev-parse', 'HEAD', cwd=self.path), base=task['base'])
-        assert_skipped(dict(task, checkpoint=checkpoint, base=task['head']))
+    def edit_result(self, *names):
+        return dict(outcome='done', report='checked both sides and review findings',
+                    changes=[dict(path=n, sha256=hashlib.sha256((self.path / n).read_bytes()).hexdigest())
+                             for n in names]), 'edit-logs'
 
-    def test_retry_merges_only_the_refreshed_missing_base(self):
+    def verified(self, path):
+        return dict(outcome='done', report='verified local commit and pre-push', tests_passed=True, pre_push_passed=True,
+                    tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'mock-logs'
+
+    def test_included_base_skips_merge_and_unstarted_retry_uses_refreshed_base(self):
         self.make_repo()
         self.pr['base']['sha'] = self.state['coder']['base']
         self.behind = 0
         self.add_feedback()
         key, task = self.candidate()[0]
-        self.state[key] = dict(task, status='blocked')
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github(), patch.object(rework, 'git', wraps=rework.git) as commands:
+            rework.begin(self.root, key, task, self.path)
+            self.assertNotIn('merge', [call.args[1] for call in commands.call_args_list])
+            self.assertFalse(task['transaction']['merging'])
+
+        # A legacy/unstarted job still refreshes the base through the normal retry path.
+        _, retry = self.candidate()[0]
+        self.state[key] = dict(retry, status='blocked')
         storage.save(self.root / 'state.json', self.state)
         self.advance_base('retry.txt')
         with self.mocked_github(), self.local_transport():
             worker.retry(self.root, key)
             retry = storage.load_state(self.root)[key]
-            repository.prepare(self.root, retry)
-        result = self.run_prompt_base_update(retry)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"git merge --no-overwrite-ignore {self.pr['base']['sha']}", result.stderr)
-        self.git('merge-base', '--is-ancestor', self.pr['base']['sha'], 'HEAD', cwd=self.path)
+            retry['timing'] = {'run_id': 'new-run'}
+            path = repository.prepare(self.root, retry)
+            rework.begin(self.root, key, retry, path)
+        self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), self.pr['base']['sha'])
+        self.assertTrue((path / 'retry.txt').is_file())
 
-    def test_ancestor_error_and_merge_conflict_propagate_from_prompt(self):
+    def test_revoked_grant_or_changed_remote_head_after_edit_blocks_commit(self):
         self.make_repo(conflict=True)
-        _, task = self.candidate()[0]
-        result = self.run_prompt_base_update(dict(task, base='f' * 40))
-        self.assertGreater(result.returncode, 1)
-        self.assertNotIn('built-in: git merge ', result.stderr)
-        result = self.run_prompt_base_update(task)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('CONFLICT', result.stdout)
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github():
+            rework.begin(self.root, key, task, self.path)
+            (self.path / 'shared.txt').write_text('both changes\n')
+            changes = self.edit_result('shared.txt')[0]['changes']
+            for grant, head in ((None, task['head']), (1, 'e' * 40)):
+                self.grant, self.pr['head']['sha'] = grant, head
+                with self.subTest(grant=grant, head=head), self.assertRaises(failures.Blocked):
+                    rework.commit(self.root, key, task, changes)
+            self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+            self.assertTrue(self.git('ls-files', '-u', cwd=self.path))
+        marker = Path(self.git('rev-parse', '--absolute-git-dir', cwd=self.path)) / 'MERGE_HEAD'
+        marker.write_text(task['base'] + '\n')
+        with self.assertRaisesRegex(failures.Blocked, '병합 상태'):
+            rework.check_transaction(self.root, key, task, files=False)
+
+    def test_same_conflict_resumes_only_with_matching_files_index_and_identity(self):
+        self.make_repo(conflict=True)
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        file = self.path / 'shared.txt'
+        def interrupted(*args, **kwargs):
+            file.write_text('partial resolution\n')
+            raise RuntimeError('Coder exited')
+
+        with self.local_transport():
+            self.run_worker(interrupted)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'blocked')
+        self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=self.path), task['base'])
+        with self.mocked_github():
+            for name in ('external-edit', 'extra-file', 'wrong-job', 'interrupted-write'):
+                with self.subTest(name=name), self.assertRaises(failures.Blocked):
+                    if name == 'external-edit':
+                        file.write_text('changed later\n')
+                        worker.retry(self.root, key)
+                    elif name == 'extra-file':
+                        file.write_text('partial resolution\n')
+                        (self.path / 'keep').touch()
+                        worker.retry(self.root, key)
+                    elif name == 'wrong-job':
+                        (self.path / 'keep').unlink()
+                        rework.check_transaction(self.root, 'different', record)
+                    else:
+                        rework.check_transaction(self.root, key, dict(record, transaction=dict(
+                            record['transaction'], phase='preparing')))
+            worker.retry(self.root, key)
+        self.advance_base('later.txt')
+
+        def finish(root, key, task, path, state, slot=None):
+            if task['rework_phase'] == 'edit':
+                self.assertEqual(file.read_text(), 'partial resolution\n')
+                self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), task['base'])
+                file.write_text('both changes\n')
+                return self.edit_result('shared.txt')
+            return self.verified(path)
+        with self.local_transport():
+            self.run_worker(finish)
+            self.assertEqual(self.state[key]['status'], 'retry_pending', self.state[key])
+            self.assertEqual(self.state[key]['checkpoint']['base'], task['base'])
+            self.run_worker(finish)
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key])
+        self.assertEqual((file.read_text(), self.state[key]['base_recoveries']), ('both changes\n', 1))
+
+    def test_unreported_file_wrong_digest_or_modified_index_cannot_be_staged(self):
+        self.make_repo(conflict=True)
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github():
+            rework.begin(self.root, key, task, self.path)
+            file = self.path / 'shared.txt'
+            with self.assertRaisesRegex(failures.Blocked, '해결되지 않은'):
+                rework.commit(self.root, key, task, self.edit_result('shared.txt')[0]['changes'])
+            file.write_text('both changes\n')
+            changes = self.edit_result('shared.txt')[0]['changes']
+            for extra in ('unreported', None):
+                with self.subTest(extra=extra), self.assertRaisesRegex(failures.Blocked, '보고된 파일'):
+                    if extra:
+                        (self.path / extra).touch()
+                    else:
+                        (self.path / 'unreported').unlink()
+                        file.write_text('new content')
+                    rework.commit(self.root, key, task, changes)
+            self.assertTrue(self.git('ls-files', '-u', cwd=self.path))
+            self.git('add', 'shared.txt', cwd=self.path)
+            with self.assertRaisesRegex(failures.Blocked, 'index'):
+                rework.check_transaction(self.root, key, task)
+            self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+
+    def test_delete_modify_conflict_is_preserved_for_manual_resolution(self):
+        self.make_repo(conflict=True)
+        self.git('rm', 'shared.txt')
+        self.git('commit', '-qm', 'base removes shared file')
+        self.git('push', str(self.remote), 'release')
+        self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(lambda *a, **k: self.fail('ambiguous conflict passed to Coder'))
+        self.assertEqual((self.state[key]['reason'], self.state[key]['transaction']['conflicts']),
+                         ('requirements', ['shared.txt']))
+        self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=self.path), task['base'])
+        self.assertEqual((self.path / 'shared.txt').read_text(), 'coder change\n')
+
+    def test_binary_conflict_stops_before_coder_without_staging_ours(self):
+        self.make_repo(conflict=True)
+        (self.repo / 'shared.txt').write_bytes(b'binary\x00base')
+        self.git('add', 'shared.txt')
+        self.git('commit', '-qm', 'binary base')
+        self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github(), self.assertRaisesRegex(failures.Blocked, '텍스트'):
+            rework.begin(self.root, key, task, self.path)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+        self.assertTrue(self.git('ls-files', '-u', cwd=self.path))
+
+    def test_failed_native_post_commit_hook_keeps_local_commit_without_checkpoint(self):
+        self.make_repo()
+        hook = self.repo / '.git/hooks/post-commit'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport(), patch.object(rework.shutil, 'which', return_value='/usr/bin/false'):
+            self.run_worker(lambda *a, **kw: self.fail('hook verification missing'))
+        record = self.state[key]
+        self.assertEqual(record['reason'], 'tests')
+        self.assertIn('post-commit', record['error'])
+        self.assertNotIn('checkpoint', record)
+        self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+        self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_driver_config_and_ordinary_git_errors_never_become_conflict_handoffs(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        self.git('config', 'merge.fixture.driver', 'false')
+        with self.mocked_github(), self.assertRaisesRegex(failures.Blocked, '드라이버'):
+            rework.begin(self.root, key, task, self.path)
+        self.assertNotIn('transaction', task)
+        self.git('config', '--unset', 'merge.fixture.driver')
+        real_git = rework.git
+        for failed in ('merge-base', 'merge'):
+            def error(path, cmd, *args, **kwargs):
+                if cmd == failed:
+                    return subprocess.CompletedProcess([], 128, b'', b'fixture git failure')
+                return real_git(path, cmd, *args, **kwargs)
+            with self.subTest(failed=failed), self.mocked_github(), patch.object(rework, 'git', side_effect=error):
+                with self.assertRaisesRegex(failures.Blocked, 'fixture git failure'):
+                    rework.begin(self.root, key, task, self.path)
+                self.assertNotIn('conflicts', task['transaction'])
+                self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+
+    def test_missing_final_hook_evidence_preserves_committed_head_for_retry(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        def incomplete(root, key, task, path, state, slot=None):
+            result, folder = self.verified(path)
+            del result['pre_push_passed']
+            return result, folder
+        with self.local_transport():
+            self.run_worker(incomplete)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+            self.assertNotIn('checkpoint', record)
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            commit = self.git('rev-parse', 'HEAD', cwd=self.path)
+            self.assertEqual(record['transaction']['commit'], commit)
+            with self.mocked_github():
+                worker.retry(self.root, key)
+            self.run_worker(lambda *args, **kw: self.verified(args[3]))
+        self.assertEqual(self.pr['head']['sha'], commit)
 
     def run_worker(self, execute, queue_id=None):
         with self.mocked_github(), patch.object(repository, 'prerequisites'), \
@@ -344,6 +532,7 @@ class ReworkTests(unittest.TestCase):
         self.state = storage.load_state(self.root)
 
     def test_failure_retry_and_limit_survive_restart_with_reports_and_notifications(self):
+        self.make_repo()
         key, task = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
         calls = []
@@ -352,8 +541,7 @@ class ReworkTests(unittest.TestCase):
             calls.append(args[2]['rework_attempt'])
             return dict(outcome='blocked', reason='tests', report='mock failure'), 'mock-logs'
 
-        with patch.object(repository, 'prepare', return_value=self.path), \
-                patch.object(repository, 'existing_commits', return_value=set()):
+        with self.local_transport():
             for attempt in range(1, 4):
                 if attempt > 1:
                     with self.mocked_github():
@@ -365,8 +553,9 @@ class ReworkTests(unittest.TestCase):
                 self.assertEqual(record['report_dir'], 'mock-logs')
                 self.assertEqual(self.candidate(), [])
         self.assertEqual(calls, [1, 2, 3])
-        with self.assertRaises(failures.Blocked) as error:
+        with patch.object(github, 'api') as api, self.assertRaises(failures.Blocked) as error:
             worker.retry(self.root, key)
+        api.assert_not_called()
         self.assertEqual(error.exception.code, 'rework_limit')
         self.assertEqual(storage.load_state(self.root)[key], record)
         self.assertEqual(len(list((self.root / 'history').glob('*.json'))), 2)
@@ -488,18 +677,14 @@ class ReworkTests(unittest.TestCase):
         self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
 
     def merge_and_test(self, root, key, task, path, state, slot=None):
-        self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
-        merge = self.git('merge', '--no-overwrite-ignore', '--no-edit', task['base'], cwd=path, check=False)
-        if merge.returncode:
-            self.assertIn('CONFLICT', merge.stdout)
+        if task['rework_phase'] == 'edit':
+            self.assertEqual(task['transaction']['conflicts'], ['coder.txt'])
             (path / 'coder.txt').write_text('new base and coder change\n')
-            self.git('add', 'coder.txt', cwd=path)
-            self.git('commit', '-qm', 'keep both changes', cwd=path)
+            return self.edit_result('coder.txt')
         self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
         self.git('merge-base', '--is-ancestor', task['previous_head'], 'HEAD', cwd=path)
         self.assertIn('coder change', (path / 'coder.txt').read_text())
-        return dict(outcome='done', report='verified local commit',
-                    tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'mock-logs'
+        return self.verified(path)
 
     def check_drift(self, conflict):
         key = self.start_third_rework()
@@ -603,7 +788,7 @@ class ReworkTests(unittest.TestCase):
             self.advance_base('coder.txt')
             return result
         def failed(root, key, task, path, state, slot=None):
-            self.assertNotEqual(self.git('merge', '--no-edit', task['base'], cwd=path, check=False).returncode, 0)
+            self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), task['base'])
             return dict(outcome='blocked', reason='tests', tested_head='', report='checks failed'), 'failure'
         with self.local_transport():
             self.run_worker(first, self.queue_id)
@@ -662,13 +847,15 @@ class ReworkTests(unittest.TestCase):
         for name in ('pre-push', 'reference-transaction'):
             marker = self.root / (name + '-runs')
             hook = self.repo / '.git/hooks' / name
-            hook.write_text(f'#!/bin/sh\nprintf x >> "{marker}"\n')
+            hook.write_text(f'#!/bin/sh\n[ "$(git rev-parse --path-format=absolute --git-path hooks)" = '
+                            f'"{hook.parent}" ] || exit 1\nprintf x >> "{marker}"\n')
             hook.chmod(0o755)
             hook_runs[name] = marker
         expected = {}
 
         def execute(*args, **kwargs):
-            self.assertTrue(all(not marker.exists() for marker in hook_runs.values()))
+            self.assertFalse(hook_runs['pre-push'].exists())
+            self.assertTrue(hook_runs['reference-transaction'].exists())
             result = self.merge_and_test(*args, **kwargs)
             self.git('push', '--dry-run', str(self.remote),
                      f"HEAD:refs/heads/{self.pr['head']['ref']}", cwd=self.path)
@@ -676,7 +863,11 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(expected['pre-push'], 'x')
             return result
 
-        with self.local_transport():
+        # Stand in for the sandbox CLI. Git still runs the real hook with its native arguments.
+        sandbox = self.root / 'sandbox-cli'
+        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        sandbox.chmod(0o755)
+        with self.local_transport(), patch.object(rework.shutil, 'which', return_value=str(sandbox)):
             self.run_worker(execute, self.queue_id)
         self.assertEqual(self.state[key]['status'], 'done', self.state[key])
         self.assertEqual({name: marker.read_text() for name, marker in hook_runs.items()}, expected)
@@ -692,8 +883,9 @@ class ReworkTests(unittest.TestCase):
 
         def execute(root, key, task, path, state, slot=None):
             self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
-            self.git('merge', '--ff-only', existing, cwd=path)
-            return dict(outcome='done', report='reported verified', tested_head=existing), 'logs'
+            self.git('update-ref', 'HEAD', existing, cwd=path)
+            return dict(outcome='done', report='reported verified', tests_passed=True, pre_push_passed=True,
+                        tested_head=existing), 'logs'
 
         with self.local_transport():
             self.run_worker(execute, self.queue_id)
@@ -723,18 +915,15 @@ class ReworkTests(unittest.TestCase):
         def execute(root, key, task, path, state, slot=None):
             executed.append(task['role'])
             if task['role'] == 'coder':
-                self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
-                result = self.git('merge', '--no-edit', '--no-overwrite-ignore', task['base'], cwd=path, check=False)
-                self.assertEqual(result.returncode, 1 if conflict else 0)
-                if conflict:
-                    self.assertIn('CONFLICT', result.stdout)
+                if task['rework_phase'] == 'edit':
+                    self.assertTrue(conflict)
+                    self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), task['base'])
                     (path / 'shared.txt').write_text('PR A merged\ncoder change\n')
-                    self.git('add', 'shared.txt', cwd=path)
-                    self.git('commit', '-qm', 'resolve conflict', cwd=path)
+                    return self.edit_result('shared.txt')
                 with self.mocked_github():
                     selection.rework_pr(task)
                 self.pr['mergeable'] = True
-                return dict(outcome='done', report='mock tested', tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'logs'
+                return self.verified(path)
             else:
                 self.assertNotEqual(path, self.path)
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
@@ -748,7 +937,7 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(self.state['coder']['superseded_by'], key)
             self.assertEqual(self.state[key]['previous_head'], task['head'])
             self.run_worker(execute)
-        self.assertEqual(executed, ['coder', 'reviewer'])
+        self.assertEqual(executed, ['coder'] * (2 if conflict else 1) + ['reviewer'])
         review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
         self.assertTrue(review['review_verified'])
         self.assertEqual((review['head'], review['base']), (self.pr['head']['sha'], task['base']))
@@ -785,12 +974,11 @@ class ReworkTests(unittest.TestCase):
                             merge_title='fix: 검토 지적 수정'), 'mock-logs'
             self.assertEqual(task['review_report'], f'finding {reviews}')
             self.assertEqual(task['rework_attempt'], reviews)
-            self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
+            if task['rework_phase'] == 'verify':
+                return self.verified(path)
+            self.assertEqual(self.git('rev-parse', '-q', '--verify', 'MERGE_HEAD', cwd=path, check=False).returncode, 1)
             (path / 'coder.txt').write_text(f'fix for finding {reviews}\n')
-            self.git('add', 'coder.txt', cwd=path)
-            self.git('commit', '-qm', 'fix feedback', cwd=path)
-            return dict(outcome='done', verdict='not_applicable', report='fixed',
-                        tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'mock-logs'
+            return self.edit_result('coder.txt')
 
         def finalize(root, key, state):
             record = state[key]
@@ -809,7 +997,7 @@ class ReworkTests(unittest.TestCase):
 
     def test_findings_are_fixed_then_reviewed_at_new_sha_before_merge(self):
         self.assertEqual(self.run_feedback_pipeline(rejects=1, auto_merge=True),
-                         ['reviewer', 'coder', 'reviewer'])
+                         ['reviewer', 'coder', 'coder', 'reviewer'])
         self.assertEqual(self.candidate(), [])
         reviews = [r for r in self.state.values() if r.get('role') == 'reviewer']
         self.assertEqual([r['verdict'] for r in reviews], ['changes_requested', 'clear'])
@@ -823,7 +1011,7 @@ class ReworkTests(unittest.TestCase):
 
     def test_repeated_findings_stop_after_three_coder_runs_across_restarts(self):
         executed = self.run_feedback_pipeline(rejects=4, auto_merge=True)
-        self.assertEqual(executed, ['reviewer', 'coder', 'reviewer', 'coder', 'reviewer', 'coder', 'reviewer'])
+        self.assertEqual(executed, ['reviewer', *(['coder', 'coder', 'reviewer'] * 3)])
         last = list(self.state.values())[-1]
         self.assertEqual((last['status'], last['reason'], last['rework_attempt']), ('blocked', 'rework_limit', 4))
         self.assertEqual(self.candidate(), [])
