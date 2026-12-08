@@ -66,6 +66,14 @@ def record_status(record, repo):
     return status, record.get('reason', '')
 
 
+def reservation_active(entry):
+    pid = entry.get('worker_pid')
+    if entry.get('worker_started'):
+        return system.process_info(pid) == entry['worker_started']
+    command = system.process_info(pid, 'command') or ''
+    return command.endswith(f" --queue-id {entry['id']} once")
+
+
 def reconcile(queue, data, discovered=None, observations=None):
     """원자적으로 교체된 상태를 읽는다. 큐 저장 호출자는 큐 잠금을 보유한다."""
     discovered = discovered or {}

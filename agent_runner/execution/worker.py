@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from itertools import chain
 import json
 import os
+from pathlib import Path
 import time
 
 from agent_runner.execution import codex
@@ -29,9 +30,9 @@ def queued_selection(root, identifier, *, claim=False):
             raise BlockingIOError('기존 실행 중인 작업이 공통 슬롯을 사용 중이다.')
         if claim and entry['status'] in ('pending', 'starting'):
             if (entry['status'] == 'starting' and entry.get('worker_pid') != os.getpid()
-                    and system.pid_alive(entry.get('worker_pid'))):
+                    and queue.reservation_active(entry)):
                 raise BlockingIOError('다른 worker가 예약한 작업이다.')
-            entry.update(status='starting', worker_pid=os.getpid())
+            entry.update(status='starting', worker_pid=os.getpid(), worker_started=system.process_info(os.getpid()))
             queue.save(common, data)
         entry = dict(entry)
     try:
@@ -133,12 +134,27 @@ def worker_active(root, record, state):
     return False
 
 
+def codex_active(root, record):
+    pid = record.get('codex_pid')
+    if not pid:
+        return False
+    current_start = system.process_info(pid) if record.get('codex_started') else None
+    if current_start:
+        return current_start == record['codex_started']
+    if storage.codex_slot_active(root, pid):
+        return True
+    # The original process group can survive its leader, even if its slot descriptor closed.
+    return system.process_group_alive(pid) and (
+        system.process_info(pid) is None or Path(system.process_info(pid, 'comm') or '').name.startswith('codex'))
+
+
 def record_interruption(root, key, record):
     record.pop('worker_pid', None)
-    alive = storage.codex_slot_active(root, record.get('codex_pid'))
+    alive = codex_active(root, record)
     record['reason'] = 'active_process' if alive else 'interrupted'
     if not alive:
         record.pop('codex_pid', None)
+        record.pop('codex_started', None)
         record.update(status='blocked', finished_at=storage.stamp())
         timings.interrupt_timing(root, record)
     mail.notice(root, key, record)
@@ -252,7 +268,7 @@ def once(root, queue_id=None):
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
-            for field in ('reason', 'error', 'finished_at', 'codex_pid'):
+            for field in ('reason', 'error', 'finished_at', 'codex_pid', 'codex_started'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
             timing_started = timings.start_timing(root, key, record)

@@ -333,13 +333,31 @@ class ParallelTests(unittest.TestCase):
     def test_reused_worker_pid_without_task_lock_does_not_block_project(self):
         _, entries = self.queued_jobs()
         state = {'stale': dict(role='coder', number=99, status='running', worker_pid=os.getpid()),
-                 'stale-codex': dict(role='coder', number=98, status='running', codex_pid=os.getpid())}
+                 'stale-codex': dict(role='coder', number=98, status='running',
+                                     codex_pid=os.getpid(), codex_started='previous process')}
         storage.save(self.project / 'state.json', state)
         child = self.start(queue_id=entries[0]['id'])
         self.started('1')
         self.assertEqual(storage.load_state(self.project)['stale']['reason'], 'interrupted')
         self.assertEqual(storage.load_state(self.project)['stale-codex']['reason'], 'interrupted')
         self.finish('1', child)
+
+    def test_live_original_coder_without_slot_lock_keeps_the_project_pending(self):
+        data, entries = self.queued_jobs()
+        orphan = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                  start_new_session=True, stderr=subprocess.PIPE, text=True)
+        self.children.append(orphan)
+        started = system.process_info(orphan.pid)
+        self.assertIsNotNone(started)
+        state = {'orphan': dict(role='coder', number=99, status='running',
+                               codex_pid=orphan.pid, codex_started=started)}
+        storage.save(self.project / 'state.json', state)
+        child = self.start(queue_id=entries[0]['id'])
+        self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+        self.assertIsNone(orphan.poll())
+        self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
+        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
+        self.assertEqual(waiting['status'], 'pending')
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()

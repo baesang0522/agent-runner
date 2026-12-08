@@ -281,9 +281,10 @@ class QueueTests(unittest.TestCase):
     def test_scheduler_reclaims_prior_reservation_with_reused_pid(self):
         found = {'a': [('reserved', self.task())], 'b': [('other', self.task(2))]}
         current = self.sync(found)
-        current['entries'][0].update(status='starting', worker_pid=os.getpid())
+        current['entries'][0].update(status='starting', worker_pid=os.getpid(), worker_started='old worker')
         queue.save(self.common, current)
         with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(system, 'process_info', return_value='different process'), \
                 patch.object(scheduler, 'scan', side_effect=lambda data: queue.synchronize(data, found)), \
                 patch.object(scheduler.time, 'sleep'), patch.object(scheduler.subprocess, 'Popen') as start:
             start.return_value.pid = os.getpid()
@@ -292,6 +293,23 @@ class QueueTests(unittest.TestCase):
         first_id = current['entries'][0]['id']
         self.assertIn(first_id, start.call_args_list[0].args[0])
         self.assertEqual(start.call_count, 2)
+
+    def test_scheduler_keeps_a_live_reservation_for_another_project(self):
+        found = {'a': [('reserved', self.task())], 'b': [('other', self.task(2))]}
+        current = self.sync(found)
+        reserved = current['entries'][0]
+        reserved.update(status='starting', worker_pid=os.getpid(), worker_started='original worker')
+        queue.save(self.common, current)
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(system, 'process_info', return_value='original worker'), \
+                patch.object(scheduler, 'scan', side_effect=lambda data: queue.synchronize(data, found)), \
+                patch.object(scheduler.time, 'sleep'), patch.object(scheduler.subprocess, 'Popen') as start:
+            start.return_value.pid = os.getpid()
+            start.return_value.poll.return_value = 0
+            self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data, project='b'), 0)
+        self.assertEqual(start.call_count, 1)
+        self.assertIn(current['entries'][1]['id'], start.call_args.args[0])
+        self.assertEqual(queue.read(self.common)['entries'][0]['status'], 'starting')
 
     def test_retry_is_appended_and_crash_before_queue_save_recovers_from_state(self):
         state = {'old': self.task(status='blocked', report='preserved', merge_commit='merge')}

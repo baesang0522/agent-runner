@@ -34,6 +34,36 @@ def on_ac_power():
     return "Now drawing from 'AC Power'" in run('/usr/bin/pmset', '-g', 'batt')
 
 
+def process_info(pid, field='lstart'):
+    if not pid:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    try:
+        result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', f'{field}='],
+                                text=True, capture_output=True, timeout=2,
+                                env=dict(os.environ, LC_ALL='C', TZ='UTC'))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return result.stdout.strip() or None
+    return None
+
+
+def process_group_alive(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def pid_alive(pid):
     if not pid:
         return False

@@ -71,10 +71,12 @@ def schedule(path, data, project=None):
             return 0
         with storage.locked(queue.folder(root), wait=True):
             current = queue.read(root)
-            reservations = [entry for entry in current['entries'] if entry['status'] == 'starting']
+            reservations = [entry for entry in current['entries']
+                            if entry['status'] == 'starting' and not queue.reservation_active(entry)]
             for entry in reservations:
                 entry.update(status='pending', reason='dispatch_interrupted')
                 entry.pop('worker_pid', None)
+                entry.pop('worker_started', None)
             if reservations:
                 queue.save(root, current)
         current = scan(data)
@@ -134,6 +136,7 @@ def schedule(path, data, project=None):
                             '--project', entry['project'], '--queue-id', entry['id'], 'once'])
                         children[entry['id']] = child
                         entry.update(status='starting', worker_pid=child.pid)
+                        entry.pop('worker_started', None)
                         busy_projects.add(entry['project'])
                         occupied += 1
                         queue.save(root, current)
