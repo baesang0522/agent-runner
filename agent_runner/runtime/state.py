@@ -59,6 +59,25 @@ def worker_slot(root):
     raise BlockingIOError('동시 실행 한도에 도달했다.')
 
 
+def codex_slot_active(root, pid):
+    if not pid:
+        return False
+    for path in ((context.MAIL_ROOT or root) / 'workers').glob('*/process.json'):
+        try:
+            process = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        if process.get('codex_pid') != pid:
+            continue
+        try:
+            with locked(path.parent):
+                pass
+        except BlockingIOError:
+            # Codex inherits the slot descriptor, so the lock can outlive the worker.
+            return True
+    return False
+
+
 def save_task(root, key, record):
     with locked(root, wait=True):
         state = load_state(root)

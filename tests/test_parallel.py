@@ -190,13 +190,16 @@ class ParallelTests(unittest.TestCase):
     def test_slot_lock_survives_parent_handle_close_and_releases_after_child_exit(self):
         with storage.worker_slot(self.project) as slot:
             child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
-                                     pass_fds=(slot[1],), stderr=subprocess.PIPE, text=True)
+                                     pass_fds=(slot[1],), start_new_session=True, stderr=subprocess.PIPE, text=True)
             self.children.append(child)
+            storage.save(slot[0] / 'process.json', {'codex_pid': child.pid})
+        self.assertTrue(storage.codex_slot_active(self.project, child.pid))
         with storage.worker_slot(self.project), self.assertRaises(BlockingIOError):
             with storage.worker_slot(self.project):
                 self.fail('third worker started')
         child.terminate()
         child.wait(timeout=5)
+        self.assertFalse(storage.codex_slot_active(self.project, child.pid))
         with storage.worker_slot(self.project), storage.worker_slot(self.project):
             pass
 
@@ -318,8 +321,10 @@ class ParallelTests(unittest.TestCase):
         state = {'orphan': dict(role='coder', number=99, status='running',
                                worker_pid=os.getpid(), codex_pid=os.getpid())}
         storage.save(self.project / 'state.json', state)
-        child = self.start(queue_id=entries[0]['id'])
-        self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+        with storage.worker_slot(self.project) as slot:
+            storage.save(slot[0] / 'process.json', {'codex_pid': os.getpid()})
+            child = self.start(queue_id=entries[0]['id'])
+            self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
         self.assertEqual(set(storage.load_state(self.project)), {'orphan'})
         self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
         waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
@@ -327,11 +332,13 @@ class ParallelTests(unittest.TestCase):
 
     def test_reused_worker_pid_without_task_lock_does_not_block_project(self):
         _, entries = self.queued_jobs()
-        state = {'stale': dict(role='coder', number=99, status='running', worker_pid=os.getpid())}
+        state = {'stale': dict(role='coder', number=99, status='running', worker_pid=os.getpid()),
+                 'stale-codex': dict(role='coder', number=98, status='running', codex_pid=os.getpid())}
         storage.save(self.project / 'state.json', state)
         child = self.start(queue_id=entries[0]['id'])
         self.started('1')
         self.assertEqual(storage.load_state(self.project)['stale']['reason'], 'interrupted')
+        self.assertEqual(storage.load_state(self.project)['stale-codex']['reason'], 'interrupted')
         self.finish('1', child)
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):

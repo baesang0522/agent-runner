@@ -247,11 +247,12 @@ class QueueTests(unittest.TestCase):
     def test_scheduler_records_orphan_once_without_launching_another_project_worker(self):
         root = self.root / 'a'
         storage.save(root / 'state.json', {'orphan': self.task(status='running', codex_pid=os.getpid())})
-        with patch.object(system, 'on_ac_power', return_value=True), \
+        with storage.worker_slot(root) as slot, patch.object(system, 'on_ac_power', return_value=True), \
                 patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
                 patch.object(selection, 'candidates', side_effect=lambda *a, **kw:
                              [('waiting', self.task(2))] if context.REPO == 'example/a' else []), \
                 patch.object(scheduler.subprocess, 'Popen') as start:
+            storage.save(slot[0] / 'process.json', {'codex_pid': os.getpid()})
             for _ in range(2):
                 self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
         start.assert_not_called()
@@ -266,8 +267,9 @@ class QueueTests(unittest.TestCase):
             'orphan': self.task(status='running', codex_pid=os.getpid()),
             'stopped': self.task(2, status='running', worker_pid=os.getpid()),
         })
-        with patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
+        with storage.worker_slot(root) as slot, patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
                 patch.object(selection, 'candidates', side_effect=failures.GitHubConnectionError('offline')):
+            storage.save(slot[0] / 'process.json', {'codex_pid': os.getpid()})
             scheduler.scan(self.data, names=['a'])
         state = storage.load_state(root)
         self.assertEqual((state['orphan']['status'], state['orphan']['reason']), ('running', 'active_process'))
@@ -275,6 +277,21 @@ class QueueTests(unittest.TestCase):
         notifications = json.loads((root / 'notifications.json').read_text()).values()
         for key in ('orphan', 'stopped'):
             self.assertTrue(any(f'작업: {key}\n' in event['body'] for event in notifications))
+
+    def test_scheduler_reclaims_prior_reservation_with_reused_pid(self):
+        found = {'a': [('reserved', self.task())], 'b': [('other', self.task(2))]}
+        current = self.sync(found)
+        current['entries'][0].update(status='starting', worker_pid=os.getpid())
+        queue.save(self.common, current)
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(scheduler, 'scan', side_effect=lambda data: queue.synchronize(data, found)), \
+                patch.object(scheduler.time, 'sleep'), patch.object(scheduler.subprocess, 'Popen') as start:
+            start.return_value.pid = os.getpid()
+            start.return_value.poll.return_value = 0
+            self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
+        first_id = current['entries'][0]['id']
+        self.assertIn(first_id, start.call_args_list[0].args[0])
+        self.assertEqual(start.call_count, 2)
 
     def test_retry_is_appended_and_crash_before_queue_save_recovers_from_state(self):
         state = {'old': self.task(status='blocked', report='preserved', merge_commit='merge')}

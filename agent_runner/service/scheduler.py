@@ -69,6 +69,14 @@ def schedule(path, data, project=None):
     with storage.locked(root):
         if not data['projects'] or not system.on_ac_power():
             return 0
+        with storage.locked(queue.folder(root), wait=True):
+            current = queue.read(root)
+            reservations = [entry for entry in current['entries'] if entry['status'] == 'starting']
+            for entry in reservations:
+                entry.update(status='pending', reason='dispatch_interrupted')
+                entry.pop('worker_pid', None)
+            if reservations:
+                queue.save(root, current)
         current = scan(data)
         last_scan = time.monotonic()
         children, attempted = {}, set()

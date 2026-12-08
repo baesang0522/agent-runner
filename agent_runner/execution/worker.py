@@ -135,9 +135,10 @@ def worker_active(root, record, state):
 
 def record_interruption(root, key, record):
     record.pop('worker_pid', None)
-    alive = system.pid_alive(record.get('codex_pid'))
+    alive = storage.codex_slot_active(root, record.get('codex_pid'))
     record['reason'] = 'active_process' if alive else 'interrupted'
     if not alive:
+        record.pop('codex_pid', None)
         record.update(status='blocked', finished_at=storage.stamp())
         timings.interrupt_timing(root, record)
     mail.notice(root, key, record)
