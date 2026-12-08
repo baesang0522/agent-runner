@@ -283,6 +283,58 @@ class ReworkTests(unittest.TestCase):
         for entry in repository.REWORK_CACHE_ENTRIES:
             self.assertIn(entry, text)
 
+    def run_prompt_base_update(self, task):
+        text = prompts.prompt(task, self.path)
+        self.assertIn('```sh\n', text, '재작업 지시문에 실행할 기준 갱신 명령이 필요하다.')
+        script = text.split('```sh\n', 1)[1].split('```', 1)[0]
+        return subprocess.run(['sh', '-c', script], cwd=self.path, text=True, capture_output=True,
+                              env=dict(os.environ, GIT_TRACE='1', GIT_MERGE_AUTOEDIT='no'))
+
+    def test_review_and_checkpoint_skip_merge_when_head_contains_base(self):
+        self.make_repo()
+        self.behind = 0
+        self.pr['base']['sha'] = self.state['coder']['base']
+        self.add_feedback()
+        _, task = self.candidate()[0]
+        def assert_skipped(task):
+            result = self.run_prompt_base_update(task)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"git merge-base --is-ancestor {task['base']} HEAD", result.stderr)
+            self.assertNotIn('built-in: git merge ', result.stderr)
+
+        assert_skipped(task)
+        self.git('commit', '--allow-empty', '-qm', 'review fix', cwd=self.path)
+        checkpoint = dict(head=self.git('rev-parse', 'HEAD', cwd=self.path), base=task['base'])
+        assert_skipped(dict(task, checkpoint=checkpoint, base=task['head']))
+
+    def test_retry_merges_only_the_refreshed_missing_base(self):
+        self.make_repo()
+        self.pr['base']['sha'] = self.state['coder']['base']
+        self.behind = 0
+        self.add_feedback()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='blocked')
+        storage.save(self.root / 'state.json', self.state)
+        self.advance_base('retry.txt')
+        with self.mocked_github(), self.local_transport():
+            worker.retry(self.root, key)
+            retry = storage.load_state(self.root)[key]
+            repository.prepare(self.root, retry)
+        result = self.run_prompt_base_update(retry)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"git merge --no-overwrite-ignore {self.pr['base']['sha']}", result.stderr)
+        self.git('merge-base', '--is-ancestor', self.pr['base']['sha'], 'HEAD', cwd=self.path)
+
+    def test_ancestor_error_and_merge_conflict_propagate_from_prompt(self):
+        self.make_repo(conflict=True)
+        _, task = self.candidate()[0]
+        result = self.run_prompt_base_update(dict(task, base='f' * 40))
+        self.assertGreater(result.returncode, 1)
+        self.assertNotIn('built-in: git merge ', result.stderr)
+        result = self.run_prompt_base_update(task)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('CONFLICT', result.stdout)
+
     def run_worker(self, execute, queue_id=None):
         with self.mocked_github(), patch.object(repository, 'prerequisites'), \
                 patch.object(system, 'on_ac_power', return_value=True), \
