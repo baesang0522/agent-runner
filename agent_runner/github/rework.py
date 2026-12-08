@@ -90,7 +90,8 @@ def check_transaction(root, key, task, *, files=True):
         return repository.check_rework_tree(root, task, tx['commit'])
     if tx['phase'] != 'edit':
         raise failures.Blocked('operation', 'Git 변경 경계에서 중단됐다. Worktree와 기록을 수동 확인해야 한다.')
-    path, git_dir = repository.rework_location(root, task, tx['start'], merging=tx['merging'])
+    path, git_dir = repository.rework_location(root, task, tx.get('edit_head', tx['start']),
+                                              merging=tx['merging'])
     if tx['merging']:
         marker = git_dir / 'MERGE_HEAD'
         if (marker.read_text().splitlines() != [tx['base']]
@@ -116,14 +117,24 @@ def begin(root, key, task, path):
     if ancestor.returncode not in (0, 1):
         raise failures.Blocked('operation', os.fsdecode(ancestor.stderr))
     merging = ancestor.returncode == 1
+    edit_head = tx['start']
     if merging:
+        # Git's non-fast-forward path can overwrite ignored files despite --no-overwrite-ignore.
+        caches = [row[3:-1] for row in entries(path, 'status', '--porcelain=v1', '--ignored=matching')
+                  if row in repository.REWORK_CACHE_ENTRIES]
+        if caches and entries(path, 'ls-tree', '--name-only', tx['base'], '--', *caches):
+            raise failures.Blocked('operation', '기준 커밋이 기존 무시된 캐시 경로와 겹친다.')
         with sandboxed_hooks(root, path) as hooks:
-            result = git(path, 'merge', '-s', 'ort', '--no-ff', '--no-commit', '--no-autostash',
+            result = git(path, 'merge', '-s', 'ort', '--no-commit', '--no-autostash',
                          '--no-overwrite-ignore', '--no-gpg-sign', tx['base'],
                          hooks=hooks, env=task_env(root, task), check=False)
         if result.returncode and (result.returncode != 1 or not git(path, 'ls-files', '-u').stdout):
             raise failures.Blocked('operation', os.fsdecode(result.stderr) or '기준 커밋 병합 실패')
-    _, git_dir = repository.rework_location(root, task, tx['start'], merging=merging)
+        edit_head = git(path, 'rev-parse', 'HEAD').stdout.decode().strip()
+        merging = edit_head == tx['start']
+        if not merging and (result.returncode or edit_head != tx['base']):
+            raise failures.Blocked('sha', 'fast-forward 결과가 지정한 기준 SHA와 다르다.')
+    _, git_dir = repository.rework_location(root, task, edit_head, merging=merging)
     if merging:
         marker = git_dir / 'MERGE_HEAD'
         if marker.read_text().splitlines() != [tx['base']]:
@@ -143,7 +154,7 @@ def begin(root, key, task, path):
             raise failures.Blocked('requirements', f'텍스트 내용 병합으로 확인할 수 없는 충돌: {name!r}')
     if working_paths(path) != stages.keys():
         raise failures.Blocked('operation', '병합 결과에 출처 불명 파일이 있다.')
-    tx.update(phase='edit', index=index_hash(path), files=file_state(path, stages))
+    tx.update(phase='edit', edit_head=edit_head, index=index_hash(path), files=file_state(path, stages))
     storage.save_task(root, key, task)
 
 
@@ -160,6 +171,7 @@ def remember_progress(root, key, task):
 def commit(root, key, task, changes):
     tx = task['transaction']
     path = check_transaction(root, key, task, files=False)
+    edit_head = tx.get('edit_head', tx['start'])
     selection.rework_pr(task, refresh_base=True)
     names = working_paths(path)
     if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
@@ -195,12 +207,12 @@ def commit(root, key, task, changes):
             if tx['merging'] and not tx['conflicts']:
                 git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
             parents = git(path, 'show', '-s', '--format=%P', 'HEAD').stdout.decode().split()
-            if parents != [tx['start'], *([tx['base']] if tx['merging'] else [])]:
+            if parents != [edit_head, *([tx['base']] if tx['merging'] else [])]:
                 raise failures.Blocked('sha', '완성된 커밋의 부모가 다르다.')
     if git(path, 'rev-parse', 'HEAD^{tree}').stdout.strip() != tree:
         raise failures.Blocked('sha', 'stage한 내용과 커밋이 다르다.')
     head = git(path, 'rev-parse', 'HEAD').stdout.decode().strip()
-    if head != tx['start'] and head in existing:
+    if head != edit_head and head in existing:
         raise failures.Blocked('sha', '실행 전에 존재한 커밋을 새 커밋으로 채택할 수 없다.')
     repository.check_rework_tree(root, task, head)
     tx.update(phase='verify', commit=head)

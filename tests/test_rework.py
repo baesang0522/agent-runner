@@ -607,7 +607,7 @@ class ReworkTests(unittest.TestCase):
                                 capture_output=True, check=check, env=dict(os.environ, **getattr(self, 'git_env', {})))
         return result.stdout.strip() if check else result
 
-    def make_repo(self, conflict=False):
+    def make_repo(self, conflict=False, *, defer_base=False):
         self.repo = self.root / 'repository'
         self.repo.mkdir()
         self.remote = self.root / 'remote.git'
@@ -629,7 +629,8 @@ class ReworkTests(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-qm', 'PR A merged first')
         base = self.git('rev-parse', 'HEAD')
-        self.git('push', str(self.remote), 'release', self.pr['head']['ref'])
+        release = f'{initial}:refs/heads/release' if defer_base else 'release'
+        self.git('push', str(self.remote), release, self.pr['head']['ref'])
         self.git('fetch', str(self.remote), 'release:refs/remotes/origin/release')
         self.pr['head']['sha'], self.pr['base']['sha'] = head, base
         self.pr['mergeable'] = not conflict
@@ -905,10 +906,32 @@ class ReworkTests(unittest.TestCase):
         self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=self.path), before)
         self.assertEqual(self.pr['head']['sha'], before)
 
-    def check_update_and_review(self, conflict):
-        self.make_repo(conflict)
+    def check_update_and_review(self, conflict, *, base_moves_during_review=False):
+        self.make_repo(conflict, defer_base=base_moves_during_review)
         context.PROJECT['auto_merge'] = False
+        if base_moves_during_review:
+            new_base = self.pr['base']['sha']
+            self.pr['base']['sha'] = self.state['coder']['base']
+            self.behind = 0
+            old_key, old_review = self.candidate()[0]
+            self.assertEqual(old_review['role'], 'reviewer')
+            storage.save(self.root / 'state.json', self.state)
+
+            def finish_stale_review(*args, **kwargs):
+                self.git('push', str(self.remote), 'release')
+                self.live_base = new_base
+                self.behind = 1
+                return dict(outcome='done', verdict='clear', report='passed on old base',
+                            coverage='preserved', coverage_evidence='old evidence'), 'old-review'
+
+            with self.local_transport():
+                self.run_worker(finish_stale_review)
+            self.assertEqual(self.state[old_key]['status'], 'blocked')
+            self.assertIn('최신 결과', self.state[old_key]['error'])
+            self.assertFalse(self.state[old_key].get('review_verified'))
         key, task = self.candidate()[0]
+        if base_moves_during_review:
+            self.assertEqual((task['rework_reason'], task['base']), ('behind', new_base))
         storage.save(self.root / 'state.json', self.state)
         executed = []
 
@@ -936,9 +959,11 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(self.state[key]['status'], 'done', self.state[key])
             self.assertEqual(self.state['coder']['superseded_by'], key)
             self.assertEqual(self.state[key]['previous_head'], task['head'])
+            self.pr['base']['sha'] = task['base']
             self.run_worker(execute)
         self.assertEqual(executed, ['coder'] * (2 if conflict else 1) + ['reviewer'])
-        review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
+        review = next(r for r in self.state.values()
+                      if r.get('role') == 'reviewer' and r['head'] == self.pr['head']['sha'])
         self.assertTrue(review['review_verified'])
         self.assertEqual((review['head'], review['base']), (self.pr['head']['sha'], task['base']))
         self.assertNotEqual(review['head'], task['head'])
@@ -1020,7 +1045,52 @@ class ReworkTests(unittest.TestCase):
             worker.retry(self.root, list(self.state)[-1])
 
     def test_clean_base_update_then_fresh_detached_review_in_temporary_git(self):
-        self.check_update_and_review(conflict=False)
+        self.check_update_and_review(conflict=False, base_moves_during_review=True)
+
+    def test_ff_only_rejects_diverged_base_without_touching_worktree(self):
+        self.make_repo()
+        self.git('config', 'merge.ff', 'only')
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github(), self.assertRaises(failures.Blocked):
+            rework.begin(self.root, key, task, self.path)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+        self.assertEqual(self.git('status', '--porcelain', cwd=self.path), '')
+
+    def make_fast_forward_repo(self):
+        self.make_repo()
+        self.git('merge', '--no-edit', self.pr['head']['sha'])
+        self.git('push', str(self.remote), 'release')
+        self.git('fetch', str(self.remote), 'release:refs/remotes/origin/release')
+        self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
+
+    def test_ff_only_verifies_exact_base_without_creating_merge_commit(self):
+        self.make_fast_forward_repo()
+        self.git('config', 'merge.ff', 'only')
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(lambda root, key, task, path, state, **kw: self.verified(path))
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
+        self.assertEqual(self.state[key]['head'], task['base'])
+        self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), task['base'])
+
+    def test_base_cannot_overwrite_ignored_cache_contents(self):
+        self.make_fast_forward_repo()
+        self.git('config', 'merge.ff', 'false')
+        for root, contents in ((self.repo, 'incoming\n'), (self.path, 'local\n')):
+            (root / '.ruff_cache').mkdir()
+            (root / '.ruff_cache' / 'saved').write_text(contents)
+        self.git('add', '-f', '.ruff_cache/saved')
+        self.git('commit', '-qm', 'base tracks a cache path')
+        self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
+        (self.repo / '.git' / 'info' / 'exclude').write_text('/.ruff_cache/\n')
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github(), self.assertRaises(failures.Blocked):
+            rework.begin(self.root, key, task, self.path)
+        self.assertEqual((self.path / '.ruff_cache' / 'saved').read_text(), 'local\n')
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
 
     def test_conflict_resolution_then_fresh_detached_review_in_temporary_git(self):
         self.check_update_and_review(conflict=True)
