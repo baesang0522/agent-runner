@@ -244,6 +244,22 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(results, [0])
 
+    def test_scheduler_records_orphan_once_without_launching_another_project_worker(self):
+        root = self.root / 'a'
+        storage.save(root / 'state.json', {'orphan': self.task(status='running', codex_pid=os.getpid())})
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
+                patch.object(selection, 'candidates', side_effect=lambda *a, **kw:
+                             [('waiting', self.task(2))] if context.REPO == 'example/a' else []), \
+                patch.object(scheduler.subprocess, 'Popen') as start:
+            for _ in range(2):
+                self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
+        start.assert_not_called()
+        self.assertEqual(storage.load_state(root)['orphan']['reason'], 'active_process')
+        self.assertEqual(len(json.loads((root / 'notifications.json').read_text())), 1)
+        waiting = next(e for e in queue.read(self.common)['entries'] if e['key'] == 'waiting')
+        self.assertEqual(waiting['status'], 'pending')
+
     def test_retry_is_appended_and_crash_before_queue_save_recovers_from_state(self):
         state = {'old': self.task(status='blocked', report='preserved', merge_commit='merge')}
         storage.save(self.root / 'a' / 'state.json', state)
@@ -442,15 +458,20 @@ class QueueTests(unittest.TestCase):
         coder_child.terminate.assert_not_called()
 
     def test_scheduler_refills_each_project_without_waiting_for_other_projects(self):
+        for name in ('c', 'd', 'e'):
+            root = self.root / name
+            root.mkdir()
+            self.data['projects'][name] = dict(self.data['projects']['a'], repo=f'example/{name}', state_dir=str(root))
         found = {'a': [('slow', self.task(1)), ('same-project', self.task(2))],
-                 'b': [('empty', self.task(1)), ('replacement', self.task(2))]}
+                 'b': [('empty', self.task(1)), ('replacement', self.task(2, at='2026-12-01T00:00:01Z'))],
+                 'c': [('third', self.task())], 'd': [('fourth', self.task())], 'e': [('fifth', self.task())]}
         ticks, starts = [0], []
         class Child:
             def __init__(child, key):
                 child.key = key
                 child.pid = os.getpid()
             def poll(child):
-                return 0 if ticks[0] >= {'empty': 1, 'replacement': 2}.get(child.key, 4) else None
+                return 0 if ticks[0] >= {'empty': 1, 'fifth': 2, 'replacement': 3}.get(child.key, 4) else None
             def wait(child, **kwargs):
                 self.assertIsNotNone(child.poll())
                 return 0
@@ -465,7 +486,8 @@ class QueueTests(unittest.TestCase):
                 patch.object(scheduler.time, 'monotonic', side_effect=lambda: ticks[0]), \
                 patch.object(scheduler.time, 'sleep', side_effect=lambda _: ticks.__setitem__(0, ticks[0] + 1)):
             self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
-        self.assertEqual(starts, [('slow', 0), ('empty', 0), ('replacement', 1), ('same-project', 4)])
+        self.assertEqual(starts, [('slow', 0), ('empty', 0), ('third', 0), ('fourth', 0),
+                                  ('fifth', 1), ('replacement', 2), ('same-project', 4)])
         self.assertEqual(scan.call_count, 1)
 
     def test_scheduler_retries_skipped_lock_when_running_owner_finishes(self):

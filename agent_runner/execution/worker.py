@@ -117,6 +117,16 @@ def execute_verified(root, key, state, slot):
         record.update(verification.verify_result(record, path))
 
 
+def record_interruption(root, key, record):
+    alive = system.pid_alive(record.get('codex_pid'))
+    record['reason'] = 'active_process' if alive else 'interrupted'
+    if not alive:
+        record.update(status='blocked', finished_at=storage.stamp())
+        timings.interrupt_timing(root, record)
+    mail.notice(root, key, record)
+    return alive
+
+
 def once(root, queue_id=None):
     with storage.worker_slot(root) as slot, ExitStack() as task_scope:
         with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
@@ -139,13 +149,7 @@ def once(root, queue_id=None):
                         busy = True
                         continue
                     interrupted = True
-                    alive = system.pid_alive(record.get('codex_pid'))
-                    record.update(reason='active_process' if alive else 'interrupted')
-                    if not alive:
-                        record.update(status='blocked', finished_at=storage.stamp())
-                        timings.interrupt_timing(root, record)
-                    active |= alive
-                    mail.notice(root, key, record)
+                    active |= record_interruption(root, key, record)
                 elif record.get('status') == 'blocked':
                     mail.notice(root, key, record)
             if state:

@@ -6,6 +6,7 @@ import sys
 import time
 
 from agent_runner import paths
+from agent_runner.execution import worker
 from agent_runner.github import external, repository, selection
 from agent_runner.notifications import mail
 from agent_runner.projects import configuration
@@ -28,6 +29,9 @@ def scan(data, names=None):
                 try:
                     repository.prerequisites()
                     state = storage.load_state(root)
+                    for key, record in state.items():
+                        if record.get('status') == 'running' and not system.pid_alive(record.get('worker_pid')):
+                            worker.record_interruption(root, key, record)
                     project_repo = data['projects'][name]['repo'].lower()
                     queued = [entry for entry in blocked_entries if entry['project'] == name
                               and entry['repo'].lower() == project_repo and entry['key'] not in state]
