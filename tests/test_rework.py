@@ -465,6 +465,27 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
         self.assertTrue(self.git('ls-files', '-u', cwd=self.path))
 
+    def test_binary_from_base_is_blocked_even_if_ours_looks_like_conflict_markers(self):
+        self.make_repo(conflict=True)
+        ours = '<<<<<<< fixture\nexample\n=======\nexample\n>>>>>>> fixture\n'
+        (self.path / 'shared.txt').write_text(ours)
+        self.git('commit', '-qam', 'document what a conflict looks like', cwd=self.path)
+        self.git('push', str(self.remote), self.pr['head']['ref'], cwd=self.path)
+        self.pr['head']['sha'] = self.git('rev-parse', 'HEAD', cwd=self.path)
+        self.state['coder']['head'] = self.pr['head']['sha']
+        (self.repo / 'shared.txt').write_bytes(b'binary\x00base')
+        self.git('commit', '-qam', 'base adds binary contents')
+        self.git('push', str(self.remote), 'release')
+        self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(lambda *a, **k: self.fail('binary conflict passed to Coder'))
+        self.assertEqual(self.state[key]['reason'], 'requirements')
+        self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=self.path), task['base'])
+        self.assertEqual((self.path / 'shared.txt').read_text(), ours)
+        self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), task['head'])
+
     def test_failed_native_post_commit_hook_keeps_local_commit_without_checkpoint(self):
         self.make_repo()
         hook = self.repo / '.git/hooks/post-commit'
@@ -845,11 +866,14 @@ class ReworkTests(unittest.TestCase):
         key = self.start_third_rework()
         self.git('update-ref', '-d', 'refs/remotes/origin/release')
         hook_runs = {}
+        fetch_hook = self.root / 'fetch-hook-ran'
         for name in ('pre-push', 'reference-transaction'):
             marker = self.root / (name + '-runs')
             hook = self.repo / '.git/hooks' / name
+            watch_fetch = (f'if grep -q " refs/remotes/origin/release$"; then touch "{fetch_hook}"; fi\n'
+                           if name == 'reference-transaction' else '')
             hook.write_text(f'#!/bin/sh\n[ "$(git rev-parse --path-format=absolute --git-path hooks)" = '
-                            f'"{hook.parent}" ] || exit 1\nprintf x >> "{marker}"\n')
+                            f'"{hook.parent}" ] || exit 1\n{watch_fetch}printf x >> "{marker}"\n')
             hook.chmod(0o755)
             hook_runs[name] = marker
         expected = {}
@@ -858,6 +882,10 @@ class ReworkTests(unittest.TestCase):
             self.assertFalse(hook_runs['pre-push'].exists())
             self.assertTrue(hook_runs['reference-transaction'].exists())
             result = self.merge_and_test(*args, **kwargs)
+            _, _, task, path, _ = args
+            head = task['transaction']['commit']
+            self.assertIn(f'git push --dry-run --no-follow-tags origin {head}:refs/heads/{self.pr["head"]["ref"]}',
+                          prompts.prompt(task, path))
             self.git('push', '--dry-run', str(self.remote),
                      f"HEAD:refs/heads/{self.pr['head']['ref']}", cwd=self.path)
             expected.update({name: marker.read_text() for name, marker in hook_runs.items()})
@@ -871,6 +899,7 @@ class ReworkTests(unittest.TestCase):
         with self.local_transport(), patch.object(rework.shutil, 'which', return_value=str(sandbox)):
             self.run_worker(execute, self.queue_id)
         self.assertEqual(self.state[key]['status'], 'done', self.state[key])
+        self.assertFalse(fetch_hook.exists())
         self.assertEqual({name: marker.read_text() for name, marker in hook_runs.items()}, expected)
         branch = self.pr['head']['ref']
         self.assertEqual(self.git('rev-parse', f'origin/{branch}'), self.pr['head']['sha'])
@@ -1057,6 +1086,16 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
         self.assertEqual(self.git('status', '--porcelain', cwd=self.path), '')
 
+    def test_unsupported_project_merge_strategy_stops_before_writing_files(self):
+        self.make_repo()
+        self.git('config', 'pull.twohead', 'ours')
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github(), self.assertRaisesRegex(failures.Blocked, '병합 전략'):
+            rework.begin(self.root, key, task, self.path)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+        self.assertEqual(self.git('status', '--porcelain', cwd=self.path), '')
+
     def make_fast_forward_repo(self):
         self.make_repo()
         self.git('merge', '--no-edit', self.pr['head']['sha'])
@@ -1076,12 +1115,18 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), task['base'])
 
     def test_base_cannot_overwrite_ignored_cache_contents(self):
+        self.check_ignored_cache_is_preserved('.ruff_cache')
+
+    def test_base_cannot_overwrite_ignored_cache_using_different_case(self):
+        self.check_ignored_cache_is_preserved('.RUFF_CACHE')
+
+    def check_ignored_cache_is_preserved(self, incoming):
         self.make_fast_forward_repo()
         self.git('config', 'merge.ff', 'false')
-        for root, contents in ((self.repo, 'incoming\n'), (self.path, 'local\n')):
-            (root / '.ruff_cache').mkdir()
-            (root / '.ruff_cache' / 'saved').write_text(contents)
-        self.git('add', '-f', '.ruff_cache/saved')
+        for path, contents in ((self.repo / incoming, 'incoming\n'), (self.path / '.ruff_cache', 'local\n')):
+            path.mkdir()
+            (path / 'saved').write_text(contents)
+        self.git('add', '-f', f'{incoming}/saved')
         self.git('commit', '-qm', 'base tracks a cache path')
         self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
         (self.repo / '.git' / 'info' / 'exclude').write_text('/.ruff_cache/\n')

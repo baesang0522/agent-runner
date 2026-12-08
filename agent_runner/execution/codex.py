@@ -1,9 +1,11 @@
 """격리된 Codex 프로세스 실행과 종료·시간 제한 처리."""
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
+import tempfile
 import time
 
 from agent_runner.execution import prompts
@@ -35,12 +37,20 @@ def task_env(root, task):
     return env
 
 
-def codex_command(path, output, schema, model='', *, rework_dirs=()):
+@contextmanager
+def rework_environment(root, task):
+    with tempfile.TemporaryDirectory(prefix='agent-runner-rework-') as scratch:
+        env = task_env(root, task)
+        env.update(UV_PROJECT_ENVIRONMENT=str(Path(scratch) / 'uv-env'),
+                   UV_CACHE_DIR=str(Path(scratch) / 'uv-cache'),
+                   RUFF_CACHE_DIR=str(Path(scratch) / 'ruff-cache'))
+        yield env
+
+
+def codex_command(path, output, schema, model='', *, rework=False):
     permissions = ['--approve-for-me']
-    if rework_dirs:
+    if rework:
         permissions = ['--sandbox', 'workspace-write', '-c', 'approval_policy="never"']
-        for directory in rework_dirs:
-            permissions.extend(['--add-dir', str(directory)])
     return ['codex', 'exec', *permissions,
             *AUTH_OPTIONS, *(['--model', model] if model else []),
             '-c', 'sandbox_workspace_write.network_access=true',
@@ -80,7 +90,8 @@ def execute(root, key, task, path, state, slot=None):
         result_schema = prompts.EDIT_SCHEMA if task.get('rework_phase') == 'edit' else prompts.REWORK_SCHEMA
     storage.save(schema, result_schema)
     (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
-    env = task_env(root, task)
+    rework = task.get('rework', False)
+    environment = rework_environment(root, task) if rework else nullcontext(task_env(root, task))
     if not system.on_ac_power():
         raise RuntimeError('작업 시작 전 전원 연결이 해제됐다.')
     config = settings.read(context.MAIL_ROOT or root)
@@ -89,18 +100,10 @@ def execute(root, key, task, path, state, slot=None):
     requested = model or 'Codex 기본 설정 사용'
     timeout = context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
     started = time.monotonic()
-    with (folder / 'execution.log').open('w') as log:
+    with environment as env, (folder / 'execution.log').open('w') as log:
         print(f'{role} 요청 모델: {requested}', file=log, flush=True)
         state[key].update(requested_model=model, report_dir=str(folder))
-        rework_dirs = []
-        if task.get('rework'):
-            for name in ('UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR'):
-                directory = Path(env[name])
-                if directory.resolve() != root.resolve() / directory.relative_to(root):
-                    raise failures.Blocked('permission', '작업별 환경 경로가 지정한 위치와 다르다.')
-                directory.mkdir(parents=True, exist_ok=True)
-                rework_dirs.append(directory)
-        command = codex_command(path, output, schema, model, rework_dirs=rework_dirs)
+        command = codex_command(path, output, schema, model, rework=rework)
         process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                    stdout=log, stderr=log, text=True, env=env, start_new_session=True,
                                    pass_fds=(slot[1],) if slot else ())

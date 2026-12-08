@@ -9,18 +9,18 @@ import shutil
 import subprocess
 import tempfile
 
-from agent_runner.execution.codex import task_env
+from agent_runner.execution.codex import rework_environment
 from agent_runner.github import repository, selection
 from agent_runner.github.repository import entries, local_git as git
 from agent_runner.runtime import errors as failures, state as storage
 
 
 @contextmanager
-def sandboxed_hooks(root, path):
+def sandboxed_hooks(root, path, task):
     # Ask Git for the effective project hook directory before overriding it for host writes.
     directory = Path(subprocess.check_output(
         ['git', 'rev-parse', '--path-format=absolute', '--git-path', 'hooks'], cwd=path, text=True).strip())
-    with tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
+    with rework_environment(root, task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
         proxy = Path(tmp)
         failed = proxy / 'failed'
         executable = shutil.which('codex')
@@ -37,7 +37,7 @@ def sandboxed_hooks(root, path):
                               f'{command} "$@" || {{ echo {name} > {shlex.quote(str(failed))}; exit 1; }}\n')
             script.chmod(0o700)
         try:
-            yield proxy
+            yield proxy, env
         finally:
             if failed.exists():
                 raise failures.Blocked('tests', f'격리된 Git 훅 실패: {failed.read_text().strip()}')
@@ -119,15 +119,19 @@ def begin(root, key, task, path):
     merging = ancestor.returncode == 1
     edit_head = tx['start']
     if merging:
+        strategy = git(path, 'config', '--get', 'pull.twohead', check=False)
+        if strategy.returncode not in (0, 1) or (strategy.returncode == 0 and strategy.stdout.strip() != b'ort'):
+            raise failures.Blocked('requirements', 'ort 이외의 프로젝트 병합 전략은 수동 확인이 필요하다.')
         # Git's non-fast-forward path can overwrite ignored files despite --no-overwrite-ignore.
-        caches = [row[3:-1] for row in entries(path, 'status', '--porcelain=v1', '--ignored=matching')
-                  if row in repository.REWORK_CACHE_ENTRIES]
-        if caches and entries(path, 'ls-tree', '--name-only', tx['base'], '--', *caches):
+        caches = {row[3:-1].casefold() for row in entries(path, 'status', '--porcelain=v1', '--ignored=matching')
+                  if row in repository.REWORK_CACHE_ENTRIES}
+        if caches and not caches.isdisjoint(
+                name.casefold() for name in entries(path, 'ls-tree', '--name-only', tx['base'])):
             raise failures.Blocked('operation', '기준 커밋이 기존 무시된 캐시 경로와 겹친다.')
-        with sandboxed_hooks(root, path) as hooks:
+        with sandboxed_hooks(root, path, task) as (hooks, env):
             result = git(path, 'merge', '-s', 'ort', '--no-commit', '--no-autostash',
                          '--no-overwrite-ignore', '--no-gpg-sign', tx['base'],
-                         hooks=hooks, env=task_env(root, task), check=False)
+                         hooks=hooks, env=env, check=False)
         if result.returncode and (result.returncode != 1 or not git(path, 'ls-files', '-u').stdout):
             raise failures.Blocked('operation', os.fsdecode(result.stderr) or '기준 커밋 병합 실패')
         edit_head = git(path, 'rev-parse', 'HEAD').stdout.decode().strip()
@@ -143,12 +147,14 @@ def begin(root, key, task, path):
     stages = {}
     for entry in entries(path, 'ls-files', '-u'):
         meta, name = entry.split('\t', 1)
-        mode, _, stage = meta.split()
-        stages.setdefault(name, []).append((mode, stage))
+        mode, blob, stage = meta.split()
+        stages.setdefault(name, []).append((mode, blob, stage))
     tx.update(conflicts=sorted(stages), merging=merging)
-    for name, modes in stages.items():
-        if ({stage for _, stage in modes} not in ({'1', '2', '3'}, {'2', '3'})
-                or any(m not in ('100644', '100755') for m, _ in modes)
+    for name, blobs in stages.items():
+        if ({stage for _, _, stage in blobs} not in ({'1', '2', '3'}, {'2', '3'})
+                or any(mode not in ('100644', '100755') for mode, _, _ in blobs)
+                or git(path, 'check-attr', '-z', 'merge', '--', name).stdout.split(b'\0')[2] in (b'unset', b'binary')
+                or any(b'\0' in git(path, 'cat-file', 'blob', blob).stdout for _, blob, _ in blobs)
                 or (path / name).is_symlink() or not (path / name).is_file()
                 or b'\0' in (data := (path / name).read_bytes()) or not re.search(rb'^<{7,} ', data, re.M)):
             raise failures.Blocked('requirements', f'텍스트 내용 병합으로 확인할 수 없는 충돌: {name!r}')
@@ -190,9 +196,8 @@ def commit(root, key, task, changes):
     check_transaction(root, key, task, files=False)
     tx.update(phase='committing', changes=manifest)
     storage.save_task(root, key, task)
-    env = task_env(root, task)
-    env['GIT_REFLOG_ACTION'] = tx['run_id']
-    with sandboxed_hooks(root, path) as hooks:
+    with sandboxed_hooks(root, path, task) as (hooks, env):
+        env['GIT_REFLOG_ACTION'] = tx['run_id']
         if names:
             git(path, 'add', '-A', '--', *sorted(names), hooks=hooks, env=env)
         if (working_paths(path) or git(path, 'ls-files', '-u').stdout
