@@ -29,7 +29,7 @@ def scan(data, names=None):
                 try:
                     state = storage.load_state(root)
                     interrupted = [(key, record) for key, record in state.items()
-                                   if record.get('status') == 'running' and not system.pid_alive(record.get('worker_pid'))]
+                                   if record.get('status') == 'running' and not worker.worker_active(root, record, state)]
                     for key, record in interrupted:
                         worker.record_interruption(root, key, record)
                     if interrupted:

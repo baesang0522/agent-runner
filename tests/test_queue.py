@@ -264,7 +264,7 @@ class QueueTests(unittest.TestCase):
         root = self.root / 'a'
         storage.save(root / 'state.json', {
             'orphan': self.task(status='running', codex_pid=os.getpid()),
-            'stopped': self.task(2, status='running'),
+            'stopped': self.task(2, status='running', worker_pid=os.getpid()),
         })
         with patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
                 patch.object(selection, 'candidates', side_effect=failures.GitHubConnectionError('offline')):

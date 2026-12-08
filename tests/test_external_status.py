@@ -148,7 +148,8 @@ class ExternalStatusTests(unittest.TestCase):
                    'running': dict(role='coder', number=3, status='running', worker_pid=os.getpid())}
         storage.save(self.state, records)
         self.api.return_value = self.response('pulls', 1, merged=True)
-        result = self.scan()
+        with storage.locked(self.state.parent / 'tasks' / 'issue-3'):
+            result = self.scan()
         self.assertEqual({j['status'] for j in result['tasks']}, {'blocked', 'running', 'retry_pending'})
         self.assertEqual({j['status'] for j in result['queue']}, {'blocked', 'running', 'pending'})
         cleanup = next(t for t in result['tasks'] if t['number'] == 1)

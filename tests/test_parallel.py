@@ -251,6 +251,7 @@ class ParallelTests(unittest.TestCase):
             self.started('run', project)
             running.append(child)
         self.assertTrue(all(child.poll() is None for child in running))
+        self.assertEqual([storage.load_state(p)['run']['status'] for p in projects[:4]], ['running'] * 4)
         fifth_id = entries[projects[4].name]
         for identifier in (fifth_id, None):
             blocked = self.start(projects[4], identifier)
@@ -262,6 +263,7 @@ class ParallelTests(unittest.TestCase):
         fifth = self.start(projects[4], fifth_id)
         self.started('run', projects[4])
         self.assertTrue(all(child.poll() is None for child in running[1:]))
+        self.assertEqual([storage.load_state(p)['run']['status'] for p in projects[1:]], ['running'] * 4)
         self.finish('run', fifth, projects[4])
         for project, child in zip(projects[1:4], running[1:]):
             self.finish('run', child, project)
@@ -313,13 +315,24 @@ class ParallelTests(unittest.TestCase):
 
     def test_orphan_coder_keeps_other_jobs_in_its_project_pending(self):
         data, entries = self.queued_jobs()
-        state = {'orphan': dict(role='coder', number=99, status='running', codex_pid=os.getpid())}
+        state = {'orphan': dict(role='coder', number=99, status='running',
+                               worker_pid=os.getpid(), codex_pid=os.getpid())}
         storage.save(self.project / 'state.json', state)
         child = self.start(queue_id=entries[0]['id'])
         self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
         self.assertEqual(set(storage.load_state(self.project)), {'orphan'})
+        self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
         waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
         self.assertEqual(waiting['status'], 'pending')
+
+    def test_reused_worker_pid_without_task_lock_does_not_block_project(self):
+        _, entries = self.queued_jobs()
+        state = {'stale': dict(role='coder', number=99, status='running', worker_pid=os.getpid())}
+        storage.save(self.project / 'state.json', state)
+        child = self.start(queue_id=entries[0]['id'])
+        self.started('1')
+        self.assertEqual(storage.load_state(self.project)['stale']['reason'], 'interrupted')
+        self.finish('1', child)
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()

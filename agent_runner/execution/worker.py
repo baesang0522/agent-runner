@@ -117,7 +117,24 @@ def execute_verified(root, key, state, slot):
         record.update(verification.verify_result(record, path))
 
 
+def worker_active(root, record, state):
+    if (record.get('role') not in ('coder', 'reviewer') or not record.get('number')
+            or not system.pid_alive(record.get('worker_pid'))):
+        return False
+    for resource in storage.task_resources(record, state):
+        path = root / 'tasks' / resource
+        if not (path / 'runner.lock').is_file():
+            continue
+        try:
+            with storage.locked(path):
+                pass
+        except BlockingIOError:
+            return True
+    return False
+
+
 def record_interruption(root, key, record):
+    record.pop('worker_pid', None)
     alive = system.pid_alive(record.get('codex_pid'))
     record['reason'] = 'active_process' if alive else 'interrupted'
     if not alive:
@@ -145,7 +162,7 @@ def once(root, queue_id=None):
             busy = active = interrupted = False
             for key, record in state.items():
                 if record.get('status') == 'running':
-                    if record.get('worker_pid') and system.pid_alive(record['worker_pid']):
+                    if worker_active(root, record, state):
                         busy = True
                         continue
                     interrupted = True
