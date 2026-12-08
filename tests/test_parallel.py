@@ -237,19 +237,29 @@ class ParallelTests(unittest.TestCase):
     def test_four_workers_run_and_fifth_waits_until_slot_is_released(self):
         self.assertEqual(storage.MAX_PARALLEL_TASKS, 4)
         projects = [self.root / f'project-{n}' for n in range(5)]
+        data = {'mail_root': str(self.common), 'projects': {
+            p.name: dict(context.PROJECT, repo=f'example/{p.name}', state_dir=str(p)) for p in projects}}
+        discovered = {}
         running = []
         for number, project in enumerate(projects):
-            self.jobs({'run': dict(role='coder', number=number + 1)}, project)
+            jobs = {'run': dict(role='coder', number=number + 1, grant=1, authorized_at='2026-12-01T00:00:00Z')}
+            self.jobs(jobs, project)
+            discovered[project.name] = list(jobs.items())
+        entries = {e['project']: e['id'] for e in queue.synchronize(data, discovered)['entries']}
         for project in projects[:4]:
-            child = self.start(project)
+            child = self.start(project, entries[project.name])
             self.started('run', project)
             running.append(child)
         self.assertTrue(all(child.poll() is None for child in running))
-        blocked = self.start(projects[4])
-        self.assertEqual(blocked.wait(timeout=10), 0, blocked.stderr.read())
+        fifth_id = entries[projects[4].name]
+        for identifier in (fifth_id, None):
+            blocked = self.start(projects[4], identifier)
+            self.assertEqual(blocked.wait(timeout=10), 0, blocked.stderr.read())
         self.assertEqual(storage.load_state(projects[4]), {})
+        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == fifth_id)
+        self.assertEqual(waiting['status'], 'pending')
         self.finish('run', running[0], projects[0])
-        fifth = self.start(projects[4])
+        fifth = self.start(projects[4], fifth_id)
         self.started('run', projects[4])
         self.assertTrue(all(child.poll() is None for child in running[1:]))
         self.finish('run', fifth, projects[4])

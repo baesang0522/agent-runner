@@ -260,6 +260,22 @@ class QueueTests(unittest.TestCase):
         waiting = next(e for e in queue.read(self.common)['entries'] if e['key'] == 'waiting')
         self.assertEqual(waiting['status'], 'pending')
 
+    def test_scheduler_preserves_interruption_state_when_github_scan_fails(self):
+        root = self.root / 'a'
+        storage.save(root / 'state.json', {
+            'orphan': self.task(status='running', codex_pid=os.getpid()),
+            'stopped': self.task(2, status='running'),
+        })
+        with patch.object(repository, 'prerequisites'), patch.object(mail, 'flush_mail'), \
+                patch.object(selection, 'candidates', side_effect=failures.GitHubConnectionError('offline')):
+            scheduler.scan(self.data, names=['a'])
+        state = storage.load_state(root)
+        self.assertEqual((state['orphan']['status'], state['orphan']['reason']), ('running', 'active_process'))
+        self.assertEqual((state['stopped']['status'], state['stopped']['reason']), ('blocked', 'interrupted'))
+        notifications = json.loads((root / 'notifications.json').read_text()).values()
+        for key in ('orphan', 'stopped'):
+            self.assertTrue(any(f'작업: {key}\n' in event['body'] for event in notifications))
+
     def test_retry_is_appended_and_crash_before_queue_save_recovers_from_state(self):
         state = {'old': self.task(status='blocked', report='preserved', merge_commit='merge')}
         storage.save(self.root / 'a' / 'state.json', state)

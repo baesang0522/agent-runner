@@ -27,11 +27,14 @@ def scan(data, names=None):
         try:
             with storage.locked(root):
                 try:
-                    repository.prerequisites()
                     state = storage.load_state(root)
-                    for key, record in state.items():
-                        if record.get('status') == 'running' and not system.pid_alive(record.get('worker_pid')):
-                            worker.record_interruption(root, key, record)
+                    interrupted = [(key, record) for key, record in state.items()
+                                   if record.get('status') == 'running' and not system.pid_alive(record.get('worker_pid'))]
+                    for key, record in interrupted:
+                        worker.record_interruption(root, key, record)
+                    if interrupted:
+                        storage.save(root / 'state.json', state)
+                    repository.prerequisites()
                     project_repo = data['projects'][name]['repo'].lower()
                     queued = [entry for entry in blocked_entries if entry['project'] == name
                               and entry['repo'].lower() == project_repo and entry['key'] not in state]
