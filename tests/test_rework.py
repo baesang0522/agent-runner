@@ -300,7 +300,7 @@ class ReworkTests(unittest.TestCase):
             if task.get('rework_phase') == 'edit':
                 self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), task['base'])
                 self.assertEqual(task['transaction']['conflicts'], ['shared.txt'])
-                (path / 'shared.txt').write_text('PR A merged\ncoder change\n')
+                (path / 'shared.txt').write_text('Heading\n=======\nPR A merged\ncoder change\n')
                 return self.edit_result('shared.txt')
             self.assertEqual(self.git('status', '--porcelain', cwd=path), '')
             self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
@@ -975,6 +975,7 @@ class ReworkTests(unittest.TestCase):
         self.make_repo(conflict, defer_base=base_moves_during_review)
         context.PROJECT['auto_merge'] = False
         if base_moves_during_review:
+            self.git('config', 'status.showUntrackedFiles', 'no')
             new_base = self.pr['base']['sha']
             self.pr['base']['sha'] = self.state['coder']['base']
             self.behind = 0

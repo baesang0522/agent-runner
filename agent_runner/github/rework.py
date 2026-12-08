@@ -122,7 +122,8 @@ def begin(root, key, task, path):
         if strategy.returncode not in (0, 1) or (strategy.returncode == 0 and strategy.stdout.strip() != b'ort'):
             raise failures.Blocked('requirements', 'ort 이외의 프로젝트 병합 전략은 수동 확인이 필요하다.')
         # Git's non-fast-forward path can overwrite ignored files despite --no-overwrite-ignore.
-        caches = {row[3:-1].casefold() for row in entries(path, 'status', '--porcelain=v1', '--ignored=matching')
+        caches = {row[3:-1].casefold() for row in entries(
+                    path, 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching')
                   if row in repository.REWORK_CACHE_ENTRIES}
         if caches and not caches.isdisjoint(
                 name.casefold() for name in entries(path, 'ls-tree', '--name-only', tx['base'])):
@@ -192,7 +193,8 @@ def commit(root, key, task, changes):
     for name in tx['conflicts']:
         if manifest[name] != 'deleted':
             data = (path / name).read_bytes()
-            if b'\0' in data or re.search(rb'^(?:<{7,}|={7,}|>{7,}|\|{7,})(?: |\r?$)', data, re.M):
+            # The separator alone is also a valid Setext heading underline.
+            if b'\0' in data or re.search(rb'^(?:<{7,}|>{7,}|\|{7,})(?: |\r?$)', data, re.M):
                 raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
     existing = repository.existing_commits(path)
     check_transaction(root, key, task, files=False)
