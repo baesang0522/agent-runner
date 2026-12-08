@@ -361,11 +361,17 @@ def retry(root, key):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         updates = {}
         if record.get('transaction'):
-            if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
-                raise failures.Blocked('rework_limit')
+            if record.get('checkpoint'):
+                count = record.get('base_recoveries', 0)
+                if count >= selection.MAX_BASE_RECOVERIES:
+                    raise failures.Blocked('base_limit')
+                updates = dict(base_recoveries=count + 1)
+            else:
+                if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
+                    raise failures.Blocked('rework_limit')
+                updates = dict(rework_attempt=record['rework_attempt'] + 1)
             rework.check_transaction(root, key, record)
             selection.rework_pr(record, refresh_base=True)
-            updates = dict(rework_attempt=record['rework_attempt'] + 1)
         elif record.get('checkpoint'):
             updates = recovery_target(root, record)
         elif record.get('rework'):

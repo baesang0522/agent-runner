@@ -520,7 +520,10 @@ class ReworkTests(unittest.TestCase):
             with self.subTest(failed=failed), self.mocked_github(), patch.object(rework, 'git', side_effect=error):
                 with self.assertRaisesRegex(failures.Blocked, 'fixture git failure'):
                     rework.begin(self.root, key, task, self.path)
-                self.assertNotIn('conflicts', task['transaction'])
+                if failed == 'merge-base':
+                    self.assertNotIn('transaction', task)
+                else:
+                    self.assertNotIn('conflicts', task['transaction'])
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
 
     def test_missing_final_hook_evidence_preserves_committed_head_for_retry(self):
@@ -821,6 +824,13 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(record['previous_head'], self.pr['head']['sha'])
         self.assertIn('<<<<<<<', (self.path / 'coder.txt').read_text())
         self.assertEqual(self.candidate(), [])
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        retry = storage.load_state(self.root)[key]
+        self.assertEqual((retry['rework_attempt'], retry['base_recoveries']), (3, 2))
+        with self.local_transport():
+            self.run_worker(self.merge_and_test, self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'done')
 
     def test_lost_push_response_resumes_without_second_push_or_coder(self):
         key = self.start_third_rework()
@@ -1093,11 +1103,19 @@ class ReworkTests(unittest.TestCase):
         self.make_repo()
         self.git('config', 'pull.twohead', 'ours')
         key, task = self.candidate()[0]
-        task['timing'] = {'run_id': 'test-run'}
-        with self.mocked_github(), self.assertRaisesRegex(failures.Blocked, '병합 전략'):
-            rework.begin(self.root, key, task, self.path)
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(lambda *a, **k: self.fail('unsupported strategy reached Coder'))
+        self.assertIn('병합 전략', self.state[key]['error'])
+        self.assertNotIn('transaction', self.state[key])
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
         self.assertEqual(self.git('status', '--porcelain', cwd=self.path), '')
+        self.git('config', '--unset', 'pull.twohead')
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        with self.local_transport():
+            self.run_worker(self.merge_and_test)
+        self.assertEqual(self.state[key]['status'], 'done')
 
     def make_fast_forward_repo(self):
         self.make_repo()

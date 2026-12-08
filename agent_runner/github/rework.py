@@ -112,8 +112,6 @@ def begin(root, key, task, path):
     repository.check_rework_tree(root, task, start['start'])
     selection.rework_pr(task)
     tx = dict(start, run_id=task['timing']['run_id'], phase='preparing')
-    task['transaction'] = tx
-    storage.save_task(root, key, task)
     ancestor = git(path, 'merge-base', '--is-ancestor', tx['base'], 'HEAD', check=False)
     if ancestor.returncode not in (0, 1):
         raise failures.Blocked('operation', os.fsdecode(ancestor.stderr))
@@ -130,6 +128,8 @@ def begin(root, key, task, path):
                 name.casefold() for name in entries(path, 'ls-tree', '--name-only', tx['base'])):
             raise failures.Blocked('operation', '기준 커밋이 기존 무시된 캐시 경로와 겹친다.')
         with sandboxed_hooks(root, path, task) as (hooks, env):
+            task['transaction'] = tx
+            storage.save_task(root, key, task)
             result = git(path, 'merge', '-s', 'ort', '--no-commit', '--no-autostash',
                          '--no-overwrite-ignore', '--no-gpg-sign', tx['base'],
                          hooks=hooks, env=env, check=False)
@@ -162,6 +162,7 @@ def begin(root, key, task, path):
     if working_paths(path) != stages.keys():
         raise failures.Blocked('operation', '병합 결과에 출처 불명 파일이 있다.')
     tx.update(phase='edit', edit_head=edit_head, index=index_hash(path), files=file_state(path, stages))
+    task['transaction'] = tx
     storage.save_task(root, key, task)
 
 
