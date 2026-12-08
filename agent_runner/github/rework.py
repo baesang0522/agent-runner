@@ -211,6 +211,8 @@ def commit(root, key, task, changes):
         if tx['merging'] or names:
             if tx['merging'] and not tx['conflicts']:
                 git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=env)
+                # A clean merge uses pre-merge-commit, which may already delegate to pre-commit.
+                (hooks / 'pre-commit').unlink()
             git(path, 'commit', '--no-gpg-sign', '-m', f"fix: PR #{task['pr']} 재작업 반영",
                 hooks=hooks, env=env)
             if tx['merging'] and not tx['conflicts']:

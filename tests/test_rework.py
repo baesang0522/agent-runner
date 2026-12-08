@@ -346,6 +346,18 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), self.pr['base']['sha'])
         self.assertTrue((path / 'retry.txt').is_file())
 
+    def test_verified_checkpoint_skips_merge_when_it_already_contains_new_base(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.git('merge', '--no-edit', task['base'], cwd=self.path)
+        checkpoint = dict(head=self.git('rev-parse', 'HEAD', cwd=self.path), base=self.state['coder']['base'])
+        task.update(checkpoint=checkpoint, timing={'run_id': 'test-run'})
+        with self.mocked_github(), patch.object(rework, 'git', wraps=rework.git) as commands:
+            rework.begin(self.root, key, task, self.path)
+            self.assertNotIn('merge', [call.args[1] for call in commands.call_args_list])
+        self.assertEqual(task['transaction']['start'], checkpoint['head'])
+        self.assertFalse(task['transaction']['merging'])
+
     def test_revoked_grant_or_changed_remote_head_after_edit_blocks_commit(self):
         self.make_repo(conflict=True)
         key, task = self.candidate()[0]
@@ -901,8 +913,13 @@ class ReworkTests(unittest.TestCase):
         hook_runs = {}
         fetch_hook = self.root / 'fetch-hook-ran'
         pre_commit = self.repo / '.git/hooks/pre-commit'
-        pre_commit.write_text("#!/bin/sh\ngit ls-files -- '*.txt' | grep -qx shared.txt\n")
+        pre_commit_runs = self.root / 'pre-commit-runs'
+        pre_commit.write_text(f"#!/bin/sh\ngit ls-files -- '*.txt' | grep -qx shared.txt && "
+                              f'printf x >> "{pre_commit_runs}"\n')
         pre_commit.chmod(0o755)
+        pre_merge = pre_commit.with_name('pre-merge-commit')
+        pre_merge.write_text(f'#!/bin/sh\nexec "{pre_commit}"\n')
+        pre_merge.chmod(0o755)
         for name in ('pre-push', 'reference-transaction'):
             marker = self.root / (name + '-runs')
             hook = self.repo / '.git/hooks' / name
@@ -935,6 +952,7 @@ class ReworkTests(unittest.TestCase):
         with self.local_transport(), patch.object(rework.shutil, 'which', return_value=str(sandbox)):
             self.run_worker(execute, self.queue_id)
         self.assertEqual(self.state[key]['status'], 'done', self.state[key])
+        self.assertEqual(pre_commit_runs.read_text(), 'x')
         self.assertFalse(fetch_hook.exists())
         self.assertEqual({name: marker.read_text() for name, marker in hook_runs.items()}, expected)
         branch = self.pr['head']['ref']
