@@ -152,17 +152,24 @@ def begin(root, key, task, path):
         mode, blob, stage = meta.split()
         stages.setdefault(name, []).append((mode, blob, stage))
     tx.update(conflicts=sorted(stages), merging=merging)
+    marker_sizes = {}
     for name, blobs in stages.items():
+        attributes = git(path, 'check-attr', '-z', 'merge', 'conflict-marker-size', '--', name).stdout.split(b'\0')
+        raw_size = attributes[5]
+        size = int(raw_size) if raw_size.isdigit() and len(raw_size) <= 9 else 7
+        marker_sizes[name] = size or 7
         if ({stage for _, _, stage in blobs} not in ({'1', '2', '3'}, {'2', '3'})
                 or any(mode not in ('100644', '100755') for mode, _, _ in blobs)
-                or git(path, 'check-attr', '-z', 'merge', '--', name).stdout.split(b'\0')[2] in (b'unset', b'binary')
+                or attributes[2] in (b'unset', b'binary')
                 or any(b'\0' in git(path, 'cat-file', 'blob', blob).stdout for _, blob, _ in blobs)
                 or (path / name).is_symlink() or not (path / name).is_file()
-                or b'\0' in (data := (path / name).read_bytes()) or not re.search(rb'^<{7,} ', data, re.M)):
+                or b'\0' in (data := (path / name).read_bytes())
+                or not re.search(rb'^<{%d} ' % marker_sizes[name], data, re.M)):
             raise failures.Blocked('requirements', f'텍스트 내용 병합으로 확인할 수 없는 충돌: {name!r}')
     if working_paths(path) != stages.keys():
         raise failures.Blocked('operation', '병합 결과에 출처 불명 파일이 있다.')
-    tx.update(phase='edit', edit_head=edit_head, index=index_hash(path), files=file_state(path, stages))
+    tx.update(phase='edit', edit_head=edit_head, index=index_hash(path), files=file_state(path, stages),
+              marker_sizes=marker_sizes)
     task['transaction'] = tx
     storage.save_task(root, key, task)
 
@@ -181,7 +188,6 @@ def commit(root, key, task, changes):
     tx = task['transaction']
     path = check_transaction(root, key, task, files=False)
     edit_head = tx.get('edit_head', tx['start'])
-    selection.rework_pr(task, refresh_base=True)
     names = working_paths(path)
     if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
                                             for c in changes):
@@ -193,9 +199,14 @@ def commit(root, key, task, changes):
     for name in tx['conflicts']:
         if manifest[name] != 'deleted':
             data = (path / name).read_bytes()
+            size = tx.get('marker_sizes', {}).get(name, 7)
+            marker = rb'^(?:<{%d}|>{%d}|\|{%d})(?: |\r?$)' % (size, size, size)
             # The separator alone is also a valid Setext heading underline.
-            if b'\0' in data or re.search(rb'^(?:<{7,}|>{7,}|\|{7,})(?: |\r?$)', data, re.M):
+            if b'\0' in data or re.search(marker, data, re.M):
                 raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
+    tx.update(files=file_state(path, names), edit_changes=changes)
+    storage.save_task(root, key, task)
+    selection.rework_pr(task, refresh_base=True)
     existing = repository.existing_commits(path)
     check_transaction(root, key, task, files=False)
     tx.update(phase='committing', changes=manifest)
@@ -213,8 +224,8 @@ def commit(root, key, task, changes):
                 git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=env)
                 # A clean merge uses pre-merge-commit, which may already delegate to pre-commit.
                 (hooks / 'pre-commit').unlink()
-            git(path, 'commit', '--no-gpg-sign', '-m', f"fix: PR #{task['pr']} 재작업 반영",
-                hooks=hooks, env=env)
+            message = ['--no-edit'] if tx['merging'] else ['-m', f"fix: PR #{task['pr']} 재작업 반영"]
+            git(path, 'commit', '--no-gpg-sign', *message, hooks=hooks, env=env)
             if tx['merging'] and not tx['conflicts']:
                 git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
             parents = git(path, 'show', '-s', '--format=%P', 'HEAD').stdout.decode().split()

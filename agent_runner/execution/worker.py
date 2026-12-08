@@ -110,8 +110,8 @@ def execute_rework(root, key, state, path, slot):
     rework.check_transaction(root, key, record)
     tx = record['transaction']
     if tx['phase'] == 'edit':
-        changes = []
-        if tx['conflicts'] or (record.get('review_report') and not record.get('checkpoint')):
+        changes = tx.get('edit_changes', [])
+        if 'edit_changes' not in tx and (tx['conflicts'] or (record.get('review_report') and not record.get('checkpoint'))):
             try:
                 result = agent_result(root, key, state, path, slot, rework_phase='edit')
             except Exception:

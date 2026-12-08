@@ -291,6 +291,7 @@ class ReworkTests(unittest.TestCase):
 
     def test_runner_hands_over_only_files_then_tests_the_committed_head(self):
         self.make_repo(conflict=True)
+        (self.repo / '.git/info/attributes').write_text('shared.txt conflict-marker-size=5\n')
         key, task = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
         calls = []
@@ -300,7 +301,9 @@ class ReworkTests(unittest.TestCase):
             if task.get('rework_phase') == 'edit':
                 self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), task['base'])
                 self.assertEqual(task['transaction']['conflicts'], ['shared.txt'])
-                (path / 'shared.txt').write_text('Heading\n=======\nPR A merged\ncoder change\n')
+                self.assertEqual(task['transaction']['marker_sizes'], {'shared.txt': 5})
+                (path / 'shared.txt').write_text(
+                    'Heading\n=======\nPR A merged\ncoder change\n<<<<<<< example\n>>>>>>> example\n')
                 return self.edit_result('shared.txt')
             self.assertEqual(self.git('status', '--porcelain', cwd=path), '')
             self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
@@ -310,6 +313,37 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(execute)
         self.assertEqual(self.state[key]['status'], 'done', self.state[key])
         self.assertEqual(calls, ['edit', 'verify'])
+
+    def test_connection_failure_after_edit_resumes_validated_files_without_editing_again(self):
+        self.make_repo(conflict=True)
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        rework_pr = selection.rework_pr
+        drop_connection = False
+
+        def check_pr(*args, **kwargs):
+            if drop_connection:
+                raise failures.GitHubConnectionError('connection interrupted')
+            return rework_pr(*args, **kwargs)
+
+        def edit(root, key, task, path, state, slot=None):
+            nonlocal drop_connection
+            self.assertEqual(task['rework_phase'], 'edit')
+            (path / 'shared.txt').write_text('kept both changes\n')
+            drop_connection = True
+            return self.edit_result('shared.txt')
+
+        with self.local_transport(), patch.object(selection, 'rework_pr', side_effect=check_pr):
+            self.run_worker(edit)
+        self.assertEqual(self.state[key]['status'], 'blocked')
+        self.assertIn('connection interrupted', self.state[key]['error'])
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        with self.local_transport():
+            self.run_worker(lambda root, key, task, path, state, **kw: self.verified(path))
+        self.assertEqual(self.state[key]['status'], 'done')
+        self.assertEqual((self.path / 'shared.txt').read_text(), 'kept both changes\n')
+        self.assertNotEqual(self.pr['head']['sha'], task['head'])
 
     def edit_result(self, *names):
         return dict(outcome='done', report='checked both sides and review findings',
@@ -920,6 +954,9 @@ class ReworkTests(unittest.TestCase):
         pre_merge = pre_commit.with_name('pre-merge-commit')
         pre_merge.write_text(f'#!/bin/sh\nexec "{pre_commit}"\n')
         pre_merge.chmod(0o755)
+        prepare_message = pre_commit.with_name('prepare-commit-msg')
+        prepare_message.write_text('#!/bin/sh\n[ "$2" = merge ]\n')
+        prepare_message.chmod(0o755)
         for name in ('pre-push', 'reference-transaction'):
             marker = self.root / (name + '-runs')
             hook = self.repo / '.git/hooks' / name
