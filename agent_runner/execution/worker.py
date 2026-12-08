@@ -86,7 +86,7 @@ def publish_rework(root, key, record):
     pr = selection.rework_pr(record)
     if pr['head']['sha'] != head:
         # The Coder checks pre-push hooks inside its sandbox before reporting this SHA.
-        system.run('git', 'push', '--no-verify', '--no-follow-tags', 'origin',
+        system.run('git', 'push', '--no-follow-tags', 'origin',
                    f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
 
 

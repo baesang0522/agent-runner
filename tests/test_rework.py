@@ -399,9 +399,10 @@ class ReworkTests(unittest.TestCase):
 
         def run(*args, **kwargs):
             if args[:2] in (('git', 'fetch'), ('git', 'push')):
-                args = list(args)
-                args[args.index('origin')] = str(self.remote)
-                if args[1] == 'push':
+                command = args[1]
+                remote_url = f'https://github.com/{context.REPO}.git'
+                args = ('git', '-c', f'url.{self.remote.as_uri()}.insteadOf={remote_url}', *args[1:])
+                if command == 'push':
                     if getattr(self, 'fail_push', False):
                         raise RuntimeError('push transport interrupted')
                     result = real_run(*args, **kwargs)
@@ -411,8 +412,6 @@ class ReworkTests(unittest.TestCase):
                     if getattr(self, 'lose_response', False):
                         raise RuntimeError('push response lost')
                     return result
-                if args[-1] == 'release':
-                    args[-1] = 'release:refs/remotes/origin/release'
             return real_run(*args, **kwargs)
         return patch.object(system, 'run', side_effect=run)
 
@@ -604,24 +603,33 @@ class ReworkTests(unittest.TestCase):
                           record['push_retries']), ('done', 3, 1, 1))
         self.assertEqual(self.pushes, 1)
 
-    def test_worker_transport_never_executes_project_pre_push_hook(self):
+    def test_worker_transport_never_executes_project_hooks(self):
         key = self.start_third_rework()
-        hook = self.repo / '.git/hooks/pre-push'
-        marker = self.root / 'hook-runs'
-        hook.write_text(f'#!/bin/sh\nprintf x >> "{marker}"\n')
-        hook.chmod(0o755)
+        self.git('update-ref', '-d', 'refs/remotes/origin/release')
+        hook_runs = {}
+        for name in ('pre-push', 'reference-transaction'):
+            marker = self.root / (name + '-runs')
+            hook = self.repo / '.git/hooks' / name
+            hook.write_text(f'#!/bin/sh\nprintf x >> "{marker}"\n')
+            hook.chmod(0o755)
+            hook_runs[name] = marker
+        expected = {}
 
         def execute(*args, **kwargs):
+            self.assertTrue(all(not marker.exists() for marker in hook_runs.values()))
             result = self.merge_and_test(*args, **kwargs)
             self.git('push', '--dry-run', str(self.remote),
                      f"HEAD:refs/heads/{self.pr['head']['ref']}", cwd=self.path)
-            self.assertEqual(marker.read_text(), 'x')
+            expected.update({name: marker.read_text() for name, marker in hook_runs.items()})
+            self.assertEqual(expected['pre-push'], 'x')
             return result
 
         with self.local_transport():
             self.run_worker(execute, self.queue_id)
-        self.assertEqual(self.state[key]['status'], 'done')
-        self.assertEqual(marker.read_text(), 'x')
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key])
+        self.assertEqual({name: marker.read_text() for name, marker in hook_runs.items()}, expected)
+        branch = self.pr['head']['ref']
+        self.assertEqual(self.git('rev-parse', f'origin/{branch}'), self.pr['head']['sha'])
 
     def test_fast_forward_to_preexisting_commit_is_not_a_coder_commit(self):
         key = self.start_third_rework()

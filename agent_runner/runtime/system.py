@@ -7,6 +7,9 @@ from agent_runner.runtime.errors import GitHubConnectionError
 
 
 def run(*args, cwd=None, env=None):
+    if args[:1] == ('git',):
+        # Project hooks run inside Codex, never in the host runner.
+        args = ('git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', *args[1:])
     try:
         result = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, timeout=120)
     except subprocess.TimeoutExpired as exc:
