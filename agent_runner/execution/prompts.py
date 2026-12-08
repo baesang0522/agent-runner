@@ -49,8 +49,18 @@ GitHub Approve·병합·보호 규칙 변경·강제 push·Worktree 삭제는 Ag
 로컬 HEAD가 {task.get('checkpoint', {}).get('head', task['head'])}인지 확인한다.
 git status --porcelain=v1 --untracked-files=all --ignored=matching으로 변경을 확인한다.
 !! .pytest_cache/, !! .ruff_cache/, !! .mypy_cache/ 외의 항목이 있으면 보존하고 중단한다.
-기존 커밋을 보존하며 지정된 base SHA를 git merge --no-overwrite-ignore로 반영한다.
-충돌을 해결할 수 없으면 파일을 보존하고 중단한다. rebase·reset·강제 push는 금지한다.
+아래 명령으로 지정된 기준 커밋이 HEAD에 없을 때만 병합한다. 이미 포함됐으면 다음 단계로 진행한다.
+```sh
+ancestor_rc=0
+git merge-base --is-ancestor {task['base']} HEAD || ancestor_rc=$?
+case "$ancestor_rc" in
+    0) : ;;
+    1) git merge --no-overwrite-ignore {task['base']} ;;
+    *) exit "$ancestor_rc" ;;
+esac
+```
+조상 검사 오류나 병합 실패는 원인을 report에 기록하고 중단한다. 병합 충돌은 해결하고 커밋한 경우에만 계속한다.
+해결할 수 없으면 파일을 보존한다. rebase·reset·강제 push는 금지한다.
 기준 브랜치가 다시 움직여도 이번 실행은 지정된 SHA에서 마친다.
 issue-implement와 commit-message 스킬로 로컬 커밋을 완성한 뒤 프로젝트 준비·필수 검증을 모두 실행한다.
 검증한 전체 HEAD SHA를 사용해 격리된 이 세션에서 다음 dry-run을 실행해 프로젝트 pre-push 훅을 검증한다.
@@ -60,7 +70,7 @@ git push --dry-run --no-follow-tags origin <검증한 전체 HEAD SHA>:refs/head
 실제 push·PR 생성과 수정·GitHub 댓글·리뷰 게시를 하지 않는다. verdict는 not_applicable, merge_title은 빈 문자열이다.
 '''
             if task.get('checkpoint'):
-                return common + '이미 검증한 로컬 커밋을 재사용해 새 기준을 병합하고 필수 검증을 다시 수행한다.'
+                return common + '이미 검증한 로컬 커밋에서 위 기준 확인을 수행한 뒤 필수 검증을 다시 실행한다.'
             if task.get('review_report'):
                 evidence = task.get('review_coverage_evidence')
                 report = task['review_report']
