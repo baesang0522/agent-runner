@@ -376,9 +376,13 @@ class ParallelTests(unittest.TestCase):
         stale = dict(role='coder', number=99, status='blocked', reason='interrupted',
                      codex_pid=orphan.pid, finished_at='2020-01-01T00:00:00+00:00')
         storage.save(self.project / 'state.json', {'orphan': stale})
-        child = self.start(queue_id=entries[0]['id'])
-        self.started('1')
-        self.finish('1', child)
+        with storage.worker_slot(self.root / 'other') as slot:
+            storage.save(slot[0] / 'process.json', {'codex_pid': orphan.pid, 'codex_started': started})
+            old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
+            self.assertEqual(old['status'], 'blocked')
+            child = self.start(queue_id=entries[0]['id'])
+            self.started('1')
+            self.finish('1', child)
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()

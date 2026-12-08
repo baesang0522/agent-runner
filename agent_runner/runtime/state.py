@@ -80,6 +80,16 @@ def slot_codex_active(record):
     return system.pid_alive(pid)
 
 
+def started_after_finish(started, finished):
+    if not started or not finished:
+        return False
+    try:
+        start_time = datetime.strptime(started, '%a %b %d %H:%M:%S %Y').replace(tzinfo=timezone.utc)
+        return start_time > datetime.fromisoformat(finished)
+    except (ValueError, TypeError):
+        return False
+
+
 def recorded_codex_active(record):
     pid = record.get('codex_pid')
     if not pid:
@@ -88,19 +98,11 @@ def recorded_codex_active(record):
         if current := system.process_info(pid):
             return current == started
     # A surviving group can still belong to the old run when its leader is gone.
-    if not system.process_group_alive(pid):
-        return False
-    if (finished := record.get('finished_at')) and (current := system.process_info(pid)):
-        try:
-            group_started = datetime.strptime(current, '%a %b %d %H:%M:%S %Y').replace(tzinfo=timezone.utc)
-            if group_started > datetime.fromisoformat(finished):
-                return False
-        except (ValueError, TypeError):
-            pass
-    return True
+    return system.process_group_alive(pid) and not (
+        record.get('finished_at') and started_after_finish(system.process_info(pid), record['finished_at']))
 
 
-def codex_slot_active(common, pid, started=None):
+def codex_slot_active(common, pid, started=None, finished=None):
     if not pid:
         return False
     for path in (Path(common) / 'workers').glob('*/process.json'):
@@ -111,6 +113,8 @@ def codex_slot_active(common, pid, started=None):
         if process.get('codex_pid') != pid:
             continue
         if started and process.get('codex_started') and process['codex_started'] != started:
+            continue
+        if started_after_finish(process.get('codex_started'), finished):
             continue
         try:
             with (path.parent / 'runner.lock').open('rb') as handle:
@@ -124,7 +128,7 @@ def codex_slot_active(common, pid, started=None):
 
 
 def codex_active(record, common):
-    return (codex_slot_active(common, record.get('codex_pid'), record.get('codex_started'))
+    return (codex_slot_active(common, record.get('codex_pid'), record.get('codex_started'), record.get('finished_at'))
             or recorded_codex_active(record))
 
 
