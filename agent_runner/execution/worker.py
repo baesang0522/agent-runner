@@ -147,7 +147,8 @@ def record_interruption(root, key, record):
 
 
 def once(root, queue_id=None):
-    with storage.worker_slot(root) as slot, ExitStack() as task_scope:
+    with ExitStack() as slot_scope, ExitStack() as task_scope:
+        slot = slot_scope.enter_context(storage.worker_slot(root))
         with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
             try:
                 startup.enter_context(storage.locked(root))
@@ -260,6 +261,8 @@ def once(root, queue_id=None):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
             timing_started = timings.start_timing(root, key, record)
+            slot_record = slot[0] / 'process.json'
+            storage.save(slot_record, json.loads(slot_record.read_text()) | {'run_id': record['timing']['run_id']})
             storage.save(root / 'state.json', state)
             if queued is not None:
                 queued.update(status='running', reason='')
@@ -333,6 +336,7 @@ def once(root, queue_id=None):
                 storage.save(root / 'state.json', latest)
                 mail.flush_mail(root)
             print(json.dumps(record, ensure_ascii=False), flush=True)
+            slot_scope.close()
             if queue_id is not None:
                 with queued_selection(root, queue_id) as queued:
                     queued['status'], queued['reason'] = queue.record_status(record, context.REPO, context.MAIL_ROOT or root, root)

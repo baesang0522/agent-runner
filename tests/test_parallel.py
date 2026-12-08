@@ -355,6 +355,28 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(storage.load_state(self.project)['stale-codex']['reason'], 'interrupted')
         self.finish('1', child)
 
+    def test_child_holds_project_before_codex_pid_is_saved(self):
+        data, entries = self.queued_jobs()
+        run_id = 'a' * 32
+        orphan = dict(role='coder', number=99, status='running', timing={'run_id': run_id})
+        storage.save(self.project / 'state.json', {'orphan': orphan})
+        with storage.worker_slot(self.project) as (slot_path, descriptor):
+            process = slot_path / 'process.json'
+            storage.save(process, json.loads(process.read_text()) | {'run_id': run_id})
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                     pass_fds=(descriptor,), stderr=subprocess.PIPE, text=True)
+            self.children.append(child)
+        runner = self.start(queue_id=entries[0]['id'])
+        self.assertEqual(runner.wait(timeout=10), 0, runner.stderr.read())
+        self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
+        with self.assertRaisesRegex(RuntimeError, '기존 Codex'):
+            worker.retry(self.project, 'orphan')
+        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
+        self.assertEqual(waiting['status'], 'pending')
+        child.terminate()
+        child.wait(timeout=5)
+        self.assertFalse(storage.codex_active(orphan, self.common, self.project))
+
     def test_completed_coder_keeps_project_occupied_until_its_slot_is_released(self):
         data, entries = self.queued_jobs()
         leader = 999999999
@@ -392,15 +414,19 @@ class ParallelTests(unittest.TestCase):
         stale = dict(role='coder', number=99, status='blocked', reason='interrupted',
                      codex_pid=orphan.pid, finished_at='2020-01-01T00:00:00+00:00')
         storage.save(self.project / 'state.json', {'orphan': stale})
-        with storage.worker_slot(self.root / 'other') as slot:
-            storage.save(slot[0] / 'process.json', {'codex_pid': orphan.pid, 'codex_started': started})
-            with patch.object(system, 'process_group_alive', return_value=True), \
-                    patch.object(system, 'process_info', return_value=None):
-                old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
+        other = self.root / 'other'
+        with storage.worker_slot(other) as slot:
+            slot_record = slot[0] / 'process.json'
+            storage.save(slot_record, json.loads(slot_record.read_text())
+                         | {'codex_pid': orphan.pid, 'codex_started': started})
+        with patch.object(system, 'process_group_alive', return_value=True), \
+                patch.object(system, 'process_info', return_value=None):
+            old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
             self.assertEqual(old['status'], 'blocked')
-            child = self.start(queue_id=entries[0]['id'])
-            self.started('1')
-            self.finish('1', child)
+            self.assertTrue(storage.codex_active({'codex_pid': orphan.pid}, self.common, other))
+        child = self.start(queue_id=entries[0]['id'])
+        self.started('1')
+        self.finish('1', child)
 
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()

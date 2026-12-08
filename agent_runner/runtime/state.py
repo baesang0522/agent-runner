@@ -103,8 +103,8 @@ def recorded_codex_active(record):
         record.get('finished_at') and started_after_finish(system.process_info(pid), record['finished_at']))
 
 
-def codex_slot_active(common, pid, started=None, finished=None, root=None):
-    if not pid:
+def codex_slot_active(common, pid, started=None, finished=None, root=None, run_id=None):
+    if not pid and not (root and run_id):
         return None
     foreign_slot = False
     project_root = str(root.resolve()) if root is not None else None
@@ -113,7 +113,10 @@ def codex_slot_active(common, pid, started=None, finished=None, root=None):
             process = json.loads(path.read_text())
         except FileNotFoundError:
             continue
-        if process.get('codex_pid') != pid:
+        slot_root = process.get('project_root')
+        slot_run = process.get('run_id')
+        owns_run = bool(run_id and slot_run == run_id and slot_root == project_root)
+        if not owns_run and (not pid or process.get('codex_pid') != pid):
             continue
         try:
             with (path.parent / 'runner.lock').open('rb') as handle:
@@ -121,18 +124,25 @@ def codex_slot_active(common, pid, started=None, finished=None, root=None):
         except FileNotFoundError:
             continue
         except BlockingIOError:
-            # Codex inherits the slot descriptor, so the lock can outlive the worker.
-            if ((project_root and process.get('project_root') and process['project_root'] != project_root)
-                    or (started and process.get('codex_started') and process['codex_started'] != started)
-                    or started_after_finish(process.get('codex_started'), finished)):
-                foreign_slot = True
+            pass  # Codex inherits the slot descriptor before its PID is saved.
+        else:
+            if not slot_codex_active(process):
                 continue
+        if owns_run:
             return True
+        if ((project_root and slot_root and slot_root != project_root)
+                or (run_id and slot_run and slot_run != run_id)
+                or (started and process.get('codex_started') and process['codex_started'] != started)
+                or started_after_finish(process.get('codex_started'), finished)):
+            foreign_slot = True
+            continue
+        return True
     return False if foreign_slot else None
 
 
 def codex_active(record, common, root):
-    slot = codex_slot_active(common, record.get('codex_pid'), record.get('codex_started'), record.get('finished_at'), root)
+    slot = codex_slot_active(common, record.get('codex_pid'), record.get('codex_started'),
+                             record.get('finished_at'), root, (record.get('timing') or {}).get('run_id'))
     return recorded_codex_active(record) if slot is None else slot
 
 
