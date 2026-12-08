@@ -46,6 +46,73 @@ def queued_selection(root, identifier, *, claim=False):
                 queue.save(common, data)
 
 
+def archive(root, key, record):
+    history = root / 'history'
+    history.mkdir(exist_ok=True)
+    storage.save(history / f'{key}-{time.time_ns()}.json', record)
+
+
+def recovery_target(root, record, *, base_changed=False):
+    checkpoint = record['checkpoint']
+    repository.check_rework_tree(root, record, checkpoint['head'])
+    pr = selection.rework_pr(record, refresh_base=True)
+    base, remote = pr['base']['sha'], pr['head']['sha']
+    if base_changed and base == record['base']:
+        raise failures.Blocked('sha', '기준 변경을 원격에서 재확인하지 못했다.')
+    if base != record['base'] or (checkpoint['base'] != base and record.get('base_recoveries')):
+        count = record.get('base_recoveries', 0) + 1
+        if count > selection.MAX_BASE_RECOVERIES:
+            raise failures.Blocked('base_limit')
+        return dict(base=base, head=remote, push_head=None, base_recoveries=count)
+    if checkpoint['head'] == remote == record.get('push_head'):
+        return {}
+    if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
+        raise failures.Blocked('rework_limit')
+    return dict(rework_attempt=record['rework_attempt'] + 1)
+
+
+def publish_rework(root, key, record):
+    head = record['checkpoint']['head']
+    if record.get('push_head') != head:
+        selection.rework_pr(record)
+        record['push_head'] = head
+        storage.save_task(root, key, record)
+    # Saving the push intent can wait for another worker's project lock.
+    path = repository.check_rework_tree(root, record, head)
+    push_url = system.run('git', 'remote', 'get-url', '--push', '--all', 'origin', cwd=path)
+    if push_url != f'https://github.com/{context.REPO}.git':
+        raise failures.Blocked('permission', '전용 저장소의 push 대상이 다르다.')
+    pr = selection.rework_pr(record)
+    if pr['head']['sha'] != head:
+        system.run('git', 'push', '--no-follow-tags', 'origin', f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
+
+
+def execute_verified(root, key, state, slot):
+    record = state[key]
+    with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
+        path = repository.prepare(root, record)
+    record['worktree'] = str(path)
+    storage.save_task(root, key, record)
+    checkpoint = record.get('checkpoint')
+    if not checkpoint or checkpoint['base'] != record['base']:
+        with timings.timed_stage(root, record, record['role']):
+            result, folder = codex.execute(root, key, record, path, state, slot=slot)
+            record.update(report=result['report'], report_dir=folder,
+                          verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
+            if record['role'] == 'reviewer':
+                record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
+            if result['outcome'] != 'done':
+                code = result.get('reason')
+                raise failures.Blocked(code if code in failures.REASONS else 'agent')
+            if record.get('rework'):
+                record['checkpoint'] = repository.tested_commit(root, record, result.get('tested_head'))
+                storage.save_task(root, key, record)
+    with timings.timed_stage(root, record, 'verify'):
+        if record.get('rework'):
+            publish_rework(root, key, record)
+        record.update(verification.verify_result(record, path))
+
+
 def once(root, queue_id=None):
     with storage.worker_slot(root) as slot, ExitStack() as task_scope:
         with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
@@ -114,12 +181,13 @@ def once(root, queue_id=None):
                     choices = chain(retries, selection.candidates(state))
                 for key, task in choices:
                     resources = storage.task_resources(task, state)
-                    if queued is not None and any(
+                    if any(
                             r.get('status') == 'running'
                             and any(system.pid_alive(r.get(p)) for p in ('worker_pid', 'codex_pid'))
                             and set(resources).intersection(storage.task_resources(r, state))
                             for r in state.values() if r.get('role') in ('coder', 'reviewer')):
-                        queued['reason'] = 'active_process'
+                        if queued is not None:
+                            queued['reason'] = 'active_process'
                         continue
                     locks = ExitStack()
                     try:
@@ -182,21 +250,16 @@ def once(root, queue_id=None):
                 if task['role'] == 'reviewer':
                     for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                         record.pop(field, None)
-                with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
-                    path = repository.prepare(root, task)
-                record['worktree'] = str(path)
-                storage.save_task(root, key, record)
-                with timings.timed_stage(root, record, task['role']):
-                    result, folder = codex.execute(root, key, task, path, state, slot=slot)
-                    record.update(report=result['report'], report_dir=folder,
-                                  verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
-                    if task['role'] == 'reviewer':
-                        record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
-                    if result['outcome'] != 'done':
-                        code = result.get('reason')
-                        raise failures.Blocked(code if code in failures.REASONS else 'agent')
-                with timings.timed_stage(root, record, 'verify'):
-                    record.update(verification.verify_result(task, path))
+                try:
+                    execute_verified(root, key, state, slot)
+                except failures.Blocked as exc:
+                    if exc.code != 'base_changed' or not record.get('checkpoint'):
+                        raise
+                    updates = recovery_target(root, record, base_changed=True)
+                    record.update(status='blocked', reason=exc.code)
+                    archive(root, key, record)
+                    record.update(updates, status='retry_pending')
+                    return
                 if task['role'] == 'reviewer':
                     if record['coverage'] == 'approval_required':
                         record['verdict'] = 'incomplete'
@@ -258,19 +321,18 @@ def retry(root, key):
         record = state[key]
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
-        if record.get('rework') and record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
-            raise failures.Blocked('rework_limit')
-        base = selection.rework_pr(record, refresh_base=True)['base']['sha'] if record.get('rework') else None
+        updates = {}
+        if record.get('checkpoint'):
+            updates = recovery_target(root, record)
+        elif record.get('rework'):
+            if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
+                raise failures.Blocked('rework_limit')
+            base = selection.rework_pr(record, refresh_base=True)['base']['sha']
+            updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1)
         timings.interrupt_timing(root, record)
-        history = root / 'history'
-        history.mkdir(exist_ok=True)
-        storage.save(history / f'{key}-{time.time_ns()}.json', record)
+        archive(root, key, record)
         record.pop('external', None)
-        record['retry_requested_at'] = storage.stamp()
-        if record.get('rework'):
-            record.update(status='retry_pending', base=base, rework_attempt=record['rework_attempt'] + 1)
-        else:
-            record.update(status='retry_pending')
+        record.update(updates, retry_requested_at=storage.stamp(), status='retry_pending')
         storage.save(root / 'state.json', state)
         data = queue.read(common)
         if record.get('role') in ('coder', 'reviewer') and record.get('number'):

@@ -39,7 +39,8 @@ def finalize(root, key, state):
             if task.get('grant') and selection.label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
                 raise failures.Blocked('policy')
             latest = github.api(f'repos/{context.REPO}/pulls/{task['number']}')
-            if not selection.trusted_pr(latest) or (latest['head']['sha'], latest['base']['sha']) != (task['head'], task['base']):
+            if (not selection.trusted_pr(latest) or (latest['head']['sha'], latest['base']['sha']) != (task['head'], task['base'])
+                    or selection.current_base() != task['base']):
                 raise failures.Blocked('sha')
             title = task.get('merge_title', '')
             if context.MERGE_METHOD != 'rebase' and not re.fullmatch(r'(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^\r\n)]+\))?!?: [^\r\n]+', title):

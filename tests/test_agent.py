@@ -212,7 +212,7 @@ class LocalAgentTests(unittest.TestCase):
 
     def test_modified_review_worktree_is_rejected(self):
         task = {'role': 'reviewer', 'number': 10, 'head': 'a' * 40, 'base': 'b' * 40}
-        with patch.object(github, 'api', return_value=pull()), \
+        with patch.object(github, 'api', side_effect=[pull(), {'object': {'sha': task['base']}}]), \
                 patch.object(system, 'run', side_effect=['a' * 40, ' M src/example.py']):
             with self.assertRaisesRegex(RuntimeError, '소스가 변경'):
                 verification.verify_result(task, self.root)

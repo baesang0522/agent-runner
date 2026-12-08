@@ -8,6 +8,7 @@ from agent_runner.runtime import errors as failures
 
 
 MAX_REWORK_ATTEMPTS = 3
+MAX_BASE_RECOVERIES = 2
 
 
 def current_base():
@@ -17,17 +18,17 @@ def current_base():
 def rework_pr(task, *, refresh_base=False):
     """재작업 직전에도 승인 이벤트·원격 PR의 정체성과 SHA를 고정한다."""
     issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
-    if (issue['state'] != 'open'
+    if (not task.get('grant') or issue['state'] != 'open' or 'pull_request' in issue
             or label_authorization(task['number'], context.LABELS['coder']) != task['grant']):
         raise failures.Blocked('permission')
     pr = github.api(f'repos/{context.REPO}/pulls/{task["pr"]}')
-    if (not trusted_pr(pr) or pr.get('merged')
+    if (pr['number'] != task['pr'] or not trusted_pr(pr) or pr.get('merged')
             or pr['head']['ref'] != f'codex/issue-{task["number"]}-local-agent'
-            or pr['head']['sha'] != task['head']):
+            or pr['head']['sha'] not in (task['head'], task.get('push_head'))):
         raise failures.Blocked('sha')
     base = current_base()
     if not refresh_base and base != task['base']:
-        raise failures.Blocked('sha')
+        raise failures.Blocked('base_changed')
     pr['base']['sha'] = base
     return pr
 
@@ -125,6 +126,8 @@ def candidates(state, *, sync_external=False, queued_entries=()):
                                         'review_coverage_evidence': evidence}
                                        if feedback else {}))
                 continue
+            if review_base != base:
+                continue
         if grant or managed:
             head, base = pr['head']['sha'], pr['base']['sha']
             key = f'pr-{n}-{head}-{base}-{grant or 0}'
@@ -149,7 +152,7 @@ def validate(task, state):
         if not task.get('grant'):
             raise failures.Blocked('permission')
         if task.get('rework'):
-            rework_pr(task)
+            rework_pr(task, refresh_base=bool(task.get('checkpoint')))
             return
         issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
         if (issue['state'] != 'open' or 'pull_request' in issue

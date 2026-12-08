@@ -147,7 +147,7 @@ class LifecycleTests(unittest.TestCase):
             saved = storage.load_state(self.root)['review']
             self.assertEqual(saved['merge_commit'], 'c' * 40)
             self.assertEqual(saved['stage'], 'cleanup')
-        with patch.object(github, 'api', side_effect=[pr(), pr(), pr(True)]), \
+        with patch.object(github, 'api', side_effect=[pr(), pr(), {'object': {'sha': B}}, pr(True)]), \
                 patch.object(verification, 'verify_result'), \
                 patch.object(verification, 'ci_gate'), patch.object(verification, 'review_gate'), \
                 patch.object(system, 'on_ac_power', return_value=True), patch.object(system, 'run') as run, \
@@ -159,6 +159,15 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn('--admin', command)
         self.assertNotIn('--delete-branch', command)
         self.assertEqual(state['review']['status'], 'done')
+
+    def test_base_advancing_after_ci_blocks_merge_even_with_cached_pr_base(self):
+        with patch.object(github, 'api', side_effect=[pr(), pr(), {'object': {'sha': 'd' * 40}}]), \
+                patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \
+                patch.object(verification, 'review_gate'), patch.object(system, 'run') as run, \
+                self.assertRaises(failures.Blocked) as error:
+            lifecycle.finalize(self.root, 'review', {'review': task()})
+        self.assertEqual(error.exception.code, 'sha')
+        run.assert_not_called()
 
     def test_failed_gate_never_merges_or_cleans(self):
         for gate, reason in [('ci_gate', 'ci'), ('review_gate', 'review')]:

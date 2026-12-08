@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -282,12 +283,12 @@ class ReworkTests(unittest.TestCase):
         for entry in repository.REWORK_CACHE_ENTRIES:
             self.assertIn(entry, text)
 
-    def run_worker(self, execute):
+    def run_worker(self, execute, queue_id=None):
         with self.mocked_github(), patch.object(repository, 'prerequisites'), \
                 patch.object(system, 'on_ac_power', return_value=True), \
                 patch.object(mail, 'send_mail', side_effect=AssertionError('mail forbidden')), \
                 patch.object(codex, 'execute', side_effect=execute):
-            worker.once(self.root)
+            worker.once(self.root, queue_id)
         self.state = storage.load_state(self.root)
 
     def test_failure_retry_and_limit_survive_restart_with_reports_and_notifications(self):
@@ -361,7 +362,7 @@ class ReworkTests(unittest.TestCase):
 
     def git(self, *args, cwd=None, check=True):
         result = subprocess.run(['git', *args], cwd=cwd or self.repo, text=True,
-                                capture_output=True, check=check)
+                                capture_output=True, check=check, env=dict(os.environ, **getattr(self, 'git_env', {})))
         return result.stdout.strip() if check else result
 
     def make_repo(self, conflict=False):
@@ -396,11 +397,195 @@ class ReworkTests(unittest.TestCase):
         real_run = system.run
 
         def run(*args, **kwargs):
-            if args[:2] == ('git', 'fetch'):
+            if args[:2] in (('git', 'fetch'), ('git', 'push')):
                 args = list(args)
                 args[args.index('origin')] = str(self.remote)
+                if args[1] == 'push':
+                    result = real_run(*args, **kwargs)
+                    self.pr['head']['sha'] = self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote)
+                    self.behind = 0
+                    self.pushes = getattr(self, 'pushes', 0) + 1
+                    if getattr(self, 'lose_response', False):
+                        raise RuntimeError('push response lost')
+                    return result
+                if args[-1] == 'release':
+                    args[-1] = 'release:refs/remotes/origin/release'
             return real_run(*args, **kwargs)
         return patch.object(system, 'run', side_effect=run)
+
+    def start_third_rework(self):
+        self.make_repo()
+        context.PROJECT['auto_merge'] = False
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=3)
+        self.data = dict(mail_root=str(self.root), projects={'test': dict(repo=context.REPO, state_dir=str(self.root))})
+        other = dict(role='coder', number=11, grant=2, authorized_at='2099-01-01T00:00:00Z')
+        self.state['coder']['authorized_at'] = '2026-01-01T00:00:00Z'
+        storage.save(self.root / 'state.json', self.state)
+        entries = queue.synchronize(self.data, {'test': [('other', other)]})['entries']
+        self.queue_id = next(e['id'] for e in entries if e['key'] == key)
+        return key
+
+    def advance_base(self, name):
+        (self.repo / name).write_text('new base\n')
+        self.git('add', name)
+        self.git('commit', '-qm', 'advance base')
+        self.git('push', str(self.remote), 'release')
+        self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
+
+    def merge_and_test(self, root, key, task, path, state, slot=None):
+        self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
+        merge = self.git('merge', '--no-overwrite-ignore', '--no-edit', task['base'], cwd=path, check=False)
+        if merge.returncode:
+            self.assertIn('CONFLICT', merge.stdout)
+            (path / 'coder.txt').write_text('new base and coder change\n')
+            self.git('add', 'coder.txt', cwd=path)
+            self.git('commit', '-qm', 'keep both changes', cwd=path)
+        self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
+        self.git('merge-base', '--is-ancestor', task['previous_head'], 'HEAD', cwd=path)
+        self.assertIn('coder change', (path / 'coder.txt').read_text())
+        return dict(outcome='done', report='verified local commit',
+                    tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'mock-logs'
+
+    def check_drift(self, conflict):
+        key = self.start_third_rework()
+        old = self.pr['head']['sha']
+
+        def first(*args, **kwargs):
+            result = self.merge_and_test(*args, **kwargs)
+            self.advance_base('coder.txt' if conflict else 'concurrent.txt')
+            return result
+
+        with self.local_transport():
+            self.run_worker(first, self.queue_id)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['rework_attempt'], record['base_recoveries']),
+                             ('retry_pending', 3, 1))
+            self.assertEqual(self.pr['head']['sha'], old)
+            self.assertEqual([e['key'] for e in queue.synchronize(self.data)['entries']], [key, 'other'])
+            preserved = self.git('rev-parse', 'HEAD', cwd=self.path)
+            self.assertEqual(preserved, record['checkpoint']['head'])
+            self.run_worker(self.merge_and_test, self.queue_id)
+            self.assertEqual(self.state[key]['status'], 'done', self.state[key])
+            self.git('merge-base', '--is-ancestor', preserved, self.pr['head']['sha'])
+            self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), self.pr['head']['sha'])
+            if conflict:
+                self.assertEqual((self.path / 'coder.txt').read_text(), 'new base and coder change\n')
+            def review(root, key, task, path, state, slot=None):
+                self.assertNotEqual(path, self.path)
+                self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
+                self.assertEqual(task['base'], self.pr['base']['sha'])
+                return dict(outcome='done', report='fresh review', verdict='clear',
+                            coverage='preserved', coverage_evidence='mock evidence'), 'review-logs'
+            self.run_worker(review)
+        self.assertTrue(list(self.state.values())[-1]['review_only'])
+        self.assertEqual(self.pushes, 1)
+
+    def test_clean_drift_after_third_rework_reuses_queue_and_reviews_new_sha(self):
+        self.check_drift(False)
+
+    def test_conflicting_drift_preserves_local_commit_and_reviews_resolution(self):
+        self.check_drift(True)
+
+    def test_repeated_drift_is_bounded_across_workers(self):
+        key = self.start_third_rework()
+        old = self.pr['head']['sha']
+        def drifting(*args, **kwargs):
+            result = self.merge_and_test(*args, **kwargs)
+            self.advance_base(result[0]['tested_head'] + '.txt')
+            return result
+        with self.local_transport():
+            for _ in range(selection.MAX_BASE_RECOVERIES + 1):
+                self.run_worker(drifting, self.queue_id)
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason'], record['rework_attempt']), ('blocked', 'base_limit', 3))
+        self.assertEqual(record['base_recoveries'], selection.MAX_BASE_RECOVERIES)
+        self.assertEqual(record['checkpoint']['head'], self.git('rev-parse', 'HEAD', cwd=self.path))
+        self.assertEqual(self.pr['head']['sha'], old)
+        self.assertEqual(len(list((self.root / 'history').glob('*.json'))), selection.MAX_BASE_RECOVERIES)
+        with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
+            worker.retry(self.root, key)
+        self.assertEqual(error.exception.code, 'base_limit')
+
+    def test_manual_recovery_checks_checkpoint_and_moves_same_job_to_tail(self):
+        key = self.start_third_rework()
+        with self.local_transport(), patch.object(worker, 'publish_rework', side_effect=RuntimeError('interrupted')):
+            self.run_worker(self.merge_and_test, self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'blocked')
+        self.advance_base('manual.txt')
+        old = self.pr['head']['sha']
+        self.state[key]['worker_pid'] = os.getpid()
+        storage.save(self.root / 'state.json', self.state)
+        with self.assertRaisesRegex(RuntimeError, '프로세스'):
+            worker.retry(self.root, key)
+        del self.state[key]['worker_pid']
+        storage.save(self.root / 'state.json', self.state)
+        keep = self.path / 'untracked'
+        keep.write_text('preserve')
+        with self.mocked_github(), self.assertRaisesRegex(failures.Blocked, 'untracked'):
+            worker.retry(self.root, key)
+        self.assertEqual(keep.read_text(), 'preserve')
+        keep.unlink()
+        for change in ('external', 'revoked', 'closed', 'merged'):
+            with self.subTest(change=change), self.mocked_github(), self.assertRaises(failures.Blocked):
+                self.pr['head']['sha'] = 'e' * 40 if change == 'external' else old
+                self.grant = None if change == 'revoked' else 1
+                self.pr.update(state='closed' if change == 'closed' else 'open', merged=change == 'merged')
+                worker.retry(self.root, key)
+        self.pr.update(state='open', merged=False)
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        self.assertEqual([e['key'] for e in queue.read(self.root)['entries']], ['other', key])
+        archived = json.loads(next((self.root / 'history').glob('*.json')).read_text())
+        self.assertEqual(archived, self.state[key])
+        with self.local_transport():
+            self.run_worker(self.merge_and_test, self.queue_id)
+        self.assertEqual((self.state[key]['status'], self.state[key]['rework_attempt']), ('done', 3))
+
+    def test_failed_recovery_tests_preserve_checkpoint_and_never_push(self):
+        key = self.start_third_rework()
+        def first(*args, **kwargs):
+            result = self.merge_and_test(*args, **kwargs)
+            self.advance_base('coder.txt')
+            return result
+        def failed(root, key, task, path, state, slot=None):
+            self.assertNotEqual(self.git('merge', '--no-edit', task['base'], cwd=path, check=False).returncode, 0)
+            return dict(outcome='blocked', reason='tests', tested_head='', report='checks failed'), 'failure'
+        with self.local_transport():
+            self.run_worker(first, self.queue_id)
+            checkpoint = self.state[key]['checkpoint']
+            self.run_worker(failed, self.queue_id)
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason'], record['checkpoint']), ('blocked', 'tests', checkpoint))
+        self.assertEqual(record['previous_head'], self.pr['head']['sha'])
+        self.assertIn('<<<<<<<', (self.path / 'coder.txt').read_text())
+        self.assertEqual(self.candidate(), [])
+
+    def test_lost_push_response_resumes_without_second_push_or_coder(self):
+        key = self.start_third_rework()
+        self.lose_response = True
+        with self.local_transport():
+            self.run_worker(self.merge_and_test, self.queue_id)
+            self.assertEqual(self.state[key]['status'], 'blocked')
+            self.assertEqual(self.pr['head']['sha'], self.state[key]['push_head'])
+            with self.mocked_github():
+                worker.retry(self.root, key)
+            self.run_worker(lambda *a, **k: self.fail('Coder ran twice'), self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'done')
+        self.assertEqual(self.pushes, 1)
+
+    def test_external_commit_mixed_into_reported_head_blocks_push(self):
+        key = self.start_third_rework()
+        before = self.pr['head']['sha']
+        def mixed(*args, **kwargs):
+            self.git('commit', '--allow-empty', '-qm', 'outside the Coder run', cwd=self.path)
+            return self.merge_and_test(*args, **kwargs)
+        with self.local_transport():
+            self.run_worker(mixed, self.queue_id)
+        self.assertEqual((self.state[key]['status'], self.state[key]['reason']), ('blocked', 'sha'))
+        self.assertNotIn('checkpoint', self.state[key])
+        self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=self.path), before)
+        self.assertEqual(self.pr['head']['sha'], before)
 
     def check_update_and_review(self, conflict):
         self.make_repo(conflict)
@@ -412,6 +597,7 @@ class ReworkTests(unittest.TestCase):
         def execute(root, key, task, path, state, slot=None):
             executed.append(task['role'])
             if task['role'] == 'coder':
+                self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
                 result = self.git('merge', '--no-edit', '--no-overwrite-ignore', task['base'], cwd=path, check=False)
                 self.assertEqual(result.returncode, 1 if conflict else 0)
                 if conflict:
@@ -421,10 +607,8 @@ class ReworkTests(unittest.TestCase):
                     self.git('commit', '-qm', 'resolve conflict', cwd=path)
                 with self.mocked_github():
                     selection.rework_pr(task)
-                self.git('push', str(self.remote), 'HEAD:refs/heads/' + self.pr['head']['ref'], cwd=path)
-                self.pr['head']['sha'] = self.git('rev-parse', 'HEAD', cwd=path)
                 self.pr['mergeable'] = True
-                self.behind = 0
+                return dict(outcome='done', report='mock tested', tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'logs'
             else:
                 self.assertNotEqual(path, self.path)
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
@@ -475,12 +659,12 @@ class ReworkTests(unittest.TestCase):
                             merge_title='fix: 검토 지적 수정'), 'mock-logs'
             self.assertEqual(task['review_report'], f'finding {reviews}')
             self.assertEqual(task['rework_attempt'], reviews)
+            self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
             (path / 'coder.txt').write_text(f'fix for finding {reviews}\n')
             self.git('add', 'coder.txt', cwd=path)
             self.git('commit', '-qm', 'fix feedback', cwd=path)
-            self.git('push', str(self.remote), 'HEAD:refs/heads/' + self.pr['head']['ref'], cwd=path)
-            self.pr['head']['sha'] = self.git('rev-parse', 'HEAD', cwd=path)
-            return dict(outcome='done', verdict='not_applicable', report='fixed'), 'mock-logs'
+            return dict(outcome='done', verdict='not_applicable', report='fixed',
+                        tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'mock-logs'
 
         def finalize(root, key, state):
             record = state[key]

@@ -56,9 +56,12 @@ def execute(root, key, task, path, state, slot=None):
     folder = root / 'reports' / key / str(time.time_ns())
     folder.mkdir(parents=True)
     output, schema = folder / 'result.json', folder / 'schema.json'
-    storage.save(schema, prompts.REVIEW_SCHEMA if task['role'] == 'reviewer' else prompts.SCHEMA)
+    result_schema = prompts.REVIEW_SCHEMA if task['role'] == 'reviewer' else prompts.SCHEMA
+    storage.save(schema, prompts.REWORK_SCHEMA if task.get('rework') else result_schema)
     (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
     env = codex_env()
+    if task.get('rework'):
+        env['GIT_REFLOG_ACTION'] = state[key]['timing']['run_id']
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['GH_PROMPT_DISABLED'] = '1'
     env['PYTHONDONTWRITEBYTECODE'] = '1'

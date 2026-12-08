@@ -137,7 +137,7 @@ class RoleModelTests(unittest.TestCase):
         for role, model, rework in [('coder', 'model-a', False), ('reviewer', 'model-b', False),
                                     ('coder', 'new-model', True), ('reviewer', '', False)]:
             task = dict(role=role, number=1, rework=rework)
-            record = dict(task)
+            record = dict(task, timing={'run_id': 'fixture-run'})
             child, awake = MagicMock(pid=123), MagicMock()
             child.returncode = 1
 
@@ -157,6 +157,8 @@ class RoleModelTests(unittest.TestCase):
             self.assertIn(model or '기본 설정', str(error.exception))
             self.assertEqual(start.call_count, 2)
             args = start.call_args_list[0].args[0]
+            if rework:
+                self.assertEqual(start.call_args_list[0].kwargs['env']['GIT_REFLOG_ACTION'], 'fixture-run')
             if model:
                 self.assertEqual(args[args.index('--model') + 1], model)
             else:
