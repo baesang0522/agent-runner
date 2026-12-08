@@ -53,7 +53,13 @@ def check_rework_tree(root, task, expected):
     return path
 
 
-def tested_commit(root, task, head):
+def existing_commits(path):
+    objects = system.run('git', 'cat-file', '--batch-all-objects', '--unordered',
+                         '--batch-check=%(objecttype) %(objectname)', cwd=path)
+    return {line.removeprefix('commit ') for line in objects.splitlines() if line.startswith('commit ')}
+
+
+def tested_commit(root, task, head, existing):
     start = task.get('checkpoint', {}).get('head', task['head'])
     if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head) or head == task['previous_head']:
         raise failures.Blocked('sha', '재작업에서 검증한 새 커밋 SHA가 필요하다.')
@@ -61,16 +67,24 @@ def tested_commit(root, task, head):
     for ancestor in (start, task['base']):
         system.run('git', 'merge-base', '--is-ancestor', ancestor, head, cwd=path)
     # Only commits from this Codex process or the two verified histories can enter the checkpoint.
-    commits = system.run('git', 'rev-list', head, '--not', start, task['base'], cwd=path).splitlines()
+    commits = system.run('git', 'log', '--format=%H%x09%P%x09%s', head, '--not', start, task['base'],
+                         cwd=path).splitlines()
     run_id = task['timing']['run_id']
     reflog = system.run('git', 'reflog', 'show', '--format=%H%x09%gs', 'HEAD', cwd=path)
-    owned = set()
+    actions = {}
+    prefix = run_id + ': '
     for line in reflog.splitlines():
         sha, _, action = line.partition('\t')
-        if action.startswith(run_id + ':'):
-            owned.add(sha)
-    if not set(commits).issubset(owned):
-        raise failures.Blocked('sha', '이번 Coder 실행으로 출처를 확인할 수 없는 로컬 커밋이 있다.')
+        if action.startswith(prefix):
+            if (operation := action.removeprefix(prefix)) not in ('Fast-forward', 'updating HEAD'):
+                actions.setdefault(sha, set()).add(operation)
+    for commit in commits:
+        sha, parents, subject = commit.split('\t', 2)
+        recorded = actions.get(sha, set())
+        if sha in existing or not (
+                subject in recorded or (len(parents.split()) > 1 and any(
+                    re.fullmatch(r"Merge made by the '.+' strategy\.", action) for action in recorded))):
+            raise failures.Blocked('sha', '이번 Coder 실행으로 출처를 확인할 수 없는 로컬 커밋이 있다.')
     return dict(head=head, start=start, base=task['base'], run_id=run_id)
 
 

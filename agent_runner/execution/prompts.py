@@ -53,9 +53,11 @@ git status --porcelain=v1 --untracked-files=all --ignored=matching으로 변경�
 충돌을 해결할 수 없으면 파일을 보존하고 중단한다. rebase·reset·강제 push는 금지한다.
 기준 브랜치가 다시 움직여도 이번 실행은 지정된 SHA에서 마친다.
 issue-implement와 commit-message 스킬로 로컬 커밋을 완성한 뒤 프로젝트 준비·필수 검증을 모두 실행한다.
-필수 검증에 성공하면 done과 tested_head에 검증한 전체 로컬 HEAD SHA를 반환한다.
+검증한 전체 HEAD SHA를 사용해 격리된 이 세션에서 다음 dry-run을 실행해 프로젝트 pre-push 훅을 검증한다.
+git push --dry-run --no-follow-tags origin <검증한 전체 HEAD SHA>:refs/heads/codex/issue-{task['number']}-local-agent
+훅 실행을 생략하거나 샌드박스 밖 실행 권한을 요청하지 않는다. dry-run과 필수 검증이 성공했을 때만 done과 tested_head에 검증한 전체 로컬 HEAD SHA를 반환한다.
 실패 시 blocked와 빈 tested_head를 반환한다. report에 기존 PR URL과 검증 명령·결과를 남긴다.
-PR 생성·수정·push·GitHub 댓글·리뷰 게시를 하지 않는다. verdict는 not_applicable, merge_title은 빈 문자열이다.
+실제 push·PR 생성과 수정·GitHub 댓글·리뷰 게시를 하지 않는다. verdict는 not_applicable, merge_title은 빈 문자열이다.
 '''
             if task.get('checkpoint'):
                 return common + '이미 검증한 로컬 커밋을 재사용해 새 기준을 병합하고 필수 검증을 다시 수행한다.'

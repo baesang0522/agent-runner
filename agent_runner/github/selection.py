@@ -9,6 +9,7 @@ from agent_runner.runtime import errors as failures
 
 MAX_REWORK_ATTEMPTS = 3
 MAX_BASE_RECOVERIES = 2
+MAX_PUSH_RETRIES = 2
 
 
 def current_base():

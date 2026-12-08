@@ -63,12 +63,13 @@ def recovery_target(root, record, *, base_changed=False):
         count = record.get('base_recoveries', 0) + 1
         if count > selection.MAX_BASE_RECOVERIES:
             raise failures.Blocked('base_limit')
-        return dict(base=base, head=remote, push_head=None, base_recoveries=count)
+        return dict(base=base, head=remote, push_head=None, base_recoveries=count, push_retries=0)
     if checkpoint['head'] == remote == record.get('push_head'):
         return {}
-    if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
-        raise failures.Blocked('rework_limit')
-    return dict(rework_attempt=record['rework_attempt'] + 1)
+    count = record.get('push_retries', 0) + 1
+    if count > selection.MAX_PUSH_RETRIES:
+        raise failures.Blocked('push_limit')
+    return dict(push_retries=count)
 
 
 def publish_rework(root, key, record):
@@ -84,7 +85,9 @@ def publish_rework(root, key, record):
         raise failures.Blocked('permission', '전용 저장소의 push 대상이 다르다.')
     pr = selection.rework_pr(record)
     if pr['head']['sha'] != head:
-        system.run('git', 'push', '--no-follow-tags', 'origin', f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
+        # The Coder checks pre-push hooks inside its sandbox before reporting this SHA.
+        system.run('git', 'push', '--no-verify', '--no-follow-tags', 'origin',
+                   f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
 
 
 def execute_verified(root, key, state, slot):
@@ -96,6 +99,7 @@ def execute_verified(root, key, state, slot):
     checkpoint = record.get('checkpoint')
     if not checkpoint or checkpoint['base'] != record['base']:
         with timings.timed_stage(root, record, record['role']):
+            existing = repository.existing_commits(path) if record.get('rework') else set()
             result, folder = codex.execute(root, key, record, path, state, slot=slot)
             record.update(report=result['report'], report_dir=folder,
                           verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
@@ -105,7 +109,7 @@ def execute_verified(root, key, state, slot):
                 code = result.get('reason')
                 raise failures.Blocked(code if code in failures.REASONS else 'agent')
             if record.get('rework'):
-                record['checkpoint'] = repository.tested_commit(root, record, result.get('tested_head'))
+                record['checkpoint'] = repository.tested_commit(root, record, result.get('tested_head'), existing)
                 storage.save_task(root, key, record)
     with timings.timed_stage(root, record, 'verify'):
         if record.get('rework'):

@@ -62,6 +62,7 @@ def execute(root, key, task, path, state, slot=None):
     env = codex_env()
     if task.get('rework'):
         env['GIT_REFLOG_ACTION'] = state[key]['timing']['run_id']
+        env['LC_ALL'] = 'C'
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['GH_PROMPT_DISABLED'] = '1'
     env['PYTHONDONTWRITEBYTECODE'] = '1'

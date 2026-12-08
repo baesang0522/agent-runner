@@ -277,7 +277,7 @@ class ReworkTests(unittest.TestCase):
     def test_prompt_requires_existing_pr_merge_and_pre_push_checks(self):
         _, task = self.candidate()[0]
         text = prompts.prompt(task, self.path)
-        for expected in ('PR #10', 'git merge --no-overwrite-ignore', task['head'], task['base'],
+        for expected in ('PR #10', 'git merge --no-overwrite-ignore', 'git push --dry-run', task['head'], task['base'],
                          'push 직전', '승인', '새 PR', '강제 push'):
             self.assertIn(expected, text)
         for entry in repository.REWORK_CACHE_ENTRIES:
@@ -300,7 +300,8 @@ class ReworkTests(unittest.TestCase):
             calls.append(args[2]['rework_attempt'])
             return dict(outcome='blocked', reason='tests', report='mock failure'), 'mock-logs'
 
-        with patch.object(repository, 'prepare', return_value=self.path):
+        with patch.object(repository, 'prepare', return_value=self.path), \
+                patch.object(repository, 'existing_commits', return_value=set()):
             for attempt in range(1, 4):
                 if attempt > 1:
                     with self.mocked_github():
@@ -401,6 +402,8 @@ class ReworkTests(unittest.TestCase):
                 args = list(args)
                 args[args.index('origin')] = str(self.remote)
                 if args[1] == 'push':
+                    if getattr(self, 'fail_push', False):
+                        raise RuntimeError('push transport interrupted')
                     result = real_run(*args, **kwargs)
                     self.pr['head']['sha'] = self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote)
                     self.behind = 0
@@ -573,6 +576,69 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(lambda *a, **k: self.fail('Coder ran twice'), self.queue_id)
         self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.pushes, 1)
+
+    def test_verified_push_retry_preserves_rework_and_base_budgets(self):
+        key = self.start_third_rework()
+
+        def first(*args, **kwargs):
+            result = self.merge_and_test(*args, **kwargs)
+            self.advance_base('concurrent.txt')
+            return result
+
+        with self.local_transport():
+            self.run_worker(first, self.queue_id)
+            self.fail_push = True
+            self.run_worker(self.merge_and_test, self.queue_id)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['rework_attempt'], record['base_recoveries']),
+                             ('blocked', 3, 1))
+            self.assertEqual(self.pr['head']['sha'], record['head'])
+            self.assertEqual(record['checkpoint']['base'], record['base'])
+            self.assertEqual(record['error'], 'push transport interrupted')
+            with self.mocked_github():
+                worker.retry(self.root, key)
+            self.fail_push = False
+            self.run_worker(lambda *a, **k: self.fail('Coder ran again'), self.queue_id)
+        record = self.state[key]
+        self.assertEqual((record['status'], record['rework_attempt'], record['base_recoveries'],
+                          record['push_retries']), ('done', 3, 1, 1))
+        self.assertEqual(self.pushes, 1)
+
+    def test_worker_transport_never_executes_project_pre_push_hook(self):
+        key = self.start_third_rework()
+        hook = self.repo / '.git/hooks/pre-push'
+        marker = self.root / 'hook-runs'
+        hook.write_text(f'#!/bin/sh\nprintf x >> "{marker}"\n')
+        hook.chmod(0o755)
+
+        def execute(*args, **kwargs):
+            result = self.merge_and_test(*args, **kwargs)
+            self.git('push', '--dry-run', str(self.remote),
+                     f"HEAD:refs/heads/{self.pr['head']['ref']}", cwd=self.path)
+            self.assertEqual(marker.read_text(), 'x')
+            return result
+
+        with self.local_transport():
+            self.run_worker(execute, self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'done')
+        self.assertEqual(marker.read_text(), 'x')
+
+    def test_fast_forward_to_preexisting_commit_is_not_a_coder_commit(self):
+        key = self.start_third_rework()
+        before = self.pr['head']['sha']
+        base = self.pr['base']['sha']
+        existing = self.git('commit-tree', 'HEAD^{tree}', '-p', before, '-p', base,
+                            '-m', 'existing unreviewed commit', cwd=self.path)
+
+        def execute(root, key, task, path, state, slot=None):
+            self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
+            self.git('merge', '--ff-only', existing, cwd=path)
+            return dict(outcome='done', report='reported verified', tested_head=existing), 'logs'
+
+        with self.local_transport():
+            self.run_worker(execute, self.queue_id)
+        self.assertEqual((self.state[key]['status'], self.state[key].get('reason')), ('blocked', 'sha'))
+        self.assertEqual(self.pr['head']['sha'], before)
 
     def test_external_commit_mixed_into_reported_head_blocks_push(self):
         key = self.start_third_rework()
