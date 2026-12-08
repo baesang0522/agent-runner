@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 
+from agent_runner.execution.codex import stop_process
 from agent_runner.github import client as github, selection
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -15,6 +16,7 @@ from agent_runner.runtime import errors as failures, system
 
 
 REWORK_CACHE_ENTRIES = {'!! .pytest_cache/', '!! .ruff_cache/', '!! .mypy_cache/'}
+LOCAL_GIT_TIMEOUT = 120
 
 
 def prerequisites():
@@ -34,10 +36,17 @@ def prerequisites():
 
 
 def local_git(path, *args, check=True, hooks='/dev/null', env=None):
-    result = subprocess.run(['git', '--literal-pathspecs', '-c', f'core.hooksPath={hooks}',
-                             '-c', 'core.fsmonitor=false', '-c', 'maintenance.auto=false',
-                             '-c', 'gc.auto=0', '-c', 'submodule.recurse=false', '-c', 'rerere.enabled=false', *args],
-                            cwd=path, env=env, capture_output=True, timeout=120)
+    command = ['git', '--literal-pathspecs', '-c', f'core.hooksPath={hooks}',
+               '-c', 'core.fsmonitor=false', '-c', 'maintenance.auto=false',
+               '-c', 'gc.auto=0', '-c', 'submodule.recurse=false', '-c', 'rerere.enabled=false', *args]
+    with subprocess.Popen(command, cwd=path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=LOCAL_GIT_TIMEOUT)
+        except BaseException:
+            stop_process(process)
+            raise
+    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     if check and result.returncode:
         raise failures.Blocked('operation', os.fsdecode(result.stderr).strip() or f'git 종료 {result.returncode}')
     return result
@@ -85,7 +94,8 @@ def rework_location(root, task, expected, *, merging=False):
     other_ops = ('MERGE_AUTOSTASH', 'BISECT_START', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
                  'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock')
     if (git_dir.parent != root.resolve() / 'repository' / '.git' / 'worktrees'
-            or git_dir.resolve() != git_dir or (git_dir / 'gitdir').read_text().strip() != str(path / '.git')
+            or git_dir.resolve() != git_dir
+            or (git_dir / (git_dir / 'gitdir').read_text().strip()).resolve() != path.resolve() / '.git'
             or (git_dir / 'MERGE_HEAD').exists() != merging
             or any((git_dir / name).exists() for name in other_ops)):
         raise failures.Blocked('operation', 'Worktree에 끝나지 않은 Git 작업이 있다.')

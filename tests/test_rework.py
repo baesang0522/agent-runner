@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -501,6 +502,28 @@ class ReworkTests(unittest.TestCase):
         self.assertNotIn('checkpoint', record)
         self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
         self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_git_timeout_stops_hook_before_it_can_write_afterward(self):
+        self.make_repo()
+        hooks = self.repo / '.git/hooks'
+        hook = hooks / 'pre-commit'
+        hook.write_text('#!/bin/sh\ntouch hooked\nsleep 1\ntouch too-late\n')
+        hook.chmod(0o755)
+        with patch.object(repository, 'LOCAL_GIT_TIMEOUT', 0.5), patch.object(codex, 'STOP_GRACE_SECONDS', 0.2), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            repository.local_git(self.path, 'hook', 'run', 'pre-commit', hooks=hooks)
+        self.assertTrue((self.path / 'hooked').exists())
+        time.sleep(1)
+        self.assertFalse((self.path / 'too-late').exists())
+
+    def test_rework_accepts_relative_backlink_in_linked_worktree(self):
+        self.make_repo()
+        _, task = self.candidate()[0]
+        result = self.git('worktree', 'repair', '--relative-paths', str(self.path), check=False)
+        if result.returncode and 'unknown option' in result.stderr:
+            self.skipTest('Git does not support relative worktree links')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(repository.check_rework_tree(self.root, task, task['head']), self.path)
 
     def test_driver_config_and_ordinary_git_errors_never_become_conflict_handoffs(self):
         self.make_repo()
