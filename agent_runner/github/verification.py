@@ -30,14 +30,16 @@ def verify_result(task, path):
             raise RuntimeError('PR 본문의 Issue 연결을 확인하지 못했다.')
         if task.get('rework'):
             if (pr['number'] != task['pr'] or pr['head']['ref'] != expected
-                    or pr['head']['sha'] == task['head']):
+                    or pr['head']['sha'] == task.get('previous_head', task['head'])
+                    or (task.get('checkpoint') and pr['head']['sha'] != task['checkpoint']['head'])):
                 raise failures.Blocked('sha')
             pr = selection.rework_pr(dict(task, head=pr['head']['sha']))
             for ancestor in (task['head'], task['base']):
                 system.run('git', 'merge-base', '--is-ancestor', ancestor, pr['head']['sha'], cwd=path)
         return {'pr': pr['number'], 'head': pr['head']['sha'], 'base': pr['base']['sha']}
     pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
-    if not selection.trusted_pr(pr) or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base']):
+    if (not selection.trusted_pr(pr) or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base'])
+            or selection.current_base() != task['base']):
         raise RuntimeError('검토 중 PR 상태·SHA가 변경됐다. 이 보고는 최신 결과가 아니다.')
     if system.run('git', 'rev-parse', 'HEAD', cwd=path) != task['head'] or system.run('git', 'status', '--porcelain', cwd=path):
         raise RuntimeError('Reviewer Worktree의 HEAD 또는 소스가 변경됐다.')

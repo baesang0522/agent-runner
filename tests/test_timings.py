@@ -139,6 +139,7 @@ class TimingTests(unittest.TestCase):
         pr = {'merged': False, 'head': {'sha': 'a' * 40}, 'base': {'sha': 'b' * 40}}
         task = dict(role='reviewer', number=10, head='a' * 40, base='b' * 40, issue=9)
         with patch.object(github, 'api', return_value=pr), patch.object(selection, 'trusted_pr', return_value=True), \
+                patch.object(selection, 'current_base', return_value=task['base']), \
                 patch.object(verification, 'ci_gate'), patch.object(verification, 'review_gate'), patch.object(system, 'run'), \
                 patch.object(verification, 'merged_pr', return_value={'merge_commit_sha': 'c' * 40}), \
                 patch.object(worktrees, 'cleanup'):

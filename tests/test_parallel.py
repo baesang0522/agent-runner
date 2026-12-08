@@ -50,6 +50,9 @@ def validate(task, state):
             time.sleep(.01)
 selection.validate = validate
 repository.prepare = lambda root, task: root / 'worktrees' / str(task['number'])
+repository.existing_commits = lambda path: set()
+repository.tested_commit = lambda root, task, head, existing: {'head': 'mock'}
+worker.publish_rework = lambda root, key, record: None
 verification.verify_result = lambda task, path: {'pr': task.get('pr', task['number'] + 100)} if task['role'] == 'coder' else {}
 def execute(root, key, task, path, state, slot=None):
     state[key]['report_dir'] = str(root / key)
