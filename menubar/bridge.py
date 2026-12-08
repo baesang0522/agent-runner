@@ -82,8 +82,8 @@ def snapshot(path):
                 if status == 'running':
                     status = metric.get('status', status)
                 worker = record.get('worker_pid') or metric.get('runner_pid')
-                codex_live = (status in ('running', 'blocked', 'retry_pending')
-                              and storage.codex_active(record, data['mail_root']))
+                codex_live = (status in ('running', 'blocked', 'retry_pending', 'done')
+                              and storage.codex_active(record, data['mail_root'], root))
                 if codex_live:
                     status = 'running'
                 live = status == 'running' and (codex_live or system.pid_alive(worker))

@@ -52,9 +52,9 @@ def identity(repo, key, task, state):
     return f'{repo.lower()}:{kind}-{task["number"]}:{task.get("grant") or key}', task
 
 
-def record_status(record, repo, common):
+def record_status(record, repo, common, root):
     status = record.get('status', 'blocked')
-    if status in ('running', 'blocked', 'retry_pending') and storage.codex_active(record, common):
+    if status in ('running', 'blocked', 'retry_pending', 'done') and storage.codex_active(record, common, root):
         return 'running', 'active_process' if status != 'running' else record.get('reason', '')
     closed = external.display_status(record, repo)
     if closed:
@@ -106,8 +106,8 @@ def reconcile(queue, data, discovered=None, observations=None):
                 added.append(entry)
             if entry['key'] != key:
                 current = state.get(entry['key'], {})
-                task_status = record_status(task, project['repo'], common)[0]
-                current_status = record_status(current, project['repo'], common)[0]
+                task_status = record_status(task, project['repo'], common, root)[0]
+                current_status = record_status(current, project['repo'], common, root)[0]
                 if key in state and (task_status == 'running' or
                                      (current_status in external.CLOSED and task_status in ('blocked', 'pending'))):
                     entry['key'] = key
@@ -134,7 +134,7 @@ def reconcile(queue, data, discovered=None, observations=None):
                 entry['task']['source_key'] = source
             if key in state:
                 if entry['status'] != 'starting' or task.get('status') != 'retry_pending':
-                    status, reason = record_status(task, project['repo'], common)
+                    status, reason = record_status(task, project['repo'], common, root)
                     if status == 'pending' and entry['status'] == 'pending' and not new_retry:
                         reason = reason or entry['reason']
                     entry['status'], entry['reason'] = status, reason
@@ -174,7 +174,7 @@ def reconcile(queue, data, discovered=None, observations=None):
                     observed = external.observation(record, repo)
                     if (observed.get('status') in external.CLOSED
                             and target == (observed['kind'], observed['number'])):
-                        status, reason = record_status(record, repo, common)
+                        status, reason = record_status(record, repo, common, root)
                         entry.update(key=key, task=dict(record), status=status, reason=reason)
                         break
         for entry in entries + added:

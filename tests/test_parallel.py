@@ -355,6 +355,22 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(storage.load_state(self.project)['stale-codex']['reason'], 'interrupted')
         self.finish('1', child)
 
+    def test_completed_coder_keeps_project_occupied_until_its_slot_is_released(self):
+        data, entries = self.queued_jobs()
+        leader = 999999999
+        completed = dict(role='coder', number=99, status='done', codex_pid=leader)
+        storage.save(self.project / 'state.json', {'completed': completed})
+        with storage.worker_slot(self.project) as slot:
+            storage.save(slot[0] / 'process.json', {'codex_pid': leader, 'project_root': str(self.project.resolve())})
+            child = self.start(queue_id=entries[0]['id'])
+            self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+            self.assertEqual(storage.load_state(self.project), {'completed': completed})
+            old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'completed')
+            self.assertEqual(old['status'], 'running')
+        child = self.start(queue_id=entries[0]['id'])
+        self.started('1')
+        self.finish('1', child)
+
     def test_live_original_coder_without_slot_lock_keeps_the_project_pending(self):
         data, entries = self.queued_jobs()
         orphan = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
@@ -378,7 +394,9 @@ class ParallelTests(unittest.TestCase):
         storage.save(self.project / 'state.json', {'orphan': stale})
         with storage.worker_slot(self.root / 'other') as slot:
             storage.save(slot[0] / 'process.json', {'codex_pid': orphan.pid, 'codex_started': started})
-            old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
+            with patch.object(system, 'process_group_alive', return_value=True), \
+                    patch.object(system, 'process_info', return_value=None):
+                old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
             self.assertEqual(old['status'], 'blocked')
             child = self.start(queue_id=entries[0]['id'])
             self.started('1')

@@ -135,7 +135,7 @@ def worker_active(root, record, state):
 
 def record_interruption(root, key, record):
     record.pop('worker_pid', None)
-    alive = storage.codex_active(record, context.MAIL_ROOT or root)
+    alive = storage.codex_active(record, context.MAIL_ROOT or root, root)
     record['reason'] = 'active_process' if alive else 'interrupted'
     if not alive:
         record.pop('codex_pid', None)
@@ -170,10 +170,10 @@ def once(root, queue_id=None):
                     interrupted = True
                     active |= record_interruption(root, key, record)
                 elif record.get('status') == 'blocked':
-                    active |= storage.codex_active(record, context.MAIL_ROOT or root)
+                    active |= storage.codex_active(record, context.MAIL_ROOT or root, root)
                     mail.notice(root, key, record)
-                elif record.get('status') == 'retry_pending':
-                    active |= storage.codex_active(record, context.MAIL_ROOT or root)
+                elif record.get('status') in ('retry_pending', 'done'):
+                    active |= storage.codex_active(record, context.MAIL_ROOT or root, root)
             if state:
                 storage.save(root / 'state.json', state)
             mail.flush_mail(root)
@@ -201,7 +201,7 @@ def once(root, queue_id=None):
                     if source:
                         task.setdefault('source_key', source)
                     if key in state and task.get('status') != 'retry_pending':
-                        queued['status'], queued['reason'] = queue.record_status(task, context.REPO, context.MAIL_ROOT or root)
+                        queued['status'], queued['reason'] = queue.record_status(task, context.REPO, context.MAIL_ROOT or root, root)
                         return
                     try:
                         selection.validate(task, state)
@@ -335,7 +335,7 @@ def once(root, queue_id=None):
             print(json.dumps(record, ensure_ascii=False), flush=True)
             if queue_id is not None:
                 with queued_selection(root, queue_id) as queued:
-                    queued['status'], queued['reason'] = queue.record_status(record, context.REPO, context.MAIL_ROOT or root)
+                    queued['status'], queued['reason'] = queue.record_status(record, context.REPO, context.MAIL_ROOT or root, root)
                     queued['task'] = dict(record)
 
 
@@ -346,7 +346,7 @@ def retry(root, key):
         if key not in state or state[key]['status'] not in ('blocked', 'running'):
             raise RuntimeError('중단·실패한 작업 키를 지정해야 한다.')
         record = state[key]
-        if worker_active(root, record, state) or storage.codex_active(record, common):
+        if worker_active(root, record, state) or storage.codex_active(record, common, root):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         updates = {}
         if record.get('checkpoint'):
