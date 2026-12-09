@@ -30,7 +30,7 @@ def review_feedback(record):
                     for k in ('report', 'coverage_evidence')))
 
 
-def feedback(state, pr, head):
+def feedback(state, pr, head, *, for_re_review=False):
     # A new base or review label does not resolve findings on unchanged code.
     valid = []
     for key, review in state.items():
@@ -39,17 +39,17 @@ def feedback(state, pr, head):
             continue
         if review.get('review_completed') or review.get('coverage') in ('incomplete', 'approval_required'):
             valid.append((review_time(review), key))
-    if not valid:
-        return {}
-    key = max(valid)[1]
-    review = state[key]
-    # A verified review remains evidence even if its Coder handoff was blocked.
-    eligible = review.get('status') == 'done' or (
-        review.get('status') == 'blocked' and (review.get('reviewed_at') or review.get('reason') == 'review'))
-    if not eligible or not review_feedback(review):
-        return {}
-    return dict(review_key=key, review_report=review['report'],
-                review_coverage_evidence=review.get('coverage_evidence'))
+    for _, key in sorted(valid, reverse=True):
+        review = state[key]
+        # A verified review remains evidence even if its Coder handoff was blocked.
+        eligible = review.get('status') == 'done' or (
+            review.get('status') == 'blocked' and (review.get('reviewed_at') or review.get('reason') == 'review'))
+        if eligible and review_feedback(review):
+            return dict(review_key=key, review_report=review['report'],
+                        review_coverage_evidence=review.get('coverage_evidence'))
+        if not for_re_review or (review.get('review_verified') and review.get('verdict') == 'clear'):
+            break
+    return {}
 
 
 def unresolved_findings(previous, checks):

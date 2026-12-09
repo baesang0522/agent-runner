@@ -74,8 +74,13 @@ class ReworkTests(unittest.TestCase):
         stack = ExitStack()
         stack.enter_context(patch.object(github, 'api', side_effect=self.api))
         stack.enter_context(patch.object(github, 'pages', side_effect=self.pages))
-        stack.enter_context(patch.object(selection, 'label_authorization',
-                                        side_effect=lambda n, label, **kw: self.grant if n == 9 else self.review_grant))
+        def authorize(number, label, *, timing=None):
+            grant = self.grant if number == 9 else self.review_grant
+            if grant and timing is not None:
+                timing['authorized_at'] = '2026-12-01T00:00:00Z'
+            return grant
+
+        stack.enter_context(patch.object(selection, 'label_authorization', side_effect=authorize))
         return stack
 
     def candidate(self):
@@ -353,8 +358,14 @@ class ReworkTests(unittest.TestCase):
         self.run_worker(lambda *args, **kwargs: self.fail('stale reservation ran'), stale_entry['id'])
         self.assertEqual(queue.read(self.root)['entries'][0]['status'], 'cancelled')
         self.assertNotIn(key, self.state)
+        self.state['coder'].pop('authorized_at')
+        storage.save(self.root / 'state.json', self.state)
         with self.mocked_github(), patch.object(repository, 'prerequisites'):
             entry, = scheduler.scan(data)['entries']
+        rebuilt = dict(data, mail_root=str(self.root / 'rebuilt'))
+        rebuilt_entry, = queue.synchronize(rebuilt, {'test': [(entry['key'], entry['task'])]})['entries']
+        self.assertEqual((rebuilt_entry['status'], rebuilt_entry['requested_at']),
+                         ('pending', '2026-12-01T00:00:00Z'))
         self.state = storage.load_state(self.root)
         self.assertNotIn(key, self.state)
         self.assertEqual(self.state['coder']['used_rework_attempts'], 1)
@@ -386,6 +397,25 @@ class ReworkTests(unittest.TestCase):
         self.review_grant = 10
         old = self.add_feedback(grant=10, source_key='coder', findings=['existing finding'])
         self.review_grant = 11
+        storage.save(self.root / 'state.json', self.state)
+
+        def incomplete(*args, **kwargs):
+            return dict(outcome='done', verdict='incomplete', findings=[], coverage='incomplete',
+                        coverage_evidence='test unavailable', report='incomplete'), 'logs'
+
+        with self.local_transport():
+            self.run_worker(incomplete)
+        self.assertEqual(evidence.feedback(self.state, 10, self.pr['head']['sha']), {})
+        previous_base = self.pr['base']['sha']
+        self.pr['base']['sha'] = 'f' * 40
+        self.behind = 1
+        self.review_grant = None
+        self.assertEqual(self.candidate(), [])
+        self.review_grant = 12
+        _, candidate = self.candidate()[0]
+        self.assertEqual(candidate['prior_review']['review_key'], old)
+        self.pr['base']['sha'] = previous_base
+        self.behind = 0
         key, _ = self.candidate()[0]
         starting = copy.deepcopy(self.state)
         for checks, expected in (([], 'blocked'),
@@ -408,7 +438,8 @@ class ReworkTests(unittest.TestCase):
                 feedback = evidence.feedback(self.state, 10, self.pr['head']['sha'])
                 if expected == 'blocked':
                     self.assertFalse(result.get('review_verified'))
-                    self.assertEqual(feedback['review_key'], old)
+                    pending = evidence.feedback(self.state, 10, self.pr['head']['sha'], for_re_review=True)
+                    self.assertEqual(pending['review_key'], old)
                 else:
                     self.assertTrue(result['review_verified'])
                     self.assertEqual(result['prior_review_checks'], checks)

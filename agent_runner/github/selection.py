@@ -85,11 +85,11 @@ def replaced_review_grant(grant, review):
 
 
 def reviewer_handoff(task, source, state):
-    current = evidence.feedback(state, source.get('pr'), task['head']) if source else {}
+    current = evidence.feedback(state, task['number'], task['head'], for_re_review=True)
     if not current:
         return evidence.handoff(source, state, task['head'])
     review = state[current['review_key']]
-    if task.get('review_verified') or not replaced_review_grant(task.get('grant'), review):
+    if task.get('review_verified') or not task.get('grant') or task['grant'] == review.get('grant'):
         raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
     previous = {f'finding-{i}': finding for i, finding in enumerate(evidence.findings(review), 1)}
     return dict(evidence.handoff(source, state, task['head']),
@@ -176,13 +176,20 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
         legacy = unfinished[0] if len(unfinished) == 1 and old_limit(unfinished[0]) else None
         if unfinished and not legacy:
             continue
-        feedback = evidence.feedback(state, n, pr['head']['sha'])
-        feedback_review = state.get(feedback.get('review_key'), {})
-        reapproved = replaced_review_grant(grant, feedback_review)
+        head = pr['head']['sha']
+        feedback = evidence.feedback(state, n, head)
+        pending_feedback = feedback or evidence.feedback(state, n, head, for_re_review=True)
+        feedback_review = state.get(pending_feedback.get('review_key'), {})
+        reapproved = bool(grant and pending_feedback and grant != feedback_review.get('grant')
+                          and (feedback_review.get('grant') or not feedback))
         managed_timing = {}
-        if (managed and not reapproved and issue_number == managed.get('number') and managed.get('grant')
-                and managed.get('worktree') and managed.get('head') == pr['head']['sha']
-                and label_authorization(issue_number, context.LABELS['coder'], timing=managed_timing) == managed['grant']):
+        managed_authorized = (managed and issue_number == managed.get('number') and managed.get('grant')
+                              and managed.get('worktree') and managed.get('head') == head
+                              and label_authorization(issue_number, context.LABELS['coder'],
+                                                      timing=managed_timing) == managed['grant'])
+        if managed_authorized and not reapproved:
+            if pending_feedback and not feedback:
+                continue
             latest = pr if only_pr else github.api(f'repos/{context.REPO}/pulls/{n}')
             if sync_external:
                 pulls[index] = latest
@@ -236,9 +243,9 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
             if key not in state:
                 if issue_number:
                     timing['issue'] = issue_number
+                if reapproved or (managed and managed.get('rework')):
+                    timing['re_review'] = True
                 if managed:
-                    if managed.get('rework') or reapproved:
-                        timing['re_review'] = True
                     timing['source_key'] = managed_key
                     timing['issue'] = managed.get('number')
                     timing['authorized_at'] = managed.get('authorized_at') or managed_timing.get('authorized_at')
@@ -281,8 +288,8 @@ def validate(task, state):
     if task.get('source_key') in storage.retired_coders(state):
         raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
     source = state.get(task.get('source_key'))
+    task.update(reviewer_handoff(task, source, state))
     if source:
-        task.update(reviewer_handoff(task, source, state))
         issue = github.api(f'repos/{context.REPO}/issues/{source["number"]}')
         if (issue['state'] != 'open' or not source.get('grant')
                 or label_authorization(source['number'], context.LABELS['coder']) != source['grant']):
