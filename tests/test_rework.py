@@ -35,6 +35,8 @@ class StateLocationTests(unittest.TestCase):
 class ReworkTests(unittest.TestCase):
     def passed(self, task, head):
         return [dict(id=name, head=head, status='passed', reproduction='failed before fix',
+                     root_cause='shared parser discards zero' if name.startswith('finding-') else '',
+                     related_paths=f'checked input path for {name}' if name.startswith('finding-') else '',
                      fix='fixed and covered by test_panel', command='python -m unittest', result='passed')
                 for name in task['targets']]
 
@@ -1605,6 +1607,73 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.pushes, 1)
 
+    def legacy_finding_checkpoint(self, *, published):
+        self.make_repo()
+        self.add_feedback()
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        self.lose_response = published
+        self.fail_push = not published
+
+        def execute(root, key, task, path, state, slot=None):
+            if task['rework_phase'] == 'edit':
+                (path / 'coder.txt').write_text('review fix\n')
+                return self.edit_result('coder.txt')
+            return self.verified(path, task)
+
+        with self.local_transport():
+            self.run_worker(execute)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'blocked')
+        self.assertEqual(record['checkpoint']['head'], record['push_head'])
+        self.assertEqual(self.pr['head']['sha'], record['push_head'] if published else record['head'])
+        self.assertIn('finding-1', record['targets'])
+        for row in record['checks']:
+            del row['root_cause'], row['related_paths']
+        storage.save(self.root / 'state.json', self.state)
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        self.fail_push = False
+        return key, record['checks']
+
+    def test_legacy_finding_retry_after_lost_response_hands_off_original_checks(self):
+        key, checks = self.legacy_finding_checkpoint(published=True)
+        with self.local_transport():
+            self.run_worker(lambda *a, **kw: self.fail('Coder ran twice'))
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
+        self.assertEqual(self.pushes, 1)
+        (_, review), = self.candidate()
+        self.assertEqual(review['role'], 'reviewer')
+        self.assertEqual(review['rework_evidence']['checks'], checks)
+
+    def test_legacy_finding_retry_after_lost_response_rejects_extra_push_url(self):
+        key, _ = self.legacy_finding_checkpoint(published=True)
+        self.git('remote', 'set-url', '--push', 'origin', self.git('remote', 'get-url', 'origin'))
+        self.git('remote', 'set-url', '--push', '--add', 'origin', str(self.root / 'other.git'))
+        with self.local_transport():
+            self.run_worker(lambda *a, **kw: self.fail('Coder ran twice'))
+        record = self.state[key]
+        self.assertEqual((record['status'], record.get('reason')), ('blocked', 'permission'))
+        self.assertIn('push 대상', record['error'])
+        self.assertEqual(self.pushes, 1)
+
+    def test_legacy_finding_retry_before_publication_requires_analysis(self):
+        key, checks = self.legacy_finding_checkpoint(published=False)
+
+        def verify(root, key, task, path, state, slot=None):
+            self.assertEqual(task['rework_phase'], 'verify')
+            result, folder = self.verified(path, task)
+            result['checks'] = checks
+            return result, folder
+
+        with self.local_transport():
+            self.run_worker(verify)
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+        self.assertIn('finding-1 누락 root_cause, related_paths', record['error'])
+        self.assertEqual(self.pr['head']['sha'], record['head'])
+        self.assertEqual(getattr(self, 'pushes', 0), 0)
+
     def check_lost_feedback_push_response_and_base_drift(self, *, new_feedback=False):
         self.make_repo()
         review_key = self.add_feedback()
@@ -1876,6 +1945,11 @@ class ReworkTests(unittest.TestCase):
             if task['rework_phase'] == 'verify':
                 self.assertEqual(task['targets']['finding-2']['acceptance'], 'expected behavior for second')
                 self.assertEqual(sum(k.startswith('prior-') for k in task['targets']), 2 * (reviews - 1))
+                for name, target in task['targets'].items():
+                    if name.startswith('prior-'):
+                        original_id = name[name.rindex('finding-'):]
+                        self.assertEqual(target['related_paths'], f'checked input path for {original_id}')
+                        self.assertEqual(target['root_cause'], 'shared parser discards zero')
                 result, folder = self.verified(path, task)
                 if invalidate and reviews == rejects:
                     invalidate(result['checks'])
@@ -1923,6 +1997,34 @@ class ReworkTests(unittest.TestCase):
 
     def test_missing_finding_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows.pop(), 'finding-2 결과 누락')
+
+    def test_shared_fix_still_requires_evidence_for_each_path_before_push(self):
+        self.assert_handoff_stopped(lambda rows: rows[-1].update(related_paths='  '),
+                                    'finding-2 누락 related_paths')
+
+    def test_initial_coder_hands_off_acceptance_and_boundary_tests_in_pr(self):
+        text = prompts.prompt(dict(role='coder', number=9), self.path)
+        for expected in ('Issue 완료 조건', '경계값', '예외', 'PR 본문', '기대 결과', '대체 검증'):
+            self.assertIn(expected, text)
+
+    def test_published_legacy_checks_reach_reviewer_but_cannot_verify_a_new_push(self):
+        source = self.state['coder']
+        key = self.add_feedback(findings=['first'])
+        source.update(rework=True, review_key=key, review_report=self.state[key]['report'])
+        source['targets'] = evidence.targets(source, self.state)
+        source['checks'] = self.passed(source, source['head'])
+        for check in source['checks']:
+            del check['root_cause'], check['related_paths']
+        row = source['checks'][-1]
+        review = dict(role='reviewer', number=10, head=source['head'], base=source['base'])
+        handoff = evidence.handoff(source, self.state, source['head'])
+        self.assertIn(row['fix'], prompts.prompt(dict(review, **handoff), self.path))
+        self.assertNotIn('root_cause', handoff['rework_evidence']['checks'][-1])
+        with self.assertRaisesRegex(failures.Blocked, 'finding-1 누락 root_cause, related_paths'):
+            evidence.verify(source, source['targets'], source['head'])
+        row['related_paths'] = 'checked both entry points'
+        with self.assertRaisesRegex(failures.Blocked, 'finding-1 누락 root_cause'):
+            evidence.handoff(source, self.state, source['head'])
 
     def test_old_regression_failure_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows[1].update(status='failed', result='regression'), '미해결 regression')
@@ -2389,9 +2491,14 @@ class ReworkTests(unittest.TestCase):
         self.assertTrue(all(r['review_completed'] for r in reviews))
         self.assertNotEqual(reviews[0]['head'], reviews[1]['head'])
         self.assertEqual(reviews[1]['prior_review']['head'], reviews[0]['head'])
+        handoff = reviews[1]['rework_evidence']
         for key, item in reviews[0]['findings'].items():
             self.assertEqual(reviews[1]['findings'][key], dict(item, status='resolved',
                                                                check_evidence='checked on current SHA'))
+            self.assertEqual(handoff['targets'][key]['acceptance'], item['acceptance'])
+            check, = (row for row in handoff['checks'] if row['id'] == key)
+            self.assertEqual((check['head'], check['root_cause'], check['related_paths']),
+                             (reviews[1]['head'], 'shared parser discards zero', f'checked input path for {key}'))
 
     def test_feedback_is_fixed_and_reviewed_without_auto_merge(self):
         self.run_feedback_pipeline(rejects=1, auto_merge=False)

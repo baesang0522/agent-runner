@@ -3,7 +3,7 @@
 
 import json
 
-from agent_runner.execution.evidence import BLOCKER_CATEGORIES, FINDING_FIELDS
+from agent_runner.execution.evidence import ANALYSIS_FIELDS, BLOCKER_CATEGORIES, FINDING_FIELDS
 from agent_runner.projects import context
 from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
 
@@ -24,7 +24,7 @@ SCHEMA = {'type': 'object', 'properties': {
 
 
 CHECK_FIELDS = {name: {'type': 'string'} for name in
-                ('id', 'head', 'reproduction', 'fix', 'command', 'result')}
+                ('id', 'head', 'reproduction', 'fix', *ANALYSIS_FIELDS, 'command', 'result')}
 CHECK_FIELDS['status'] = {'type': 'string', 'enum': ['passed', 'failed', 'skipped', 'unresolved']}
 CHECKS = {'type': 'array', 'items': {'type': 'object', 'properties': CHECK_FIELDS,
                                     'required': list(CHECK_FIELDS), 'additionalProperties': False}}
@@ -90,6 +90,10 @@ GitHub Approve·병합·보호 규칙 변경·강제 push·Worktree 삭제는 Ag
 기존 수정을 보존하고 미완료 검증부터 이어간다. 최종 코드에서 필수 검증 전체를 확인한다.
 """
     if task['role'] == 'coder':
+        common += '''변경은 요청 범위에 한정한다. 무관한 기능 확장·리팩터링을 하지 않는다.
+CI 통과를 위해 기존 테스트를 삭제·skip하거나 단언을 완화하지 않는다. 요구사항 변경으로 테스트를 바꿔야 하면
+기존 검증 대상, 변경 근거, 대체 검증 위치·결과 또는 제거가 정당한 이유를 보고한다.
+'''
         if task.get('rework'):
             common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 시도: {task['rework_attempt']}/{MAX_REWORK_ATTEMPTS}.
 기존 Issue #{task['number']}·PR·브랜치·Worktree를 재사용한다. 새 PR을 만들지 않는다.
@@ -117,11 +121,13 @@ GitHub 댓글·리뷰를 게시하지 않는다. verdict는 not_applicable, merg
 충돌의 index 단계와 양쪽 변경·Issue 요구사항을 확인해 Worktree 안의 파일만 수정한다.
 이번 수정 대상은 아래 미해결 필수 지적이다. 각 완료 조건과 검증 방법을 따른다.
 {json.dumps(findings, ensure_ascii=False)}
-수정할 지적 전체를 먼저 재현하고 같은 원인의 다른 진입점도 확인해 한 번에 수정한다.
+각 지적의 발생 조건을 재현하고 근본 원인을 코드에서 찾는다. 같은 로직의 호출부와 유사 경로를 추적해
+어디에 같은 결함이 있는지 확인한다. 같은 원인의 지적은 함께 수정하되 각 ID와 완료 조건을 유지한다.
+Reviewer의 검증 입력·기대 결과를 재현 테스트로 만들고 관련 경계값·예외와 다른 진입점의 회귀 테스트를 추가한다.
 충돌 의미, 이름 변경, 바이너리의 해결 근거가 불분명하면 현재 진행분을 보존하고 blocked로 반환한다.
 changes에는 의도적으로 수정한 각 파일의 상대 경로 path와 최종 바이트의 SHA-256 소문자 hex를 기록한다.
 환경 문제로 편집을 중단해도 현재까지의 changes를 기록한다. 편집이 완료되면 done으로 인계하고 최종 커밋에서 필수 검증한다.
-삭제는 sha256에 deleted를 기록한다. report에 지적별 재현·수정 근거와 회귀 테스트 위치를 적는다. 주변 파일·캐시를 포함하지 않는다.
+삭제는 sha256에 deleted를 기록한다. report에 ID별 근본 원인, 확인한 경로와 영향, 수정 근거, 테스트 위치·결과를 적는다. 주변 파일·캐시를 포함하지 않는다.
 '''
             common += f'''실행기가 완성한 최종 HEAD {tx.get('commit', task['head'])}에서 파일을 수정하지 않고 검증한다.
 파일 수정 단계의 근거: {tx.get('edit_report', '')}
@@ -136,8 +142,10 @@ pre-push 훅이 없어도 dry-run 종료 코드가 0이면 push_dry_run_passed�
 회귀 테스트를 찾아 재실행하고 확인할 수 없는 항목은 unresolved로 이유를 남긴다.
 최종 커밋에서 현재·이전 회귀 테스트와 필수 검증을 함께 실행한다. 이후 커밋이 바뀌면 전부 다시 실행한다.
 checks에는 아래 ID마다 한 건씩 최종 전체 SHA(head), 실제 명령(command), 결과(result), 상태(status)를 쓴다.
-command-N과 이전 항목에 지정된 command는 표시된 명령을 그대로 실행·기록한다. finding-N은 재현 결과(reproduction), 수정(fix),
-회귀 테스트 위치도 남긴다. 해당 없는 reproduction과 fix는 빈 문자열로 둔다.
+command-N과 이전 항목에 지정된 command는 표시된 명령을 그대로 실행·기록한다. finding-N마다 reproduction에 수정 전 재현 결과,
+root_cause에 코드 위치와 근본 원인, related_paths에 확인한 호출부·유사 경로와 각각의 영향 또는 제외 근거를 쓴다.
+fix에 수정 근거와 회귀 테스트 위치를, result에 완료 조건별 입력·기대 결과와 실제 결과(관련 경계값·예외 포함)를 기록한다.
+지적 외 항목에서 해당 없는 reproduction, root_cause, related_paths, fix는 빈 문자열로 둔다.
 같은 검증으로 여러 항목을 확인해도 각 ID에 근거를 연결한다. 이전 회귀가 여러 개면 모두 대조한다.
 모든 항목이 passed일 때만 done이다. 실패·미실행·미해결이면 blocked와 항목별 이유를 남긴다.
 '''
@@ -147,6 +155,8 @@ command-N과 이전 항목에 지정된 command는 표시된 명령을 그대로
         return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의
 구현·테스트·커밋·push·PR 생성까지 요청했다. issue-implement와 pr-create, commit-message 스킬을 사용한다.
 이미 준비한 Issue 전용 Worktree를 재사용한다. 기존 변경이 있으면 출처를 확인하고 보존한다.
+구현 전에 Issue 완료 조건별 입력·기대 결과와 주요 경계값·예외를 정하고 테스트로 확인한다.
+공유 로직의 호출부와 유사 경로도 확인한다. PR 본문과 report에 각 완료 조건을 테스트 위치·실행 명령·실제 결과와 연결하고 미검증 사유를 적는다.
 위 프로젝트 명령과 AGENTS.md의 필수 검증을 실행한다. 다른 프로젝트의 테스트를 대신 실행하지 않는다.
 재생성 가능한 의존성·캐시는 가능한 한 Worktree 밖에 둔다. 파일 보존 조건을 우회하지 않는다. verdict는 not_applicable, merge_title은 빈 문자열이다.
 PR은 {context.BASE} 대상으로 기존 PR을 재사용하며 Closes #{task['number']}를 명시한다.
@@ -160,11 +170,13 @@ PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR
                        f"이번 두 SHA에 대한 사용자 결정은 {action}이다. 사용자 지정 범위는 다음과 같다.\n{decision['scope']}")
     prior = task.get('prior_review')
     if not prior:
-        instruction += '\n최초 리뷰에서는 Issue 요구사항·완료 조건, 변경 코드·호출부·영향 범위·기존 테스트를 종합 검토하고 차단 사유를 한 번에 정리한다.'
+        instruction += '\n최초 리뷰에서는 PR 본문의 완료 조건별 검증 결과를 Issue 요구사항·경계값·예외와 대조하고 변경 코드·호출부·영향 범위·기존 테스트를 종합 검토한다. 차단 사유는 한 번에 정리한다.'
     else:
         instruction += f'''
 
 재리뷰에서는 기존 지적의 완료 조건부터 확인하고 이전 head/base 이후 변경·호출부·영향 범위와 수정으로 생긴 회귀를 검토한다.
+각 ID의 근본 원인과 관련 경로를 실제 diff·테스트와 대조한다. 공유 수정이면 각 경로의 기대 동작을 독립 확인한다.
+구버전 기록에 분석 근거가 없으면 코드와 테스트에서 확인하고 확인할 수 없는 지적은 needs_evidence로 남긴다.
 이전 리뷰의 보고와 지적은 검증 자료다. 이전 항목의 코드·입력·환경·검증 범위가 동일함을 확인한 경우에만
 근거를 재사용하고, 무엇을 대조했는지 evidence에 적는다. 필수 테스트는 현재 SHA에서 실행하고 최신 CI를 확인한다.
 기존 항목은 해결된 것도 같은 ID로 확인한다. 선택 사항인 follow_up은 확인했을 때만 상태를 갱신한다.

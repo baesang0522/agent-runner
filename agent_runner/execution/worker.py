@@ -192,6 +192,12 @@ def recovery_target(root, record, *, base_changed=False):
     return dict(push_retries=count)
 
 
+def check_push_target(path):
+    push_url = system.run('git', 'remote', 'get-url', '--push', '--all', 'origin', cwd=path)
+    if push_url != f'https://github.com/{context.REPO}.git':
+        raise failures.Blocked('permission', '전용 저장소의 push 대상이 다르다.')
+
+
 def publish_rework(root, key, record):
     head = record['checkpoint']['head']
     if record.get('push_head') != head:
@@ -200,9 +206,7 @@ def publish_rework(root, key, record):
         storage.save_task(root, key, record)
     # Saving the push intent can wait for another worker's project lock.
     path = repository.check_rework_tree(root, record, head)
-    push_url = system.run('git', 'remote', 'get-url', '--push', '--all', 'origin', cwd=path)
-    if push_url != f'https://github.com/{context.REPO}.git':
-        raise failures.Blocked('permission', '전용 저장소의 push 대상이 다르다.')
+    check_push_target(path)
     pr = selection.rework_pr(record)
     if pr['head']['sha'] != head:
         # The Coder already ran a dry-run with project hooks enabled inside its sandbox.
@@ -346,8 +350,12 @@ def execute_verified(root, key, state, slot):
     storage.save_task(root, key, record)
     checkpoint = record.get('checkpoint')
     required = evidence.targets(record, state) if record.get('rework') else {}
+    published = (bool(checkpoint) and checkpoint['base'] == record['base']
+                 and checkpoint['head'] == record.get('push_head')
+                 and selection.rework_pr(record)['head']['sha'] == checkpoint['head'])
     if (not checkpoint or checkpoint['base'] != record['base'] or record.get('targets') != required
-            or evidence.problems(required, record.get('checks'), checkpoint['head'])):
+            or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):
+        published = False
         if record.get('rework'):
             record['targets'] = required
             record.pop('checks', None)
@@ -361,8 +369,11 @@ def execute_verified(root, key, state, slot):
             latest = storage.load_state(root)
             if rework_feedback(latest, record).get('review_key') != record.get('review_key'):
                 raise failures.Blocked('review', '검증 중 최신 리뷰가 변경됐다.')
-            evidence.verify(record, evidence.targets(record, latest), record['checkpoint']['head'])
-            publish_rework(root, key, record)
+            evidence.verify(record, evidence.targets(record, latest), record['checkpoint']['head'], published=published)
+            if published:
+                check_push_target(path)
+            else:
+                publish_rework(root, key, record)
         record.update(verification.verify_result(record, path))
 
 
