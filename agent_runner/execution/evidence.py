@@ -6,6 +6,7 @@ from agent_runner.runtime import errors as failures
 
 
 FINDING_FIELDS = ('problem', 'condition', 'impact', 'evidence', 'acceptance', 'verification')
+ANALYSIS_FIELDS = ('root_cause', 'related_paths')
 BLOCKER_CATEGORIES = ('requirement', 'regression', 'critical', 'protection')
 
 
@@ -235,7 +236,8 @@ def targets(task, state):
                 if name.startswith('finding-'):
                     check = previous.get(name, {})
                     required[f'prior-{key}-{name}'] = dict(
-                        finding=item, fix=check.get('fix'), command=check.get('command'), result=check.get('result'))
+                        finding=item, fix=check.get('fix'), command=check.get('command'), result=check.get('result'),
+                        **{field: check[field] for field in ANALYSIS_FIELDS if field in check})
         else:
             report = old.get('review_report') or old.get('report') or '회귀 근거 없음'
             for i, item in enumerate(findings({'report': report}).values(), 1):
@@ -255,9 +257,12 @@ def targets(task, state):
     return required
 
 
-def problems(required, checks, head):
+def problems(required, checks, head, *, published=False):
     if not isinstance(checks, list):
         return ['검증 결과 목록 누락']
+    # Old published batches predate both analysis fields on every row.
+    legacy = published and not any(field in row for row in checks if isinstance(row, dict)
+                                   for field in ANALYSIS_FIELDS)
     errors = []
     seen = set()
     for check in checks:
@@ -269,6 +274,8 @@ def problems(required, checks, head):
         fields = ['command', 'result']
         if name.startswith('finding-'):
             fields.extend(['reproduction', 'fix'])
+            if not legacy:
+                fields.extend(ANALYSIS_FIELDS)
         missing = [f for f in fields if not isinstance(check.get(f), str) or not check[f].strip()]
         if missing:
             errors.append(f"{name} 누락 {', '.join(missing)}")
@@ -285,8 +292,8 @@ def problems(required, checks, head):
     return errors
 
 
-def verify(task, required, head):
-    errors = problems(required, task.get('checks'), head)
+def verify(task, required, head, *, published=False):
+    errors = problems(required, task.get('checks'), head, published=published)
     if task.get('targets') != required:
         errors.append('검증 대상 변경')
     if errors:
@@ -297,5 +304,5 @@ def handoff(source, state, head):
     if not source or not source.get('rework'):
         return {}
     required = targets(source, state)
-    verify(source, required, head)
+    verify(source, required, head, published=True)
     return {'rework_evidence': {'targets': required, 'checks': source['checks']}}

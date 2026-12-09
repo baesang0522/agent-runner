@@ -35,6 +35,8 @@ class StateLocationTests(unittest.TestCase):
 class ReworkTests(unittest.TestCase):
     def passed(self, task, head):
         return [dict(id=name, head=head, status='passed', reproduction='failed before fix',
+                     root_cause='shared parser discards zero' if name.startswith('finding-') else '',
+                     related_paths=f'checked input path for {name}' if name.startswith('finding-') else '',
                      fix='fixed and covered by test_panel', command='python -m unittest', result='passed')
                 for name in task['targets']]
 
@@ -1842,6 +1844,11 @@ class ReworkTests(unittest.TestCase):
             if task['rework_phase'] == 'verify':
                 self.assertEqual(task['targets']['finding-2']['acceptance'], 'expected behavior for second')
                 self.assertEqual(sum(k.startswith('prior-') for k in task['targets']), 2 * (reviews - 1))
+                for name, target in task['targets'].items():
+                    if name.startswith('prior-'):
+                        original_id = name[name.rindex('finding-'):]
+                        self.assertEqual(target['related_paths'], f'checked input path for {original_id}')
+                        self.assertEqual(target['root_cause'], 'shared parser discards zero')
                 result, folder = self.verified(path, task)
                 if invalidate and reviews == rejects:
                     invalidate(result['checks'])
@@ -1889,6 +1896,34 @@ class ReworkTests(unittest.TestCase):
 
     def test_missing_finding_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows.pop(), 'finding-2 결과 누락')
+
+    def test_shared_fix_still_requires_evidence_for_each_path_before_push(self):
+        self.assert_handoff_stopped(lambda rows: rows[-1].update(related_paths='  '),
+                                    'finding-2 누락 related_paths')
+
+    def test_initial_coder_hands_off_acceptance_and_boundary_tests_in_pr(self):
+        text = prompts.prompt(dict(role='coder', number=9), self.path)
+        for expected in ('Issue 완료 조건', '경계값', '예외', 'PR 본문', '기대 결과', '대체 검증'):
+            self.assertIn(expected, text)
+
+    def test_published_legacy_checks_reach_reviewer_but_cannot_verify_a_new_push(self):
+        source = self.state['coder']
+        key = self.add_feedback(findings=['first'])
+        source.update(rework=True, review_key=key, review_report=self.state[key]['report'])
+        source['targets'] = evidence.targets(source, self.state)
+        source['checks'] = self.passed(source, source['head'])
+        for check in source['checks']:
+            del check['root_cause'], check['related_paths']
+        row = source['checks'][-1]
+        review = dict(role='reviewer', number=10, head=source['head'], base=source['base'])
+        handoff = evidence.handoff(source, self.state, source['head'])
+        self.assertIn(row['fix'], prompts.prompt(dict(review, **handoff), self.path))
+        self.assertNotIn('root_cause', handoff['rework_evidence']['checks'][-1])
+        with self.assertRaisesRegex(failures.Blocked, 'finding-1 누락 root_cause, related_paths'):
+            evidence.verify(source, source['targets'], source['head'])
+        row['related_paths'] = 'checked both entry points'
+        with self.assertRaisesRegex(failures.Blocked, 'finding-1 누락 root_cause'):
+            evidence.handoff(source, self.state, source['head'])
 
     def test_old_regression_failure_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows[1].update(status='failed', result='regression'), '미해결 regression')
@@ -2007,9 +2042,14 @@ class ReworkTests(unittest.TestCase):
         self.assertTrue(all(r['review_completed'] for r in reviews))
         self.assertNotEqual(reviews[0]['head'], reviews[1]['head'])
         self.assertEqual(reviews[1]['prior_review']['head'], reviews[0]['head'])
+        handoff = reviews[1]['rework_evidence']
         for key, item in reviews[0]['findings'].items():
             self.assertEqual(reviews[1]['findings'][key], dict(item, status='resolved',
                                                                check_evidence='checked on current SHA'))
+            self.assertEqual(handoff['targets'][key]['acceptance'], item['acceptance'])
+            check, = (row for row in handoff['checks'] if row['id'] == key)
+            self.assertEqual((check['head'], check['root_cause'], check['related_paths']),
+                             (reviews[1]['head'], 'shared parser discards zero', f'checked input path for {key}'))
 
     def test_feedback_is_fixed_and_reviewed_without_auto_merge(self):
         self.run_feedback_pipeline(rejects=1, auto_merge=False)
