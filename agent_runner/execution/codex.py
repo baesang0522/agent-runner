@@ -125,11 +125,13 @@ def execute(root, key, task, path, state, slot=None):
                                    pass_fds=(slot[1],) if slot else ())
         awake = None
         try:
-            state[key]['codex_pid'] = process.pid
+            codex_process = system.process_record(process.pid, 'codex_pid')
+            state[key].update(codex_process)
             if task.get('rework'):
                 state[key]['coder_started'] = True
             if slot:
-                storage.save(slot[0] / 'process.json', {'worker_pid': os.getpid(), 'codex_pid': process.pid})
+                storage.save(slot[0] / 'process.json',
+                             {**system.process_record(os.getpid(), 'worker_pid'), **codex_process})
             storage.save_task(root, key, state[key])
             awake = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-s', '-w', str(process.pid)])
             process.stdin.write(prompts.prompt(task, path))
@@ -153,6 +155,8 @@ def execute(root, key, task, path, state, slot=None):
                                    f'{cause}CLI 오류 확인: {folder / "execution.log"}')
         finally:
             stop_process(process)
+            for field in ('codex_pid', 'codex_pid_started_at'):
+                state[key].pop(field, None)
             if awake is not None:
                 awake.terminate()
                 awake.wait()

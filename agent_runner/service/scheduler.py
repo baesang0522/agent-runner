@@ -116,7 +116,7 @@ def schedule(path, data, project=None):
                             sys.executable, str(paths.HERE / 'runner.py'), '--config', str(path),
                             '--project', entry['project'], '--queue-id', entry['id'], 'once'])
                         children[entry['id']] = child
-                        entry.update(status='starting', worker_pid=child.pid)
+                        entry.update(system.process_record(child.pid, 'worker_pid'), status='starting')
                         occupied += 1
                         queue.save(root, current)
                 if not children:

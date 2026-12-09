@@ -1,6 +1,7 @@
 """Coder·Reviewer 결과와 최신 PR·CI·보호 규칙 검증."""
 import json
 import re
+import time
 from urllib.parse import quote
 
 from agent_runner.github import client as github, selection
@@ -14,6 +15,36 @@ def review_has_coverage(record):
             and isinstance(evidence, str) and bool(evidence.strip()))
 
 
+def remote_branch_head(path, branch):
+    if system.run('git', 'remote', 'get-url', 'origin', cwd=path) != f'https://github.com/{context.REPO}.git':
+        raise failures.Blocked('permission', '전용 저장소의 원격 주소가 다르다.')
+    ref = f'refs/heads/{branch}'
+    return system.run('git', 'ls-remote', '--heads', 'origin', ref, cwd=path).removesuffix(f'\t{ref}')
+
+
+def confirm_rework_head(task, path, branch, head, observed):
+    checkpoint = task.get('checkpoint')
+    if (observed['number'] != task['pr'] or observed['head']['ref'] != branch
+            or observed['head']['sha'] not in (task['head'], head)
+            or head == task.get('previous_head', task['head'])
+            or (checkpoint and head != checkpoint['head'])):
+        raise failures.Blocked('sha')
+
+    can_retry = checkpoint and head == task.get('push_head')
+    lookup = task if can_retry else dict(task, head=head)
+    for delay in (0, 1, 2, 4):
+        if delay:
+            time.sleep(delay)
+        pr = selection.rework_pr(lookup)
+        if checkpoint and remote_branch_head(path, branch) != head:
+            raise failures.Blocked('sha', '원격 브랜치가 저장한 푸시 SHA와 다르다.')
+        if pr['head']['sha'] == head:
+            return pr
+        if not can_retry:
+            raise failures.Blocked('sha')
+    raise failures.Blocked('sha', '원격 브랜치에는 푸시됐지만 GitHub PR의 HEAD가 아직 갱신되지 않았다.')
+
+
 def verify_result(task, path):
     if task['role'] == 'coder':
         branch = system.run('git', 'branch', '--show-current', cwd=path)
@@ -24,18 +55,15 @@ def verify_result(task, path):
         if len(prs) != 1 or not selection.trusted_pr(prs[0]):
             raise RuntimeError('완료한 Coder 작업과 일치하는 열린 PR이 없다.')
         pr = prs[0]
-        if system.run('git', 'rev-parse', 'HEAD', cwd=path) != pr['head']['sha']:
+        head = system.run('git', 'rev-parse', 'HEAD', cwd=path)
+        if task.get('rework'):
+            pr = confirm_rework_head(task, path, branch, head, pr)
+            for ancestor in (task['head'], task['base']):
+                system.run('git', 'merge-base', '--is-ancestor', ancestor, head, cwd=path)
+        elif head != pr['head']['sha']:
             raise RuntimeError('로컬 HEAD와 PR 원격 HEAD가 다르다.')
         if not re.search(rf'(?im)\bcloses\s+#{task["number"]}\b', pr.get('body') or ''):
             raise RuntimeError('PR 본문의 Issue 연결을 확인하지 못했다.')
-        if task.get('rework'):
-            if (pr['number'] != task['pr'] or pr['head']['ref'] != expected
-                    or pr['head']['sha'] == task.get('previous_head', task['head'])
-                    or (task.get('checkpoint') and pr['head']['sha'] != task['checkpoint']['head'])):
-                raise failures.Blocked('sha')
-            pr = selection.rework_pr(dict(task, head=pr['head']['sha']))
-            for ancestor in (task['head'], task['base']):
-                system.run('git', 'merge-base', '--is-ancestor', ancestor, pr['head']['sha'], cwd=path)
         return {'pr': pr['number'], 'head': pr['head']['sha'], 'base': pr['base']['sha']}
     pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
     if (not selection.trusted_pr(pr) or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base'])

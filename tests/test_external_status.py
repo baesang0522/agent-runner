@@ -9,7 +9,7 @@ from unittest.mock import patch
 from agent_runner.execution import worker
 from agent_runner.github import client as github, external, repository
 from agent_runner.notifications import mail
-from agent_runner.runtime import queue, state as storage
+from agent_runner.runtime import queue, state as storage, system
 from agent_runner.service import scheduler
 from menubar import bridge
 
@@ -90,6 +90,22 @@ class ExternalStatusTests(unittest.TestCase):
         result = self.scan()
         self.assertEqual([e['status'] for e in result['queue']], ['blocked'])
         self.assertEqual(result['tasks'][0]['status'], 'blocked')
+
+    def test_closed_pr_ignores_a_reused_codex_pid_in_queue_and_menubar(self):
+        process = system.process_record(os.getpid(), 'codex_pid')
+        records = {
+            'legacy': dict(role='reviewer', number=10, status='blocked', codex_pid=os.getpid(),
+                           finished_at='2026-01-01T00:00:00+00:00'),
+            'reused': dict(role='reviewer', number=11, status='blocked', **process),
+            'live': dict(role='reviewer', number=12, status='blocked', **process),
+        }
+        records['reused']['codex_pid_started_at'] -= 1
+        storage.save(self.state, records)
+        self.api.side_effect = lambda path: self.response('pulls', int(path.split('/')[-1]), merged=False)
+        result = self.scan()
+        expected = {10: 'pr_closed', 11: 'pr_closed', 12: 'blocked'}
+        self.assertEqual({r['number']: r['status'] for r in result['tasks']}, expected)
+        self.assertEqual({r['number']: r['status'] for r in result['queue']}, expected)
 
     def test_issue_label_changes_preserve_detail_recheck_interval(self):
         storage.save(self.state, {'issue-1-1': dict(role='coder', number=1, grant=1, status='blocked')})

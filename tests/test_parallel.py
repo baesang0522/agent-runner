@@ -312,11 +312,24 @@ class ParallelTests(unittest.TestCase):
             with storage.worker_slot(self.project):
                 self.fail('orphan slot reused')
 
+    def test_reused_pid_does_not_reserve_worker_slot(self):
+        folder = self.common / 'workers' / '0'
+        folder.mkdir(parents=True)
+        old = system.process_record(os.getpid(), 'codex_pid')
+        old['codex_pid_started_at'] -= 1
+        storage.save(folder / 'process.json', old)
+        with storage.worker_slot(self.project) as slot:
+            self.assertEqual(slot[0], folder)
+            self.assertEqual(json.loads((folder / 'process.json').read_text()),
+                             system.process_record(os.getpid(), 'worker_pid'))
+        self.assertFalse((folder / 'process.json').exists())
+
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()
         child.poll.return_value = None
         self.project.mkdir()
-        with storage.worker_slot(self.project) as slot, \
+        with patch.object(system, 'process_started_at', return_value=1_800_000_000_000_000), \
+                storage.worker_slot(self.project) as slot, \
                 patch.object(system, 'on_ac_power', return_value=True), \
                 patch.object(time, 'monotonic', side_effect=[0, 4000]), \
                 patch.object(subprocess, 'Popen', side_effect=[child, awake]) as popen, \

@@ -103,8 +103,10 @@ def snapshot(path):
                 # Metrics can finish before state is saved, but cannot override a later retry request.
                 if status == 'running':
                     status = metric.get('status', status)
-                worker = record.get('worker_pid') or metric.get('runner_pid')
-                live = status == 'running' and system.pid_alive(worker or record.get('codex_pid'))
+                live = status == 'running' and (
+                    system.recorded_pid_alive(record, 'worker_pid')
+                    or system.recorded_pid_alive(record, 'codex_pid')
+                    or (not record.get('worker_pid') and system.recorded_pid_alive(metric, 'runner_pid')))
                 if status == 'running' and not live:
                     status = 'interrupted'
                 stages = metric.get('stages', [])

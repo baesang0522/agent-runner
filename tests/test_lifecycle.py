@@ -267,6 +267,39 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(os, 'killpg', side_effect=ProcessLookupError), patch.object(os, 'kill', side_effect=ProcessLookupError):
             self.assertFalse(system.pid_alive(123))
 
+    def test_tracked_orphan_group_survives_leader_exit_but_not_pid_reuse(self):
+        process = {'codex_pid': 123, 'codex_pid_started_at': 1_000_000}
+        with patch.object(os, 'killpg') as group, patch.object(system, 'process_started_at', return_value=None):
+            self.assertTrue(system.recorded_pid_alive(process, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+        with patch.object(os, 'killpg') as group, \
+                patch.object(system, 'process_started_at', side_effect=[None, 2_000_000]):
+            self.assertFalse(system.recorded_pid_alive(process, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+
+    def test_finished_legacy_record_still_protects_a_live_orphan_group(self):
+        record = dict(status='blocked', finished_at='2026-01-01T00:00:00+00:00', codex_pid=123)
+        with patch.object(os, 'killpg') as group, patch.object(system, 'process_started_at', return_value=None):
+            self.assertTrue(system.recorded_pid_alive(record, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+        with patch.object(os, 'killpg') as group, \
+                patch.object(system, 'process_started_at', side_effect=[None, 1_800_000_000_000_000]):
+            self.assertFalse(system.recorded_pid_alive(record, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+
+    def test_missing_captured_start_still_protects_a_leaderless_codex_group(self):
+        with patch.object(system, 'process_started_at', return_value=None):
+            codex_record = system.process_record(123, 'codex_pid')
+            worker_record = system.process_record(123, 'worker_pid')
+            with patch.object(os, 'killpg') as group:
+                self.assertTrue(system.recorded_pid_alive(codex_record, 'codex_pid'))
+                self.assertFalse(system.recorded_pid_alive(worker_record, 'worker_pid'))
+            group.assert_called_once_with(123, 0)
+        with (patch.object(system, 'process_started_at', return_value=1_800_000_000_000_000),
+              patch.object(os, 'killpg') as group):
+            self.assertFalse(system.recorded_pid_alive(codex_record, 'codex_pid'))
+            group.assert_not_called()
+
     def test_timeout_stops_child_and_sleep_prevention(self):
         mail.configure(self.root, 'a@example.com', 'b@example.com', 1)
         process, awake = MagicMock(pid=123), MagicMock()
@@ -274,6 +307,7 @@ class LifecycleTests(unittest.TestCase):
         state = {'key': {}}
         with patch.object(system, 'on_ac_power', return_value=True), \
                 patch.object(time, 'monotonic', side_effect=[0, 61]), \
+                patch.object(system, 'process_started_at', return_value=1_800_000_000_000_000), \
                 patch.object(subprocess, 'Popen', side_effect=[process, awake]), patch.object(codex, 'stop_process') as stop:
             with self.assertRaisesRegex(failures.Blocked, '제한 시간'):
                 codex.execute(self.root, 'key', {'role': 'coder', 'number': 9}, self.root, state)

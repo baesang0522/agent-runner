@@ -8,7 +8,7 @@ import time
 import uuid
 
 from agent_runner.projects import context
-from agent_runner.runtime import state as storage
+from agent_runner.runtime import state as storage, system
 
 
 def metrics_dir(root):
@@ -43,7 +43,7 @@ def start_timing(root, key, record):
         'issue': record['number'] if record['role'] == 'coder' else record.get('issue'),
         'authorized_at': record.get('authorized_at'), 'handoff_at': record.get('handoff_at'),
         'started_at': record['started_at'], 'finished_at': None, 'duration_seconds': None,
-        'runner_pid': os.getpid(), 'stages': [],
+        **system.process_record(os.getpid(), 'runner_pid'), 'stages': [],
     }
     started = time.monotonic()
     save_timing(root, record)
@@ -119,12 +119,8 @@ def timing_status(root, key=None):
             continue
         path = metrics_dir(root) / f'{uuid.UUID(metric["run_id"]).hex}.json'
         metric = read_timing(root, metric)
-        running = metric['status'] == 'running' and not metric.get('interrupted_at')
-        if running:
-            try:
-                os.kill(metric['runner_pid'], 0)
-            except OSError:
-                running = False
+        running = (metric['status'] == 'running' and not metric.get('interrupted_at')
+                   and system.recorded_pid_alive(metric, 'runner_pid'))
         now = datetime.now(timezone.utc)
         def duration(item):
             seconds = item.get('duration_seconds')

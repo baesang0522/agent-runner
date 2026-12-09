@@ -26,7 +26,7 @@ def has_local_work(record, status):
     return (record.get('stage') == 'cleanup' or record.get('cleanup')
             or record.get('reason') in ('cleanup', 'active_process') or record.get('merge_commit')
             or (status != 'pr_closed' and record.get('merge_attempted'))
-            or any(system.pid_alive(record.get(p)) for p in ('worker_pid', 'codex_pid')))
+            or any(system.recorded_pid_alive(record, p) for p in ('worker_pid', 'codex_pid')))
 
 
 def display_status(record, repo):

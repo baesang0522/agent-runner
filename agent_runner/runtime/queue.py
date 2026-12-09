@@ -58,7 +58,7 @@ def record_status(record, repo):
     if closed:
         return closed, ''
     status = record.get('status', 'blocked')
-    if status == 'running' and not any(system.pid_alive(record.get(p)) for p in ('worker_pid', 'codex_pid')):
+    if status == 'running' and not any(system.recorded_pid_alive(record, p) for p in ('worker_pid', 'codex_pid')):
         return 'blocked', 'interrupted'
     if status == 'retry_pending':
         return 'pending', ''
@@ -226,7 +226,7 @@ def reconcile(queue, data, discovered=None, observations=None):
                     and external.target_of(entry['task'], state, repo) in completed
                     and not external.has_local_work(entry['task'], 'external_merged')):
                 entry.update(status='cancelled', reason='pr_completed')
-            if entry['status'] == 'starting' and not system.pid_alive(entry.get('worker_pid')):
+            if entry['status'] == 'starting' and not system.recorded_pid_alive(entry, 'worker_pid'):
                 entry.update(status='pending', reason='dispatch_interrupted')
             if (entry['repo'].lower() == repo and entry['status'] in ('blocked', 'awaiting', 'pending')
                     and (entry['key'] in retired or entry['task'].get('source_key') in retired)
