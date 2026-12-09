@@ -173,7 +173,7 @@ def discover(root, state, **options):
 
 def recovery_target(root, record, *, base_changed=False):
     checkpoint = record['checkpoint']
-    repository.check_rework_tree(root, record, checkpoint['head'])
+    path = repository.check_rework_tree(root, record, checkpoint['head'])
     pr = selection.rework_pr(record, refresh_base=True)
     base, remote = pr['base']['sha'], pr['head']['sha']
     if base_changed and base == record['base']:
@@ -183,8 +183,12 @@ def recovery_target(root, record, *, base_changed=False):
         if count > selection.MAX_BASE_RECOVERIES:
             raise failures.Blocked('base_limit')
         return dict(base=base, head=remote, push_head=None, base_recoveries=count, push_retries=0)
-    if checkpoint['head'] == remote == record.get('push_head'):
-        return {}
+    if checkpoint['head'] == record.get('push_head'):
+        actual = verification.remote_branch_head(path, pr['head']['ref']) if remote != checkpoint['head'] else remote
+        if actual == checkpoint['head']:
+            return {}
+        if actual != remote:
+            raise failures.Blocked('sha', '원격 브랜치가 확인한 PR HEAD 또는 저장한 푸시 SHA와 다르다.')
     if record.get('reason') == 'tests' and not record.get('push_head'):
         return {}
     count = record.get('push_retries', 0) + 1

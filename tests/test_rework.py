@@ -1650,6 +1650,10 @@ class ReworkTests(unittest.TestCase):
         key, checks = self.legacy_finding_checkpoint(published=True)
         published = self.pr['head']['sha']
         self.pr['head']['sha'] = self.state[key]['head']
+        self.state[key].update(status='blocked', push_retries=selection.MAX_PUSH_RETRIES)
+        storage.save(self.root / 'state.json', self.state)
+        with self.mocked_github(), self.local_transport():
+            worker.retry(self.root, key)
 
         def refresh(delay):
             self.pr['head']['sha'] = published
@@ -1659,7 +1663,18 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
         self.assertEqual(self.pushes, 1)
         self.assertEqual(self.state[key]['checks'], checks)
+        self.assertEqual(self.state[key]['push_retries'], selection.MAX_PUSH_RETRIES)
         wait.assert_called_once_with(1)
+
+    def test_published_checkpoint_rejects_changed_git_ref_even_when_pr_reports_expected_sha(self):
+        key, _ = self.legacy_finding_checkpoint(published=True)
+        self.git('update-ref', f"refs/heads/{self.pr['head']['ref']}", self.state[key]['head'],
+                 self.pr['head']['sha'], cwd=self.remote)
+        with self.local_transport():
+            self.run_worker(lambda *a, **kw: self.fail('Coder ran twice'))
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason'], self.pushes), ('blocked', 'sha', 1))
+        self.assertEqual(record['checkpoint']['head'], self.pr['head']['sha'])
 
     def test_legacy_finding_retry_after_lost_response_rejects_extra_push_url(self):
         key, _ = self.legacy_finding_checkpoint(published=True)

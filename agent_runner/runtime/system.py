@@ -1,6 +1,7 @@
 """외부 명령, 전원과 프로세스 생존 확인."""
 import ctypes
 import errno
+from datetime import datetime
 from functools import lru_cache
 import os
 import re
@@ -68,31 +69,26 @@ def process_record(pid, field):
     return {field: pid, f'{field}_started_at': process_started_at(pid)}
 
 
-def pid_alive(pid, started_at=None, *, group=True):
+def pid_alive(pid, started_at=None, *, group=True, latest_start=None):
     if not pid:
         return False
-    if started_at is not None:
+    if started_at is not None or latest_start is not None:
         try:
             current = process_started_at(pid)
-        except PermissionError:
-            return True
-        if current is not None:
-            return current == started_at
-        if not group:
-            return False
-        # A Codex session can have children after its leader exits. Recheck the leader
-        # after probing the group so a PID reused during the probe cannot match.
-        try:
-            os.killpg(pid, 0)
+            if current is None and group:
+                # A Codex group can outlive its leader. A reused PID that appears
+                # during the group check still has to match its start time.
+                os.killpg(pid, 0)
+                current = process_started_at(pid)
+                if current is None:
+                    return True
         except ProcessLookupError:
             return False
         except PermissionError:
-            pass
-        try:
-            current = process_started_at(pid)
-        except PermissionError:
             return True
-        return current is None or current == started_at
+        if started_at is not None:
+            return current == started_at
+        return current is not None and current <= latest_start
 
     # Legacy live records lack a start time. Keep the existing conservative probe.
     for probe in ((os.killpg, os.kill) if group else (os.kill,)):
@@ -113,9 +109,11 @@ def recorded_pid_alive(record, field):
         return False
     start_field = f'{field}_started_at'
     if start_field not in record:
-        # Finished legacy records cannot identify a process. Their old PIDs are history.
-        if record.get('finished_at') and record.get('status') in ('blocked', 'done'):
-            return False
+        finished = record.get('finished_at')
+        if finished and record.get('status') in ('blocked', 'done'):
+            # A legacy process could still be active, but cannot have started after its record ended.
+            finished = round(datetime.fromisoformat(finished).timestamp() * 1_000_000)
+            return pid_alive(pid, group=field == 'codex_pid', latest_start=finished)
         return pid_alive(pid, group=field == 'codex_pid')
     started_at = record[start_field]
     return started_at is not None and pid_alive(pid, started_at, group=field == 'codex_pid')

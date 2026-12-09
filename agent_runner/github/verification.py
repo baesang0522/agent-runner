@@ -16,6 +16,8 @@ def review_has_coverage(record):
 
 
 def remote_branch_head(path, branch):
+    if system.run('git', 'remote', 'get-url', 'origin', cwd=path) != f'https://github.com/{context.REPO}.git':
+        raise failures.Blocked('permission', '전용 저장소의 원격 주소가 다르다.')
     ref = f'refs/heads/{branch}'
     return system.run('git', 'ls-remote', '--heads', 'origin', ref, cwd=path).removesuffix(f'\t{ref}')
 
@@ -28,20 +30,18 @@ def confirm_rework_head(task, path, branch, head, observed):
             or (checkpoint and head != checkpoint['head'])):
         raise failures.Blocked('sha')
 
-    stale = observed['head']['sha'] != head
+    can_retry = checkpoint and head == task.get('push_head')
+    lookup = task if can_retry else dict(task, head=head)
     for delay in (0, 1, 2, 4):
         if delay:
             time.sleep(delay)
-        pr = selection.rework_pr(task if checkpoint else dict(task, head=head))
-        if not stale and pr['head']['sha'] == head:
-            return pr
-        if not checkpoint or head != task.get('push_head'):
-            raise failures.Blocked('sha')
-        if remote_branch_head(path, branch) != head:
+        pr = selection.rework_pr(lookup)
+        if checkpoint and remote_branch_head(path, branch) != head:
             raise failures.Blocked('sha', '원격 브랜치가 저장한 푸시 SHA와 다르다.')
-        stale = True
         if pr['head']['sha'] == head:
             return pr
+        if not can_retry:
+            raise failures.Blocked('sha')
     raise failures.Blocked('sha', '원격 브랜치에는 푸시됐지만 GitHub PR의 HEAD가 아직 갱신되지 않았다.')
 
 

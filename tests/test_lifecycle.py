@@ -277,6 +277,16 @@ class LifecycleTests(unittest.TestCase):
             self.assertFalse(system.recorded_pid_alive(process, 'codex_pid'))
         group.assert_called_once_with(123, 0)
 
+    def test_finished_legacy_record_still_protects_a_live_orphan_group(self):
+        record = dict(status='blocked', finished_at='2026-01-01T00:00:00+00:00', codex_pid=123)
+        with patch.object(os, 'killpg') as group, patch.object(system, 'process_started_at', return_value=None):
+            self.assertTrue(system.recorded_pid_alive(record, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+        with patch.object(os, 'killpg') as group, \
+                patch.object(system, 'process_started_at', side_effect=[None, 1_800_000_000_000_000]):
+            self.assertFalse(system.recorded_pid_alive(record, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+
     def test_timeout_stops_child_and_sleep_prevention(self):
         mail.configure(self.root, 'a@example.com', 'b@example.com', 1)
         process, awake = MagicMock(pid=123), MagicMock()
