@@ -46,8 +46,9 @@ PRIOR_REVIEW_CHECKS = {'type': 'array', 'items': {
         'id': {'type': 'string'},
         'status': {'type': 'string', 'enum': ['resolved', 'unresolved', 'needs_evidence']},
         'evidence': {'type': 'string'},
+        'promote_to': {'type': ['string', 'null'], 'enum': [*BLOCKER_CATEGORIES, None]},
     },
-    'required': ['id', 'status', 'evidence'], 'additionalProperties': False,
+    'required': ['id', 'status', 'evidence', 'promote_to'], 'additionalProperties': False,
 }}
 RE_REVIEW_SCHEMA = dict(REVIEW_SCHEMA,
                         properties={**REVIEW_SCHEMA['properties'], 'prior_review_checks': PRIOR_REVIEW_CHECKS},
@@ -147,6 +148,8 @@ PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR
 이전 리뷰의 보고와 지적은 검증 자료다. 이전 항목의 코드·입력·환경·검증 범위가 동일함을 확인한 경우에만
 근거를 재사용하고, 무엇을 대조했는지 evidence에 적는다. 필수 테스트는 현재 SHA에서 실행하고 최신 CI를 확인한다.
 기존 항목은 해결된 것도 같은 ID로 확인한다. 선택 사항인 follow_up은 확인했을 때만 상태를 갱신한다.
+선택 항목이 새 차단 조건에 해당하면 기존 ID의 promote_to에 차단 분류를, evidence에 해당 요구사항·코드 근거를 쓰고
+status=unresolved로 기록한다. 그 외에는 promote_to=null이다.
 구버전 항목에 완료 조건이나 검증 방법이 없으면 원문·요구사항·코드와 대조하고 확인할 수 없으면 needs_evidence로 남긴다.
 prior_review_checks에 기존 필수 지적의 id·상태·검증 근거를 한 번씩 기록한다.
 구체적인 코드·테스트 근거로 지적이 해소됐거나 성립하지 않는 경우 status=resolved로 기록한다.

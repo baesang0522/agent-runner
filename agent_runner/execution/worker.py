@@ -216,13 +216,15 @@ def agent_result(root, key, state, path, slot, **phase):
                   verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
     if record['role'] == 'reviewer':
         record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
-        if result['outcome'] == 'done':
-            record['prior_review_checks'] = result.get('prior_review_checks', [])
-            try:
-                record['findings'] = evidence.review_findings(record.get('prior_review'), result)
-            except failures.Blocked:
-                record['verdict'] = 'incomplete'
-                raise
+        if result['outcome'] != 'done':
+            result = dict(result, verdict='incomplete')
+            record['verdict'] = 'incomplete'
+        record['prior_review_checks'] = result.get('prior_review_checks', [])
+        try:
+            record['findings'] = evidence.review_findings(record.get('prior_review'), result)
+        except failures.Blocked:
+            record['verdict'] = 'incomplete'
+            raise
     if (result['outcome'] != 'done'
             or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
         if phase.get('rework_phase') == 'verify':
@@ -472,8 +474,13 @@ def once(root, queue_id=None):
                 queued.update(status='running', reason='')
         print(f'시작: {key}', flush=True)
         try:
-            if resume and not record.get('merge_commit') and not verification.review_has_coverage(record):
-                resume = github.api(f'repos/{context.REPO}/pulls/{record["number"]}').get('merged')
+            if resume and not record.get('merge_commit'):
+                pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
+                if not pr.get('merged'):
+                    resume = (record.get('review_verified') and verification.review_has_coverage(record)
+                              and not evidence.missing_finding_review(record, state))
+                    if not resume:
+                        selection.validate(record, state)
             if resume:
                 with storage.locked(root, wait=True):
                     latest = storage.load_state(root)
@@ -483,12 +490,15 @@ def once(root, queue_id=None):
                 record.pop('requested_model', None)
                 if task['role'] == 'reviewer':
                     try:
-                        record.update(selection.reviewer_handoff(record, state.get(record.get('source_key')), state))
+                        task_for_review = dict(record, review_verified=False)
+                        source = state.get(record.get('source_key'))
+                        record.update(selection.reviewer_handoff(task_for_review, source, state))
                     finally:
                         record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)
                     record.pop('findings', None)
+                    record['stage'] = 'review'
                 try:
                     execute_verified(root, key, state, slot)
                 except failures.Blocked as exc:
@@ -543,6 +553,8 @@ def once(root, queue_id=None):
                             latest[key] = record
                             storage.save(root / 'state.json', latest)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
+            if record['role'] == 'reviewer' and record.get('findings') and not record.get('review_completed'):
+                record['verdict'] = 'incomplete'
             reason = getattr(exc, 'code', None)
             if reason not in failures.REASONS:
                 reason = {'ci': 'ci', 'merge': 'merge', 'cleanup': 'cleanup'}.get(record['stage'], 'operation')

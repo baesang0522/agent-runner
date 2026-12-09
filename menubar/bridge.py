@@ -53,7 +53,10 @@ def review_detail(record):
     report = record.get('review_report') or ''
     items = record.get('findings') or [value for key, value in record.get('targets', {}).items()
                                        if key.startswith('finding-')]
-    lines = [f'• {item}' for item in items if isinstance(item, str) and item.strip() and item not in report]
+    if isinstance(items, dict):
+        items = items.values()
+    problems = (item.get('problem') if isinstance(item, dict) else item for item in items)
+    lines = [f'• {problem}' for problem in problems if isinstance(problem, str) and problem.strip() and problem not in report]
     return '\n\n'.join(filter(None, (report, '\n'.join(lines)))) or None
 
 
