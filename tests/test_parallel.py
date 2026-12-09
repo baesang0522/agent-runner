@@ -55,6 +55,7 @@ repository.tested_commit = lambda root, task, head, existing: {'head': 'mock'}
 worker.publish_rework = lambda root, key, record: None
 verification.verify_result = lambda task, path: {'pr': task.get('pr', task['number'] + 100)} if task['role'] == 'coder' else {}
 def execute(root, key, task, path, state, slot=None):
+    assert len(slot) == 3
     state[key]['report_dir'] = str(root / key)
     storage.save_task(root, key, state[key])
     (root / (key + '.started')).touch()
@@ -188,20 +189,18 @@ class ParallelTests(unittest.TestCase):
 
     @patch.object(storage, 'MAX_PARALLEL_TASKS', 2)
     def test_slot_lock_survives_parent_handle_close_and_releases_after_child_exit(self):
-        gone_leader = 999999999
-        with storage.worker_slot(self.project) as slot:
+        with storage.worker_slot(self.project) as slot, storage.locked(self.project / 'execution') as project:
             child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
-                                     pass_fds=(slot[1],), start_new_session=True, stderr=subprocess.PIPE, text=True)
+                                     pass_fds=(slot[1], project.fileno()), stderr=subprocess.PIPE, text=True)
             self.children.append(child)
-            storage.save(slot[0] / 'process.json', {'codex_pid': gone_leader})
-        self.assertTrue(storage.codex_slot_active(self.common, gone_leader))
+        with self.assertRaises(BlockingIOError), storage.locked(self.project / 'execution'):
+            self.fail('project lock released before child exit')
         with storage.worker_slot(self.project), self.assertRaises(BlockingIOError):
             with storage.worker_slot(self.project):
                 self.fail('third worker started')
         child.terminate()
         child.wait(timeout=5)
-        self.assertFalse(storage.codex_slot_active(self.common, gone_leader))
-        with storage.worker_slot(self.project), storage.worker_slot(self.project):
+        with storage.locked(self.project / 'execution'), storage.worker_slot(self.project), storage.worker_slot(self.project):
             pass
 
     def queued_jobs(self, count=3):
@@ -317,130 +316,20 @@ class ParallelTests(unittest.TestCase):
             with storage.worker_slot(self.project):
                 self.fail('orphan slot reused')
 
-    def test_reused_coder_pid_does_not_reserve_a_free_global_slot(self):
-        folder = self.common / 'workers' / '0'
-        folder.mkdir(parents=True)
-        storage.save(folder / 'process.json', {'codex_pid': os.getpid(), 'codex_started': 'previous process'})
-        with patch.object(system, 'process_info', return_value='current process'), storage.worker_slot(self.project) as slot:
-            self.assertEqual(slot[0], folder)
-
-    def test_orphan_coder_keeps_other_jobs_in_its_project_pending(self):
-        data, entries = self.queued_jobs()
-        gone_leader = 999999999
-        state = {'orphan': dict(role='coder', number=99, status='running',
-                               worker_pid=os.getpid(), codex_pid=gone_leader)}
-        storage.save(self.project / 'state.json', state)
-        with storage.worker_slot(self.project) as slot:
-            storage.save(slot[0] / 'process.json', {'codex_pid': gone_leader})
-            child = self.start(queue_id=entries[0]['id'])
-            self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
-            with self.assertRaisesRegex(RuntimeError, '기존 Codex'):
-                worker.retry(self.project, 'orphan')
-            orphan = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
-            self.assertEqual(orphan['status'], 'running')
-        self.assertEqual(set(storage.load_state(self.project)), {'orphan'})
-        self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
-        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
-        self.assertEqual(waiting['status'], 'pending')
-
-    def test_reused_worker_pid_without_task_lock_does_not_block_project(self):
-        _, entries = self.queued_jobs()
-        state = {'stale': dict(role='coder', number=99, status='running', worker_pid=os.getpid()),
-                 'stale-codex': dict(role='coder', number=98, status='running',
-                                     codex_pid=os.getpid(), codex_started='previous process')}
-        storage.save(self.project / 'state.json', state)
-        child = self.start(queue_id=entries[0]['id'])
-        self.started('1')
-        self.assertEqual(storage.load_state(self.project)['stale']['reason'], 'interrupted')
-        self.assertEqual(storage.load_state(self.project)['stale-codex']['reason'], 'interrupted')
-        self.finish('1', child)
-
-    def test_child_holds_project_before_codex_pid_is_saved(self):
-        data, entries = self.queued_jobs()
-        run_id = 'a' * 32
-        orphan = dict(role='coder', number=99, status='running', timing={'run_id': run_id})
-        storage.save(self.project / 'state.json', {'orphan': orphan})
-        with storage.worker_slot(self.project) as (slot_path, descriptor):
-            process = slot_path / 'process.json'
-            storage.save(process, json.loads(process.read_text()) | {'run_id': run_id})
-            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
-                                     pass_fds=(descriptor,), stderr=subprocess.PIPE, text=True)
-            self.children.append(child)
-        runner = self.start(queue_id=entries[0]['id'])
-        self.assertEqual(runner.wait(timeout=10), 0, runner.stderr.read())
-        self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
-        with self.assertRaisesRegex(RuntimeError, '기존 Codex'):
-            worker.retry(self.project, 'orphan')
-        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
-        self.assertEqual(waiting['status'], 'pending')
-        child.terminate()
-        child.wait(timeout=5)
-        self.assertFalse(storage.codex_active(orphan, self.common, self.project))
-
-    def test_completed_coder_keeps_project_occupied_until_its_slot_is_released(self):
-        data, entries = self.queued_jobs()
-        leader = 999999999
-        completed = dict(role='coder', number=99, status='done', codex_pid=leader)
-        storage.save(self.project / 'state.json', {'completed': completed})
-        with storage.worker_slot(self.project) as slot:
-            storage.save(slot[0] / 'process.json', {'codex_pid': leader, 'project_root': str(self.project.resolve())})
-            child = self.start(queue_id=entries[0]['id'])
-            self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
-            self.assertEqual(storage.load_state(self.project), {'completed': completed})
-            old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'completed')
-            self.assertEqual(old['status'], 'running')
-        child = self.start(queue_id=entries[0]['id'])
-        self.started('1')
-        self.finish('1', child)
-
-    def test_live_original_coder_without_slot_lock_keeps_the_project_pending(self):
-        data, entries = self.queued_jobs()
-        orphan = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
-                                  start_new_session=True, stderr=subprocess.PIPE, text=True)
-        self.children.append(orphan)
-        started = system.process_info(orphan.pid)
-        self.assertIsNotNone(started)
-        for start_token in (started, None):
-            with self.subTest(start_token=start_token):
-                state = {'orphan': dict(role='coder', number=99, status='running',
-                                       codex_pid=orphan.pid, codex_started=start_token)}
-                storage.save(self.project / 'state.json', state)
-                child = self.start(queue_id=entries[0]['id'])
-                self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
-                self.assertIsNone(orphan.poll())
-                self.assertEqual(storage.load_state(self.project)['orphan']['reason'], 'active_process')
-                waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
-                self.assertEqual(waiting['status'], 'pending')
-        stale = dict(role='coder', number=99, status='blocked', reason='interrupted',
-                     codex_pid=orphan.pid, finished_at='2020-01-01T00:00:00+00:00')
-        storage.save(self.project / 'state.json', {'orphan': stale})
-        other = self.root / 'other'
-        with storage.worker_slot(other) as slot:
-            slot_record = slot[0] / 'process.json'
-            storage.save(slot_record, json.loads(slot_record.read_text())
-                         | {'codex_pid': orphan.pid, 'codex_started': started})
-        with patch.object(system, 'process_group_alive', return_value=True), \
-                patch.object(system, 'process_info', return_value=None):
-            old = next(e for e in queue.synchronize(data)['entries'] if e['key'] == 'orphan')
-            self.assertEqual(old['status'], 'blocked')
-            self.assertTrue(storage.codex_active({'codex_pid': orphan.pid}, self.common, other))
-        child = self.start(queue_id=entries[0]['id'])
-        self.started('1')
-        self.finish('1', child)
-
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()
         child.poll.return_value = None
         self.project.mkdir()
-        with storage.worker_slot(self.project) as slot, \
+        with storage.worker_slot(self.project) as slot, storage.locked(self.project / 'execution') as project, \
                 patch.object(system, 'on_ac_power', return_value=True), \
-                patch.object(system, 'process_info', return_value=None), \
                 patch.object(time, 'monotonic', side_effect=[0, 4000]), \
                 patch.object(subprocess, 'Popen', side_effect=[child, awake]) as popen, \
                 patch.object(codex, 'stop_process'), self.assertRaises(failures.Blocked):
-            codex.execute(self.project, 'one', dict(role='coder', number=1), self.project, {'one': {}}, slot)
+            descriptors = (slot[1], project.fileno())
+            codex.execute(self.project, 'one', dict(role='coder', number=1), self.project, {'one': {}},
+                          (slot[0], *descriptors))
         options = popen.call_args_list[0].kwargs
-        self.assertEqual(options['pass_fds'], (slot[1],))
+        self.assertEqual(options['pass_fds'], descriptors)
         self.assertEqual(options['env']['UV_PROJECT_ENVIRONMENT'], str(self.project / 'python-envs' / 'coder-1'))
         self.assertEqual(options['env']['RUFF_CACHE_DIR'], str(self.project / 'caches' / 'ruff' / 'coder-1'))
 
@@ -454,9 +343,8 @@ class ParallelTests(unittest.TestCase):
 
     def test_retry_and_install_cannot_change_active_worker(self):
         self.project.mkdir()
-        storage.save(self.project / 'state.json', {
-            'one': dict(role='coder', number=1, status='running', worker_pid=os.getpid())})
-        with storage.locked(self.project / 'tasks' / 'issue-1'), self.assertRaises(RuntimeError):
+        storage.save(self.project / 'state.json', {'one': dict(status='running', worker_pid=os.getpid())})
+        with self.assertRaises(RuntimeError):
             worker.retry(self.project, 'one')
         data = {'mail_root': str(self.common), 'projects': {'one': {
             'repo': 'example/project', 'actor': 'example', 'base_branch': 'main',
@@ -465,13 +353,6 @@ class ParallelTests(unittest.TestCase):
                 patch.object(repository, 'install') as install, self.assertRaises(RuntimeError):
             launchd.install_service(self.root / 'projects.json', data)
         install.assert_not_called()
-
-    def test_retry_of_old_record_ignores_reused_worker_pid_without_task_lock(self):
-        self.project.mkdir()
-        storage.save(self.project / 'state.json', {
-            'old': dict(role='coder', number=1, status='blocked', reason='interrupted', worker_pid=os.getpid())})
-        worker.retry(self.project, 'old')
-        self.assertEqual(storage.load_state(self.project)['old']['status'], 'retry_pending')
 
 
 if __name__ == '__main__':

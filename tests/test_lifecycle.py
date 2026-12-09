@@ -230,9 +230,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_live_orphan_blocks_new_work_without_killing_it(self):
         storage.save(self.root / 'state.json', {'review': task(status='running', codex_pid=123)})
-        with storage.worker_slot(self.root) as slot, patch.object(system, 'pid_alive', return_value=True), \
-                patch.object(selection, 'candidates') as candidates:
-            storage.save(slot[0] / 'process.json', {'codex_pid': 123})
+        with patch.object(system, 'pid_alive', return_value=True), patch.object(selection, 'candidates') as candidates:
             with self.assertRaises(failures.Blocked):
                 worker.once(self.root)
         candidates.assert_not_called()
@@ -250,7 +248,6 @@ class LifecycleTests(unittest.TestCase):
         process.poll.return_value = None
         state = {'key': {}}
         with patch.object(system, 'on_ac_power', return_value=True), \
-                patch.object(system, 'process_info', return_value=None), \
                 patch.object(time, 'monotonic', side_effect=[0, 61]), \
                 patch.object(subprocess, 'Popen', side_effect=[process, awake]), patch.object(codex, 'stop_process') as stop:
             with self.assertRaisesRegex(failures.Blocked, '제한 시간'):

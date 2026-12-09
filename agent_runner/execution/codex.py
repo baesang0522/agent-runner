@@ -81,15 +81,12 @@ def execute(root, key, task, path, state, slot=None):
         state[key].update(requested_model=model, report_dir=str(folder))
         process = subprocess.Popen(codex_command(path, output, schema, model), stdin=subprocess.PIPE,
                                    stdout=log, stderr=log, text=True, env=env, start_new_session=True,
-                                   pass_fds=(slot[1],) if slot else ())
+                                   pass_fds=slot[1:] if slot else ())
         awake = None
         try:
             state[key]['codex_pid'] = process.pid
-            state[key]['codex_started'] = system.process_info(process.pid)
             if slot:
-                slot_record = slot[0] / 'process.json'
-                storage.save(slot_record, json.loads(slot_record.read_text()) |
-                             {'codex_pid': process.pid, 'codex_started': state[key]['codex_started']})
+                storage.save(slot[0] / 'process.json', {'worker_pid': os.getpid(), 'codex_pid': process.pid})
             storage.save_task(root, key, state[key])
             awake = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-s', '-w', str(process.pid)])
             process.stdin.write(prompts.prompt(task, path))

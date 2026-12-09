@@ -570,7 +570,7 @@ class ReworkTests(unittest.TestCase):
         old = self.pr['head']['sha']
         self.state[key]['worker_pid'] = os.getpid()
         storage.save(self.root / 'state.json', self.state)
-        with storage.locked(self.root / 'tasks' / 'issue-9'), self.assertRaisesRegex(RuntimeError, '프로세스'):
+        with self.assertRaisesRegex(RuntimeError, '프로세스'):
             worker.retry(self.root, key)
         del self.state[key]['worker_pid']
         storage.save(self.root / 'state.json', self.state)

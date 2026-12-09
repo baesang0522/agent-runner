@@ -37,16 +37,6 @@ class MenuBarTests(unittest.TestCase):
         with patch.object(bridge, 'service_status', return_value='ready'):
             return bridge.snapshot(self.config)
 
-    def test_snapshot_keeps_orphan_with_inherited_slot_running(self):
-        leader = 999999999
-        record = dict(role='coder', number=1, status='running', codex_pid=leader)
-        storage.save(self.state / 'state.json', {'orphan': record})
-        with storage.worker_slot(self.state) as slot:
-            storage.save(slot[0] / 'process.json', {'codex_pid': leader})
-            snapshot = self.snapshot()
-        self.assertEqual(snapshot['tasks'][0]['status'], 'running')
-        self.assertEqual(snapshot['queue'][0]['status'], 'running')
-
     def repository(self, remote='git@github.com:example/new.git'):
         folder = self.root / 'source'
         folder.mkdir()

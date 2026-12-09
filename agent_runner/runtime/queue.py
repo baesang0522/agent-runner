@@ -52,14 +52,12 @@ def identity(repo, key, task, state):
     return f'{repo.lower()}:{kind}-{task["number"]}:{task.get("grant") or key}', task
 
 
-def record_status(record, repo, common, root):
-    status = record.get('status', 'blocked')
-    if status in ('running', 'blocked', 'retry_pending', 'done') and storage.codex_active(record, common, root):
-        return 'running', 'active_process' if status != 'running' else record.get('reason', '')
+def record_status(record, repo):
     closed = external.display_status(record, repo)
     if closed:
         return closed, ''
-    if status == 'running' and not system.pid_alive(record.get('worker_pid')):
+    status = record.get('status', 'blocked')
+    if status == 'running' and not any(system.pid_alive(record.get(p)) for p in ('worker_pid', 'codex_pid')):
         return 'blocked', 'interrupted'
     if status == 'retry_pending':
         return 'pending', ''
@@ -68,20 +66,11 @@ def record_status(record, repo, common, root):
     return status, record.get('reason', '')
 
 
-def reservation_active(entry):
-    pid = entry.get('worker_pid')
-    if entry.get('worker_started'):
-        return system.process_info(pid) == entry['worker_started']
-    command = system.process_info(pid, 'command') or ''
-    return command.endswith(f" --queue-id {entry['id']} once")
-
-
 def reconcile(queue, data, discovered=None, observations=None):
     """원자적으로 교체된 상태를 읽는다. 큐 저장 호출자는 큐 잠금을 보유한다."""
     discovered = discovered or {}
     observations = observations or {}
     entries = queue['entries']
-    common = Path(data['mail_root'])
     by_id = {entry['id']: entry for entry in entries}
     added, retried = [], []
     for name, project in data['projects'].items():
@@ -106,8 +95,8 @@ def reconcile(queue, data, discovered=None, observations=None):
                 added.append(entry)
             if entry['key'] != key:
                 current = state.get(entry['key'], {})
-                task_status = record_status(task, project['repo'], common, root)[0]
-                current_status = record_status(current, project['repo'], common, root)[0]
+                task_status = record_status(task, project['repo'])[0]
+                current_status = record_status(current, project['repo'])[0]
                 if key in state and (task_status == 'running' or
                                      (current_status in external.CLOSED and task_status in ('blocked', 'pending'))):
                     entry['key'] = key
@@ -134,7 +123,7 @@ def reconcile(queue, data, discovered=None, observations=None):
                 entry['task']['source_key'] = source
             if key in state:
                 if entry['status'] != 'starting' or task.get('status') != 'retry_pending':
-                    status, reason = record_status(task, project['repo'], common, root)
+                    status, reason = record_status(task, project['repo'])
                     if status == 'pending' and entry['status'] == 'pending' and not new_retry:
                         reason = reason or entry['reason']
                     entry['status'], entry['reason'] = status, reason
@@ -174,7 +163,7 @@ def reconcile(queue, data, discovered=None, observations=None):
                     observed = external.observation(record, repo)
                     if (observed.get('status') in external.CLOSED
                             and target == (observed['kind'], observed['number'])):
-                        status, reason = record_status(record, repo, common, root)
+                        status, reason = record_status(record, repo)
                         entry.update(key=key, task=dict(record), status=status, reason=reason)
                         break
         for entry in entries + added:

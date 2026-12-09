@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 import fcntl
 import json
 import os
-from pathlib import Path
 
 from agent_runner.projects import context
 from agent_runner.runtime import system
@@ -47,103 +46,17 @@ def worker_slot(root):
                 continue
             path = folder / 'process.json'
             previous = json.loads(path.read_text()) if path.exists() else {}
-            worker_pid = previous.get('worker_pid')
-            worker_started = previous.get('worker_started')
-            if worker_pid and (system.process_info(worker_pid) == worker_started if worker_started
-                               else system.pid_alive(worker_pid)):
+            if any(previous.get(p) and system.pid_alive(previous[p]) for p in ('worker_pid', 'codex_pid')):
                 continue
-            if slot_codex_active(previous):
-                continue
-            save(path, {'worker_pid': os.getpid(), 'worker_started': system.process_info(os.getpid()),
-                        'project_root': str(root.resolve())})
+            save(path, {'worker_pid': os.getpid()})
             try:
                 yield folder, handle.fileno()
             finally:
                 current = json.loads(path.read_text())
-                if not slot_codex_active(current):
-                    handle.close()
-                    try:
-                        with locked(folder):
-                            if path.exists() and json.loads(path.read_text()) == current:
-                                path.unlink()
-                    except BlockingIOError:
-                        pass
+                if not system.pid_alive(current.get('codex_pid')):
+                    path.unlink()
             return
     raise BlockingIOError('동시 실행 한도에 도달했다.')
-
-
-def slot_codex_active(record):
-    pid = record.get('codex_pid')
-    if not pid:
-        return False
-    if record.get('codex_started'):
-        return recorded_codex_active(record)
-    return system.pid_alive(pid)
-
-
-def started_after_finish(started, finished):
-    if not started or not finished:
-        return False
-    try:
-        start_time = datetime.strptime(started, '%a %b %d %H:%M:%S %Y').replace(tzinfo=timezone.utc)
-        return start_time > datetime.fromisoformat(finished)
-    except (ValueError, TypeError):
-        return False
-
-
-def recorded_codex_active(record):
-    pid = record.get('codex_pid')
-    if not pid:
-        return False
-    if started := record.get('codex_started'):
-        if current := system.process_info(pid):
-            return current == started
-    # A surviving group can still belong to the old run when its leader is gone.
-    return system.process_group_alive(pid) and not (
-        record.get('finished_at') and started_after_finish(system.process_info(pid), record['finished_at']))
-
-
-def codex_slot_active(common, pid, started=None, finished=None, root=None, run_id=None):
-    if not pid and not (root and run_id):
-        return None
-    foreign_slot = False
-    project_root = str(root.resolve()) if root is not None else None
-    for path in (Path(common) / 'workers').glob('*/process.json'):
-        try:
-            process = json.loads(path.read_text())
-        except FileNotFoundError:
-            continue
-        slot_root = process.get('project_root')
-        slot_run = process.get('run_id')
-        owns_run = bool(run_id and slot_run == run_id and slot_root == project_root)
-        if not owns_run and (not pid or process.get('codex_pid') != pid):
-            continue
-        try:
-            with (path.parent / 'runner.lock').open('rb') as handle:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except FileNotFoundError:
-            continue
-        except BlockingIOError:
-            pass  # Codex inherits the slot descriptor before its PID is saved.
-        else:
-            if not slot_codex_active(process):
-                continue
-        if owns_run:
-            return True
-        if ((project_root and slot_root and slot_root != project_root)
-                or (run_id and slot_run and slot_run != run_id)
-                or (started and process.get('codex_started') and process['codex_started'] != started)
-                or started_after_finish(process.get('codex_started'), finished)):
-            foreign_slot = True
-            continue
-        return True
-    return False if foreign_slot else None
-
-
-def codex_active(record, common, root):
-    slot = codex_slot_active(common, record.get('codex_pid'), record.get('codex_started'),
-                             record.get('finished_at'), root, (record.get('timing') or {}).get('run_id'))
-    return recorded_codex_active(record) if slot is None else slot
 
 
 def save_task(root, key, record):

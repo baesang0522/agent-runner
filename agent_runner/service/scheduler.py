@@ -6,7 +6,6 @@ import sys
 import time
 
 from agent_runner import paths
-from agent_runner.execution import worker
 from agent_runner.github import external, repository, selection
 from agent_runner.notifications import mail
 from agent_runner.projects import configuration
@@ -27,14 +26,8 @@ def scan(data, names=None):
         try:
             with storage.locked(root):
                 try:
-                    state = storage.load_state(root)
-                    interrupted = [(key, record) for key, record in state.items()
-                                   if record.get('status') == 'running' and not worker.worker_active(root, record, state)]
-                    for key, record in interrupted:
-                        worker.record_interruption(root, key, record)
-                    if interrupted:
-                        storage.save(root / 'state.json', state)
                     repository.prerequisites()
+                    state = storage.load_state(root)
                     project_repo = data['projects'][name]['repo'].lower()
                     queued = [entry for entry in blocked_entries if entry['project'] == name
                               and entry['repo'].lower() == project_repo and entry['key'] not in state]
@@ -69,16 +62,6 @@ def schedule(path, data, project=None):
     with storage.locked(root):
         if not data['projects'] or not system.on_ac_power():
             return 0
-        with storage.locked(queue.folder(root), wait=True):
-            current = queue.read(root)
-            reservations = [entry for entry in current['entries']
-                            if entry['status'] == 'starting' and not queue.reservation_active(entry)]
-            for entry in reservations:
-                entry.update(status='pending', reason='dispatch_interrupted')
-                entry.pop('worker_pid', None)
-                entry.pop('worker_started', None)
-            if reservations:
-                queue.save(root, current)
         current = scan(data)
         last_scan = time.monotonic()
         children, attempted = {}, set()
@@ -136,7 +119,6 @@ def schedule(path, data, project=None):
                             '--project', entry['project'], '--queue-id', entry['id'], 'once'])
                         children[entry['id']] = child
                         entry.update(status='starting', worker_pid=child.pid)
-                        entry.pop('worker_started', None)
                         busy_projects.add(entry['project'])
                         occupied += 1
                         queue.save(root, current)

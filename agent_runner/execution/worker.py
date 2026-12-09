@@ -29,9 +29,9 @@ def queued_selection(root, identifier, *, claim=False):
             raise BlockingIOError('기존 실행 중인 작업이 공통 슬롯을 사용 중이다.')
         if claim and entry['status'] in ('pending', 'starting'):
             if (entry['status'] == 'starting' and entry.get('worker_pid') != os.getpid()
-                    and queue.reservation_active(entry)):
+                    and system.pid_alive(entry.get('worker_pid'))):
                 raise BlockingIOError('다른 worker가 예약한 작업이다.')
-            entry.update(status='starting', worker_pid=os.getpid(), worker_started=system.process_info(os.getpid()))
+            entry.update(status='starting', worker_pid=os.getpid())
             queue.save(common, data)
         entry = dict(entry)
     try:
@@ -117,40 +117,11 @@ def execute_verified(root, key, state, slot):
         record.update(verification.verify_result(record, path))
 
 
-def worker_active(root, record, state):
-    if (record.get('role') not in ('coder', 'reviewer') or not record.get('number')
-            or not system.pid_alive(record.get('worker_pid'))):
-        return False
-    for resource in storage.task_resources(record, state):
-        path = root / 'tasks' / resource
-        if not (path / 'runner.lock').is_file():
-            continue
-        try:
-            with storage.locked(path):
-                pass
-        except BlockingIOError:
-            return True
-    return False
-
-
-def record_interruption(root, key, record):
-    record.pop('worker_pid', None)
-    alive = storage.codex_active(record, context.MAIL_ROOT or root, root)
-    record['reason'] = 'active_process' if alive else 'interrupted'
-    if not alive:
-        record.pop('codex_pid', None)
-        record.pop('codex_started', None)
-        record.update(status='blocked', finished_at=storage.stamp())
-        timings.interrupt_timing(root, record)
-    mail.notice(root, key, record)
-    return alive
-
-
 def once(root, queue_id=None):
-    with ExitStack() as slot_scope, ExitStack() as task_scope:
-        slot = slot_scope.enter_context(storage.worker_slot(root))
+    with storage.worker_slot(root) as slot, ExitStack() as task_scope:
         with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
             try:
+                project_lock = task_scope.enter_context(storage.locked(root / 'execution'))
                 startup.enter_context(storage.locked(root))
             except BlockingIOError:
                 if queued is not None:
@@ -162,30 +133,31 @@ def once(root, queue_id=None):
                 queued['status'] = 'pending'
             mail.flush_mail(root)
             state = storage.load_state(root)
-            busy = active = interrupted = False
+            active = interrupted = False
             for key, record in state.items():
                 if record.get('status') == 'running':
-                    if worker_active(root, record, state):
-                        busy = True
+                    if record.get('worker_pid') and system.pid_alive(record['worker_pid']):
                         continue
                     interrupted = True
-                    active |= record_interruption(root, key, record)
-                elif record.get('status') == 'blocked':
-                    active |= storage.codex_active(record, context.MAIL_ROOT or root, root)
+                    alive = system.pid_alive(record.get('codex_pid'))
+                    record.update(reason='active_process' if alive else 'interrupted')
+                    if not alive:
+                        record.update(status='blocked', finished_at=storage.stamp())
+                        timings.interrupt_timing(root, record)
+                    active |= alive
                     mail.notice(root, key, record)
-                elif record.get('status') in ('retry_pending', 'done'):
-                    active |= storage.codex_active(record, context.MAIL_ROOT or root, root)
+                elif record.get('status') == 'blocked':
+                    mail.notice(root, key, record)
             if state:
                 storage.save(root / 'state.json', state)
             mail.flush_mail(root)
-            if active and queued is None:
-                raise failures.Blocked('active_process')
+            if active:
+                if queued is None:
+                    raise failures.Blocked('active_process')
+                queued['reason'] = 'active_process'
+                return
             if interrupted and queued is None:
                 raise failures.Blocked('interrupted')
-            if busy or active:
-                if queued is not None:
-                    queued['reason'] = 'active_process'
-                return
             pending = None
             try:
                 if not system.on_ac_power():
@@ -202,7 +174,7 @@ def once(root, queue_id=None):
                     if source:
                         task.setdefault('source_key', source)
                     if key in state and task.get('status') != 'retry_pending':
-                        queued['status'], queued['reason'] = queue.record_status(task, context.REPO, context.MAIL_ROOT or root, root)
+                        queued['status'], queued['reason'] = queue.record_status(task, context.REPO)
                         return
                     try:
                         selection.validate(task, state)
@@ -217,6 +189,14 @@ def once(root, queue_id=None):
                     choices = chain(retries, selection.candidates(state))
                 for key, task in choices:
                     resources = storage.task_resources(task, state)
+                    if any(
+                            r.get('status') == 'running'
+                            and any(system.pid_alive(r.get(p)) for p in ('worker_pid', 'codex_pid'))
+                            and set(resources).intersection(storage.task_resources(r, state))
+                            for r in state.values() if r.get('role') in ('coder', 'reviewer')):
+                        if queued is not None:
+                            queued['reason'] = 'active_process'
+                        continue
                     locks = ExitStack()
                     try:
                         for resource in resources:
@@ -257,12 +237,10 @@ def once(root, queue_id=None):
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
-            for field in ('reason', 'error', 'finished_at', 'codex_pid', 'codex_started'):
+            for field in ('reason', 'error', 'finished_at', 'codex_pid'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
             timing_started = timings.start_timing(root, key, record)
-            slot_record = slot[0] / 'process.json'
-            storage.save(slot_record, json.loads(slot_record.read_text()) | {'run_id': record['timing']['run_id']})
             storage.save(root / 'state.json', state)
             if queued is not None:
                 queued.update(status='running', reason='')
@@ -281,7 +259,7 @@ def once(root, queue_id=None):
                     for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                         record.pop(field, None)
                 try:
-                    execute_verified(root, key, state, slot)
+                    execute_verified(root, key, state, (*slot, project_lock.fileno()))
                 except failures.Blocked as exc:
                     if exc.code != 'base_changed' or not record.get('checkpoint'):
                         raise
@@ -336,10 +314,9 @@ def once(root, queue_id=None):
                 storage.save(root / 'state.json', latest)
                 mail.flush_mail(root)
             print(json.dumps(record, ensure_ascii=False), flush=True)
-            slot_scope.close()
             if queue_id is not None:
                 with queued_selection(root, queue_id) as queued:
-                    queued['status'], queued['reason'] = queue.record_status(record, context.REPO, context.MAIL_ROOT or root, root)
+                    queued['status'], queued['reason'] = queue.record_status(record, context.REPO)
                     queued['task'] = dict(record)
 
 
@@ -350,7 +327,7 @@ def retry(root, key):
         if key not in state or state[key]['status'] not in ('blocked', 'running'):
             raise RuntimeError('중단·실패한 작업 키를 지정해야 한다.')
         record = state[key]
-        if worker_active(root, record, state) or storage.codex_active(record, common, root):
+        if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         updates = {}
         if record.get('checkpoint'):
