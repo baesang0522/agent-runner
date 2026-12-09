@@ -5,15 +5,23 @@ from agent_runner.projects import context
 from agent_runner.runtime import errors as failures
 
 
+FINDING_FIELDS = ('problem', 'condition', 'impact', 'evidence', 'acceptance', 'verification')
+BLOCKER_CATEGORIES = ('requirement', 'regression', 'critical', 'protection')
+
+
 def findings(review):
     items = review.get('findings')
+    if isinstance(items, dict):
+        return items
+    if review.get('verdict') == 'clear':
+        return {}
     if items is None:
         # Older reviews have only prose. Keep the full report alongside any numbered items.
         report = review.get('report') or ''
         items = re.findall(r'(?m)^\s*(?:\d+[.)]|[-*])\s+(.+)$', report) or [report]
     if not isinstance(items, list) or not items or not all(isinstance(s, str) and s.strip() for s in items):
         raise failures.Blocked('review', '수정할 지적 목록이 비어 있거나 불완전하다.')
-    return items
+    return {f'finding-{i}': item for i, item in enumerate(items, 1)}
 
 
 def review_time(record):
@@ -52,21 +60,163 @@ def feedback(state, pr, head, *, for_re_review=False):
     return {}
 
 
-def unresolved_findings(previous, checks):
-    confirmed = {}
+def finding_identity(item):
+    if isinstance(item, str):
+        item = {'problem': item}
+    return tuple(item.get(field, '').strip()
+                 for field in ('problem', 'condition', 'evidence', 'acceptance'))
+
+
+def last_finding_number(items):
+    return max((int(name.removeprefix('finding-')) for name in items), default=0)
+
+
+def follow_up(item):
+    return isinstance(item, dict) and item.get('category') == 'follow_up'
+
+
+def prior_review(state, pr):
+    previous = []
+    for key, review in state.items():
+        if (review.get('role') != 'reviewer' or review.get('number') != pr
+                or not key.startswith(f"pr-{pr}-{review.get('head')}-{review.get('base')}-")):
+            continue
+        incomplete_items = review.get('verdict') == 'incomplete' and review.get('findings')
+        if (review_feedback(review) or (review.get('review_verified') and review.get('verdict') == 'clear')
+                or incomplete_items):
+            previous.append(dict(review_key=key, head=review['head'], base=review['base'],
+                                 review_time=review_time(review), findings=findings(review),
+                                 review_report=review.get('report', ''),
+                                 review_coverage_evidence=review.get('coverage_evidence')))
+        # A retry can overwrite the only record containing its original findings and report.
+        snapshot = review.get('prior_review') or {}
+        prefix = f"pr-{pr}-{snapshot.get('head')}-{snapshot.get('base')}-"
+        if 'review_time' in snapshot and snapshot.get('review_key', '').startswith(prefix):
+            previous.append(snapshot)
+    if not previous:
+        return {}
+    previous.sort(key=lambda review: (review['review_time'], review['review_key']), reverse=True)
+    latest = previous[0]
+    ledger = dict(latest['findings'])
+    known = {finding_identity(item): name for name, item in ledger.items()}
+    earlier = list(latest.get('earlier_reviews', []))
+    last = max(last_finding_number(review['findings']) for review in previous)
+    # Legacy reports numbered findings independently and could clear without carrying the ledger.
+    for review in previous[1:]:
+        recovered = {}
+        for name, item in review['findings'].items():
+            identity = finding_identity(item)
+            if identity in known:
+                name = known[identity]
+                if not follow_up(ledger[name]) or follow_up(item):
+                    continue
+            elif name in ledger:
+                last += 1
+                name = f'finding-{last}'
+            ledger[name] = recovered[name] = item
+            known[identity] = name
+        if recovered:
+            earlier.append(dict(review, findings=recovered))
+    legacy_reports = {}
+    for review in previous:
+        for source in (review, *review.get('earlier_reviews', [])):
+            for item in source['findings'].values():
+                reports = [source.get('review_report')] if isinstance(item, str) else item.get('legacy_reports', [])
+                if reports:
+                    originals = legacy_reports.setdefault(finding_identity(item), [])
+                    originals.extend(report for report in reports if report and report not in originals)
+    for name, item in ledger.items():
+        reports = legacy_reports.get(finding_identity(item))
+        if reports:
+            if isinstance(item, str):
+                item = dict(problem=item, category='initial')
+            ledger[name] = dict(item, legacy_reports=reports)
+    prior = dict(latest, findings=ledger)
+    if earlier:
+        prior['earlier_reviews'] = earlier
+    return {'prior_review': prior}
+
+
+def missing_finding_review(record, state):
+    prior = prior_review(state, record['number']).get('prior_review', {})
+    checked = findings(record)
+    for name, item in prior.get('findings', {}).items():
+        if follow_up(item):
+            continue
+        current = checked.get(name)
+        if (not isinstance(current, dict) or not isinstance(item, dict)
+                or current.get('status') != 'resolved' or item.get('status') != 'resolved'
+                or not current.get('check_evidence')
+                or any(current.get(field) != item.get(field)
+                       for field in (*FINDING_FIELDS, 'category', 'promotion_evidence', 'legacy_reports'))):
+            return True
+    return False
+
+
+def checked_findings(previous, checks, verdict):
+    ledger = {}
+    for name, item in previous.items():
+        # Legacy reviews have only the original text. Never invent missing criteria.
+        ledger[name] = dict(item) if isinstance(item, dict) else dict(problem=item, category='initial')
+    unchecked = set(ledger)
     if not isinstance(checks, list):
         raise failures.Blocked('review', '이전 지적의 검토 결과가 누락됐다.')
     for check in checks:
         name = check.get('id') if isinstance(check, dict) else None
-        if not isinstance(name, str) or name not in previous or name in confirmed:
+        if not isinstance(name, str) or name not in unchecked:
             raise failures.Blocked('review', '이전 지적의 검토 항목이 일치하지 않거나 중복됐다.')
         status, reasoning = check.get('status'), check.get('evidence')
-        if status not in ('resolved', 'unresolved') or not isinstance(reasoning, str) or not reasoning.strip():
+        if (status not in ('resolved', 'unresolved', 'needs_evidence')
+                or not isinstance(reasoning, str) or not reasoning.strip()):
             raise failures.Blocked('review', '이전 지적의 검토 근거가 없다.')
-        confirmed[name] = status
-    if confirmed.keys() != previous.keys():
+        unchecked.remove(name)
+        promotion = check.get('promote_to')
+        if promotion is not None:
+            if (not follow_up(ledger[name]) or promotion not in BLOCKER_CATEGORIES or status != 'unresolved'):
+                raise failures.Blocked('review', '선택 지적을 승격하려면 허용된 차단 분류와 미해결 근거가 필요하다.')
+            ledger[name].update(category=promotion, promotion_evidence=reasoning)
+        ledger[name].update(status=status, check_evidence=reasoning)
+    required = [name for name in unchecked if not follow_up(ledger[name])]
+    if required and verdict != 'incomplete':
         raise failures.Blocked('review', '이전 지적의 검토 결과가 누락됐다.')
-    return [finding for name, finding in previous.items() if confirmed[name] == 'unresolved']
+    for name in required:
+        ledger[name].update(status='needs_evidence', check_evidence='현재 검토 결과 누락')
+
+    return ledger
+
+
+def review_findings(prior, result):
+    ledger = checked_findings((prior or {}).get('findings', {}), result.get('prior_review_checks', []),
+                              result['verdict'])
+    new = result.get('findings', [])
+    if not isinstance(new, list):
+        raise failures.Blocked('review', '새 지적 목록의 형식이 올바르지 않다.')
+    identities = {finding_identity(item) for item in ledger.values()}
+    categories = (*BLOCKER_CATEGORIES, 'follow_up')
+    if not prior:
+        categories += ('initial',)
+    for index, item in enumerate(new, last_finding_number(ledger) + 1):
+        if not isinstance(item, dict) or not all(
+                isinstance(item.get(k), str) and item[k].strip() for k in FINDING_FIELDS):
+            raise failures.Blocked('review', '새 지적의 발생 조건·영향·근거·완료 조건·검증 방법이 필요하다.')
+        if item.get('category') not in categories:
+            raise failures.Blocked('review', '새 차단 지적의 분류 근거가 필요하다.')
+        identity = finding_identity(item)
+        if identity in identities:
+            raise failures.Blocked('review', '이미 기록한 지적이 중복됐다.')
+        if not follow_up(item) and any(
+                follow_up(old) and all(old[field] == item[field] for field in FINDING_FIELDS if field != 'evidence')
+                for old in (prior or {}).get('findings', {}).values()):
+            raise failures.Blocked('review', '선택 지적을 승격할 때는 기존 ID에 차단 근거를 기록해야 한다.')
+        identities.add(identity)
+        ledger[f'finding-{index}'] = dict(item, status='unresolved')
+
+    statuses = {item['status'] for item in ledger.values() if not follow_up(item)}
+    if result['verdict'] in ('clear', 'changes_requested'):
+        expected = 'changes_requested' if 'unresolved' in statuses else 'clear'
+        if 'needs_evidence' in statuses or result['verdict'] != expected:
+            raise failures.Blocked('review', '지적별 검증 상태와 판정이 일치하지 않는다.')
+    return ledger
 
 
 def targets(task, state):
@@ -88,7 +238,7 @@ def targets(task, state):
                         finding=item, fix=check.get('fix'), command=check.get('command'), result=check.get('result'))
         else:
             report = old.get('review_report') or old.get('report') or '회귀 근거 없음'
-            for i, item in enumerate(findings({'report': report}), 1):
+            for i, item in enumerate(findings({'report': report}).values(), 1):
                 required[f'legacy-{key}-{i}'] = (
                     f"이전 커밋 {old.get('head')}의 변경 테스트와 기록을 대조해 재실행. "
                     f"{item} / {old.get('report', '')}")
@@ -99,8 +249,9 @@ def targets(task, state):
         review = state.get(task['review_key'], {})
         if review.get('report') != task.get('review_report'):
             raise failures.Blocked('review', '인계된 리뷰 보고가 변경됐다.')
-        for i, item in enumerate(findings(review), 1):
-            required[f'finding-{i}'] = item
+        for name, item in findings(review).items():
+            if isinstance(item, str) or (item['category'] != 'follow_up' and item['status'] == 'unresolved'):
+                required[name] = item
     return required
 
 
@@ -125,7 +276,8 @@ def problems(required, checks, head):
             errors.append(f'{name} 검증 SHA 불일치')
         if check.get('status') != 'passed':
             errors.append(f"{name} 미해결 {check.get('result', '')}")
-        if isinstance(required[name], dict) and check.get('command') != required[name].get('command'):
+        if (isinstance(required[name], dict) and 'command' in required[name]
+                and check.get('command') != required[name]['command']):
             errors.append(f'{name} 이전 회귀 명령 불일치')
         if name.startswith('command-') and check.get('command') != required[name]:
             errors.append(f'{name} 필수 명령 불일치')

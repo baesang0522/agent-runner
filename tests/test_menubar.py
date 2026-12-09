@@ -110,6 +110,13 @@ class MenuBarTests(unittest.TestCase):
                 self.assertEqual((job['review_report'], job['coverage_evidence']),
                                  ('finding\n\n• missing regression', 'evidence'))
 
+    def test_review_detail_shows_structured_problems_in_both_roles(self):
+        ledger = {'finding-1': {'problem': 'quantity lost', 'category': 'initial', 'status': 'unresolved'}}
+        for record in (dict(findings=ledger), dict(targets=ledger, review_report='import summary'),
+                       dict(findings=['quantity lost'])):
+            with self.subTest(record=record):
+                self.assertIn('quantity lost', bridge.review_detail(record))
+
     def test_limit_before_start_replaces_earlier_rework_progress(self):
         source = dict(role='coder', number=9, pr=10, status='done', started_at='1')
         stopped = dict(role='coder', number=9, pr=10, source_key='source', rework=True,

@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 
+from agent_runner.execution import evidence
 from agent_runner.github import cleanup as worktrees, client as github, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import context
@@ -27,6 +28,8 @@ def finalize(root, key, state):
             raise failures.Blocked('review')
         if selection.superseded_review(key, state):
             raise failures.Blocked('review', '같은 PR과 SHA에 더 최근의 독립 검토가 있어 이전 판정으로 병합할 수 없다.')
+        if evidence.missing_finding_review(task, state):
+            raise failures.Blocked('review', '현재 SHA에서 확인해야 할 PR 지적이 남았다.')
         if not context.PROJECT.get('auto_merge', False):
             task.update(status='done', stage='review', review_only=True)
             return

@@ -20,6 +20,12 @@ from agent_runner.runtime import errors as failures, queue, state as storage, sy
 from menubar import bridge
 
 
+def finding(problem, category='initial'):
+    return dict(problem=problem, category=category, condition=f'input triggering {problem}',
+                impact='incorrect result', evidence='requirement and source line',
+                acceptance=f'expected behavior for {problem}', verification='test input and expected output')
+
+
 class StateLocationTests(unittest.TestCase):
     def test_shared_temporary_state_is_not_trusted_for_rework(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(failures.Blocked):
@@ -166,18 +172,20 @@ class ReworkTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.state = {'coder': self.state['coder']}
                 storage.save(self.root / 'state.json', self.state)
-                result = dict(outcome=outcome, reason='review', verdict='changes_requested', findings=['finding'], report='finding')
+                result = dict(outcome=outcome, reason='review', verdict='changes_requested', findings=[finding('finding')], report='finding')
                 with patch.object(repository, 'prepare', return_value=self.path), \
                         patch.object(verification, 'verify_result', return_value={}, side_effect=error):
                     self.run_worker(lambda *args, **kwargs: (result, 'mock-logs'))
                 review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
                 self.assertFalse(review.get('review_completed'))
                 self.assertEqual(self.candidate(), [])
+                prior = evidence.prior_review(self.state, 10)['prior_review']
+                self.assertEqual(prior['findings']['finding-1']['acceptance'], finding('finding')['acceptance'])
 
     def test_incomplete_coverage_cannot_trigger_automatic_rework(self):
         self.behind = 0
         storage.save(self.root / 'state.json', self.state)
-        result = dict(outcome='done', verdict='changes_requested', findings=['finding'], report='finding',
+        result = dict(outcome='done', verdict='changes_requested', findings=[finding('finding')], report='finding',
                       coverage='incomplete', coverage_evidence='필수 테스트를 실행하지 못함')
         with patch.object(repository, 'prepare', return_value=self.path), \
                 patch.object(verification, 'verify_result', return_value={}):
@@ -325,7 +333,7 @@ class ReworkTests(unittest.TestCase):
             worker.retry(self.root, latest, decision='reject', scope='restore checks', request='request')
         def review(root, key, task, *args, **kwargs):
             self.assertEqual(task['review_decision']['action'], 'reject')
-            return dict(outcome='done', verdict='changes_requested', findings=['finding'], coverage='weakened',
+            return dict(outcome='done', verdict='changes_requested', findings=[finding('finding', 'protection')], coverage='weakened',
                         coverage_evidence='new evidence', report='restore checks',
                         prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still reproduced')]), 'logs'
         with self.local_transport():
@@ -333,7 +341,7 @@ class ReworkTests(unittest.TestCase):
         current = self.state[stale_key]
         self.assertEqual((current['review_key'], current['review_report'], current['rework_attempt']),
                          (latest, 'restore checks', 2))
-        self.assertEqual(current['targets']['finding-2'], self.state[previous]['report'])
+        self.assertEqual(current['targets']['finding-1']['problem'], self.state[previous]['report'])
         self.assertEqual(queue.synchronize(data)['entries'][0]['status'], 'pending')
 
     def test_review_regrant_replaces_unstarted_reservation_after_restart(self):
@@ -381,7 +389,7 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual((task['role'], task['grant']), ('reviewer', 11))
             for field in ('report', 'coverage_evidence'):
                 self.assertIn(self.state[old_review][field], prompts.prompt(task, path))
-            return dict(outcome='done', verdict='changes_requested', findings=['new finding'],
+            return dict(outcome='done', verdict='changes_requested', findings=[finding('new finding', 'regression')],
                         coverage='weakened', coverage_evidence='new evidence', report='new finding',
                         prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still reproduced')]), 'logs'
 
@@ -389,8 +397,8 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(review, entry['id'])
         followup = self.state[key]
         self.assertEqual((followup['review_key'], followup['rework_attempt']), (entry['key'], 2))
-        self.assertEqual(followup['targets']['finding-1'], 'new finding')
-        self.assertEqual(followup['targets']['finding-2'], self.state[old_review]['report'])
+        self.assertEqual(followup['targets']['finding-2']['problem'], 'new finding')
+        self.assertEqual(followup['targets']['finding-1']['problem'], self.state[old_review]['report'])
 
     def test_reapproved_review_cannot_clear_unchecked_findings(self):
         self.make_repo()
@@ -399,6 +407,7 @@ class ReworkTests(unittest.TestCase):
         self.review_grant = 10
         old = self.add_feedback(grant=10, source_key='coder', findings=['existing finding'])
         self.review_grant = 11
+        incomplete_key, _ = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
 
         def incomplete(*args, **kwargs):
@@ -415,7 +424,10 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.candidate(), [])
         self.review_grant = 12
         _, candidate = self.candidate()[0]
-        self.assertEqual(candidate['prior_review']['review_key'], old)
+        prior = candidate['prior_review']
+        self.assertEqual(prior['review_key'], incomplete_key)
+        self.assertEqual(prior['findings']['finding-1']['problem'], self.state[old]['findings'][0])
+        self.assertEqual(prior['findings']['finding-1']['status'], 'needs_evidence')
         self.pr['base']['sha'] = previous_base
         self.behind = 0
         key, _ = self.candidate()[0]
@@ -446,6 +458,188 @@ class ReworkTests(unittest.TestCase):
                     self.assertTrue(result['review_verified'])
                     self.assertEqual(result['prior_review_checks'], checks)
                     self.assertEqual(feedback, {})
+
+    def test_returned_head_cannot_clear_after_legacy_clear_on_other_head(self):
+        self.make_repo()
+        self.behind = 0
+        context.PROJECT['auto_merge'] = False
+        self.review_grant = 10
+        head = self.pr['head']['sha']
+        old_key = self.add_feedback(grant=10, reviewed_at='2026-01-01', findings=['required on A'])
+        self.pr['head']['sha'] = 'd' * 40
+        self.add_feedback(reviewed_at='2026-01-02', verdict='clear', review_verified=True, findings=[])
+        self.pr['head']['sha'] = head
+        self.review_grant = 11
+        storage.save(self.root / 'state.json', self.state)
+        key, _ = self.candidate()[0]
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (dict(outcome='done', verdict='clear', findings=[],
+                            prior_review_checks=[], coverage='preserved', coverage_evidence='tests passed',
+                            report='clear'), 'logs'))
+        record = self.state[key]
+        self.assertFalse(record.get('review_verified'))
+        self.assertEqual(record['reason'], 'review')
+        self.assertEqual(record['prior_review']['findings'], {
+            'finding-1': dict(problem='required on A', category='initial',
+                              legacy_reports=[self.state[old_key]['report']])})
+
+    def test_case_sensitive_inputs_each_require_evidence_after_head_returns(self):
+        upper, lower = 'GET /A fails', 'GET /a fails'
+        head = self.pr['head']['sha']
+        self.add_feedback(reviewed_at='1', findings=[upper, lower])
+        self.pr['head']['sha'] = 'd' * 40
+        self.add_feedback(reviewed_at='2', findings=[lower])
+        task = dict(number=10, head=head, grant=12)
+        prior = selection.reviewer_handoff(task, None, self.state)['prior_review']
+        check = dict(id='finding-1', status='resolved', evidence='GET /a returned 200')
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(prior, dict(verdict='clear', prior_review_checks=[check]))
+        upper_id, = set(prior['findings']) - {'finding-1'}
+        both = [check, dict(check, id=upper_id, evidence='GET /A returned 200')]
+        ledger = evidence.review_findings(prior, dict(verdict='clear', prior_review_checks=both))
+        self.assertEqual([item['problem'] for item in ledger.values()], [lower, upper])
+        items = [dict(finding('route fails'), condition=route) for route in ('/A', '/a')]
+        ledger = evidence.review_findings(None, dict(verdict='changes_requested', findings=items))
+        self.assertEqual([item['condition'] for item in ledger.values()], ['/A', '/a'])
+
+    def test_merge_retry_reviews_new_blocker_on_returned_head(self):
+        self.make_repo()
+        self.behind = 0
+        self.review_grant = 10
+        head = self.pr['head']['sha']
+        key = self.add_feedback(grant=10, source_key='coder', reviewed_at='1', reason='ci', review_verified=True,
+                                verdict='clear', findings={}, report='clear')
+        self.pr['head']['sha'] = 'd' * 40
+        item = dict(finding('shared defect'), status='unresolved')
+        self.add_feedback(grant=10, reviewed_at='2', findings={'finding-1': item})
+        self.pr['head']['sha'] = head
+        with self.mocked_github(), patch.object(verification, 'ci_gate') as ci, self.assertRaises(failures.Blocked) as error:
+            lifecycle.finalize(self.root, key, self.state)
+        self.assertEqual(error.exception.code, 'review')
+        ci.assert_not_called()
+        self.pr.update(merged=True, state='closed', merge_commit_sha='f' * 40)
+        with self.mocked_github(), patch('agent_runner.github.cleanup.cleanup') as cleanup:
+            merged = copy.deepcopy(self.state)
+            lifecycle.finalize(self.root, key, merged)
+            cleanup.assert_called_once()
+            self.assertEqual(merged[key]['cleanup'], 'done')
+        self.pr.update(merged=False, state='open', merge_commit_sha=None)
+        storage.save(self.root / 'state.json', self.state)
+        worker.retry(self.root, key)
+        seen = []
+        checks = []
+
+        def reviewer(root, review_key, task, *args, **kw):
+            seen.append(task['prior_review']['findings'])
+            return dict(outcome='done', verdict='clear', findings=[], prior_review_checks=checks,
+                        coverage='preserved', coverage_evidence='tests passed', report='clear'), 'logs'
+
+        with self.local_transport(), patch.object(verification, 'ci_gate') as ci:
+            self.run_worker(reviewer)
+            self.assertFalse(self.state[key].get('review_verified'))
+            ci.assert_not_called()
+            worker.retry(self.root, key)
+            checks.append(dict(id='finding-1', status='resolved', evidence='shared importer passes on A'))
+            ci.side_effect = failures.Blocked('ci')
+            self.run_worker(reviewer)
+            self.assertTrue(self.state[key]['review_verified'])
+            ci.assert_called_once()
+        self.assertEqual(seen, [{'finding-1': item}, {'finding-1': item}])
+
+    def test_legacy_acceptance_reaches_two_successive_reviewers(self):
+        original = 'Import must keep both the quantity and its unit.'
+        first = self.add_feedback(report=original, findings=['missing quantity'], reviewed_at='1')
+        for index, head in enumerate(('d', 'e'), 2):
+            self.pr['head']['sha'] = head * 40
+            task = dict(role='reviewer', number=10, grant=4, head=head * 40, base=self.pr['base']['sha'])
+            task.update(selection.reviewer_handoff(task, None, self.state))
+            self.assertIn(original, prompts.prompt(task, self.path))
+            ledger = evidence.review_findings(task['prior_review'], dict(verdict='changes_requested',
+                    prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still fails')]))
+            self.assertEqual(ledger['finding-1']['legacy_reports'], [original])
+            self.add_feedback(findings=ledger, reviewed_at=str(index), report='Still fails')
+            self.state.pop(first, None)
+
+    def test_promote_follow_up_by_id_requires_category_and_evidence(self):
+        item = finding('missing unit', 'follow_up')
+        prior = dict(findings=evidence.review_findings(None, dict(verdict='clear', findings=[item])))
+        check = dict(id='finding-1', status='unresolved', promote_to='requirement',
+                     evidence='Issue now requires unit preservation in importer.py')
+        result = dict(verdict='changes_requested', prior_review_checks=[check])
+        ledger = evidence.review_findings(prior, result)
+        self.assertEqual(list(ledger), ['finding-1'])
+        self.assertEqual(ledger['finding-1']['category'], 'requirement')
+        self.assertEqual(ledger['finding-1']['promotion_evidence'], check['evidence'])
+        self.assertEqual(ledger['finding-1']['acceptance'], item['acceptance'])
+        for invalid in (dict(check, promote_to='initial'), dict(check, evidence=' '),
+                        dict(check, promote_to=None)):
+            with self.subTest(invalid=invalid), self.assertRaises(failures.Blocked):
+                evidence.review_findings(prior, dict(result, prior_review_checks=[invalid]))
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(prior, dict(verdict='changes_requested',
+                    findings=[dict(item, category='requirement', evidence=check['evidence'])]))
+
+    def test_incomplete_review_requires_evidence_for_its_new_finding(self):
+        self.check_incomplete_finding('done', 'review')
+
+    def test_blocked_review_requires_evidence_for_its_new_finding(self):
+        self.check_incomplete_finding('blocked', 'tests')
+
+    def check_incomplete_finding(self, outcome, reason):
+        self.make_repo()
+        self.behind = 0
+        context.PROJECT['auto_merge'] = False
+        self.review_grant = 10
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        item = finding('missing quantity')
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (dict(outcome=outcome, reason=reason, verdict='incomplete', findings=[item],
+                            coverage='incomplete', coverage_evidence='CI pending', report='quantity missing'), 'logs'))
+            first = self.state[key]
+            self.assertEqual((first['reason'], first['findings']['finding-1']['acceptance']),
+                             (reason, item['acceptance']))
+            self.review_grant = 11
+            key, _ = self.candidate()[0]
+            clear = dict(outcome='done', verdict='clear', findings=[], prior_review_checks=[],
+                         coverage='preserved', coverage_evidence='tests passed', report='clear')
+            self.run_worker(lambda *args, **kw: (clear, 'logs'))
+            self.assertFalse(self.state[key].get('review_verified'))
+            self.assertEqual(self.state[key]['prior_review']['findings'], first['findings'])
+            self.review_grant = 12
+            key, _ = self.candidate()[0]
+            clear['prior_review_checks'] = [dict(id='finding-1', status='resolved', evidence='quantity test passed')]
+            self.run_worker(lambda *args, **kw: (clear, 'logs'))
+            self.assertTrue(self.state[key]['review_verified'])
+
+    def test_same_key_retry_keeps_findings_from_both_heads_after_id_collision(self):
+        self.make_repo()
+        self.behind = 0
+        self.review_grant = 10
+        head = self.pr['head']['sha']
+        first = finding('first defect')
+        shared = finding('shared defect')
+        key = self.add_feedback(grant=10, started_at='2026-01-01', verdict='incomplete', coverage='incomplete',
+                                review_completed=False, findings={'finding-1': dict(first, status='unresolved'),
+                                                                  'finding-2': dict(shared, status='unresolved')})
+        self.pr['head']['sha'] = 'd' * 40
+        second = finding('second defect')
+        latest = self.add_feedback(started_at='2026-01-02', findings={'finding-1': dict(second, status='unresolved'),
+                                   'finding-2': dict(shared, category='follow_up', status='unresolved')})
+        self.pr['head']['sha'] = head
+        storage.save(self.root / 'state.json', self.state)
+        worker.retry(self.root, key)
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (dict(outcome='done', verdict='clear', prior_review_checks=[],
+                            findings=[], coverage='preserved', coverage_evidence='tests passed', report='clear'), 'logs'))
+        self.assertFalse(self.state[key].get('review_verified'))
+        self.review_grant = 11
+        _, task = self.candidate()[0]
+        for prior in (self.state[key]['prior_review'], task['prior_review']):
+            self.assertEqual(prior['review_key'], latest)
+            self.assertEqual(prior['findings'], {'finding-1': dict(second, status='unresolved'),
+                                                 'finding-2': dict(shared, status='unresolved'),
+                                                 'finding-3': dict(first, status='unresolved')})
 
     def test_behind_managed_pr_runs_coder_before_new_independent_review(self):
         key, task = self.candidate()[0]
@@ -1089,7 +1283,7 @@ class ReworkTests(unittest.TestCase):
         def review(root, review_key, task, *args, **kwargs):
             calls.append((review_key, task['review_decision']['action']))
             return dict(outcome='done', verdict='clear' if action == 'approve' else 'changes_requested',
-                        findings=[] if action == 'approve' else ['restore checks'],
+                        findings=[] if action == 'approve' else [finding('restore checks', 'protection')],
                         coverage='preserved' if action == 'approve' else 'weakened',
                         coverage_evidence='policy checked', report='review report'), 'logs'
         with self.local_transport():
@@ -1637,13 +1831,16 @@ class ReworkTests(unittest.TestCase):
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
                 return dict(outcome='done', verdict='changes_requested' if reviews <= rejects else 'clear',
-                            findings=['first', 'second'] if reviews <= rejects else [],
+                            findings=[finding('first'), finding('second')] if reviews == 1 else [],
+                            prior_review_checks=[dict(id=name, evidence='checked on current SHA',
+                                                      status='unresolved' if reviews <= rejects else 'resolved')
+                                                 for name in task.get('prior_review', {}).get('findings', {})],
                             report=f'finding {reviews}', coverage='preserved', coverage_evidence='mock evidence',
                             merge_title='fix: 검토 지적 수정'), 'mock-logs'
             self.assertEqual(task['review_report'], f'finding {reviews}')
             self.assertEqual(task['rework_attempt'], reviews)
             if task['rework_phase'] == 'verify':
-                self.assertEqual(task['targets']['finding-2'], 'second')
+                self.assertEqual(task['targets']['finding-2']['acceptance'], 'expected behavior for second')
                 self.assertEqual(sum(k.startswith('prior-') for k in task['targets']), 2 * (reviews - 1))
                 result, folder = self.verified(path, task)
                 if invalidate and reviews == rejects:
@@ -1728,6 +1925,69 @@ class ReworkTests(unittest.TestCase):
     def test_other_commit_evidence_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows[-1].update(head='f' * 40), 'SHA 불일치')
 
+    def test_re_review_adds_only_evidenced_blockers_and_keeps_prior_ids(self):
+        first = evidence.review_findings(None, dict(verdict='changes_requested',
+                                                    findings=[finding('one'), finding('two')]))
+        prior = dict(findings=first)
+        checks = [dict(id='finding-2', status='resolved', evidence='passes on new head'),
+                  dict(id='finding-1', status='unresolved', evidence='still reproducible')]
+        for category in ('requirement', 'regression', 'critical', 'protection'):
+            result = dict(verdict='changes_requested', prior_review_checks=checks,
+                          findings=[finding('new defect', category), finding('style suggestion', 'follow_up')])
+            items = evidence.review_findings(prior, result)
+            self.assertEqual(items['finding-2']['acceptance'], first['finding-2']['acceptance'])
+            self.assertEqual(items['finding-3']['category'], category)
+            required = evidence.targets(dict(pr=10, review_key='review', review_report='report'),
+                                        {'review': dict(findings=items, report='report')})
+            self.assertEqual(set(required), {'project', 'finding-1', 'finding-3'})
+        for item in (dict(finding('one', 'critical'), problem=' one '), finding('new defect', 'initial'),
+                     dict(finding('new defect', 'regression'), evidence=' '),
+                     dict(finding('new defect', 'requirement'), acceptance=''),
+                     dict(finding('new defect', 'critical'), verification=''), 'legacy-shaped new finding'):
+            with self.subTest(item=item), self.assertRaises(failures.Blocked):
+                evidence.review_findings(prior, dict(verdict='changes_requested', prior_review_checks=checks,
+                                                     findings=[item]))
+        self.assertEqual(first['finding-2']['status'], 'unresolved')
+
+    def test_same_summary_allows_distinct_defects_and_rejects_duplicate(self):
+        quantity = dict(finding('missing input'), condition='no quantity', evidence='order.py',
+                        acceptance='reject missing quantity')
+        address = dict(quantity, condition='no address', evidence='shipping.py', acceptance='reject missing address')
+        result = dict(verdict='changes_requested', findings=[quantity, address])
+        items = evidence.review_findings(None, result)
+        self.assertEqual([item['condition'] for item in items.values()], ['no quantity', 'no address'])
+        with self.assertRaisesRegex(failures.Blocked, '중복'):
+            evidence.review_findings(None, dict(result, findings=[quantity, address, dict(address)]))
+
+    def test_new_head_keeps_criteria_after_incomplete_retry_of_same_record(self):
+        old = self.add_feedback(findings=['original'])
+        self.pr['head']['sha'] = 'd' * 40
+        key = self.add_feedback(findings=['original', 'second'], reviewed_at='later')
+        retry = self.state[key]
+        retry['status'] = 'running'
+        retry.update(selection.reviewer_handoff(retry, None, self.state))
+        retry.update(verdict='incomplete', review_completed=False, findings={})
+        task = dict(role='reviewer', number=10, head='e' * 40, base=retry['base'], grant=2)
+        prior = selection.reviewer_handoff(task, None, self.state)['prior_review']
+        self.assertNotEqual(prior['review_key'], old)
+        self.assertEqual((prior['head'], prior['findings']['finding-2']['problem']), (retry['head'], 'second'))
+
+    def test_follow_up_can_clear_but_unverified_prior_cannot(self):
+        prior = dict(findings={'finding-1': 'old report'})
+        check = dict(id='finding-1', status='resolved', evidence='checked input and result at latest SHA')
+        result = dict(verdict='clear', prior_review_checks=[check], findings=[finding('style', 'follow_up')])
+        items = evidence.review_findings(prior, result)
+        self.assertEqual(items['finding-2']['category'], 'follow_up')
+        result['findings'] = []
+        optional = dict(check, id='finding-2')
+        updated = evidence.review_findings(dict(findings=items), dict(result, prior_review_checks=[check, optional]))
+        self.assertEqual(updated['finding-2']['status'], 'resolved')
+        for checks in ([], [check, check], [dict(check, id='unknown')], [dict(check, status='needs_evidence')]):
+            with self.subTest(checks=checks), self.assertRaises(failures.Blocked):
+                evidence.review_findings(prior, dict(result, prior_review_checks=checks))
+        incomplete = evidence.review_findings(prior, dict(verdict='incomplete', prior_review_checks=[]))
+        self.assertEqual(incomplete['finding-1']['status'], 'needs_evidence')
+
     def test_legacy_findings_and_required_commands_are_individually_checked(self):
         context.PROJECT['test_commands'] = ['make test']
         self.state['old'] = dict(rework=True, pr=10, status='done', review_report='1. one\n2. two')
@@ -1746,6 +2006,10 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual([r['verdict'] for r in reviews], ['changes_requested', 'clear'])
         self.assertTrue(all(r['review_completed'] for r in reviews))
         self.assertNotEqual(reviews[0]['head'], reviews[1]['head'])
+        self.assertEqual(reviews[1]['prior_review']['head'], reviews[0]['head'])
+        for key, item in reviews[0]['findings'].items():
+            self.assertEqual(reviews[1]['findings'][key], dict(item, status='resolved',
+                                                               check_evidence='checked on current SHA'))
 
     def test_feedback_is_fixed_and_reviewed_without_auto_merge(self):
         self.run_feedback_pipeline(rejects=1, auto_merge=False)
@@ -1772,7 +2036,9 @@ class ReworkTests(unittest.TestCase):
         worker.retry(self.root, key)
         def still_rejected(root, key, task, *args, **kwargs):
             self.assertEqual(task['role'], 'reviewer')
-            return dict(outcome='done', verdict='changes_requested', findings=['finding'], coverage='preserved',
+            return dict(outcome='done', verdict='changes_requested', findings=[], coverage='preserved',
+                        prior_review_checks=[dict(id=name, evidence='still fails', status='unresolved')
+                                             for name in task['prior_review']['findings']],
                         coverage_evidence='verified', report='remaining finding'), 'mock-logs'
         with self.local_transport():
             self.run_worker(still_rejected)
@@ -1821,7 +2087,7 @@ class ReworkTests(unittest.TestCase):
         storage.save(self.root / 'state.json', self.state)
 
         def review(*args, **kwargs):
-            return dict(outcome='done', verdict='changes_requested', findings=['restore coverage'],
+            return dict(outcome='done', verdict='changes_requested', findings=[finding('restore coverage')],
                         coverage='weakened', coverage_evidence='verified', report='restore coverage'), 'logs'
 
         with self.local_transport():
@@ -1840,7 +2106,7 @@ class ReworkTests(unittest.TestCase):
         self.pr['base']['sha'] = 'f' * 40
         self.state = storage.load_state(self.root)
         next_key, task = self.candidate()[0]
-        self.assertEqual((task['rework_reason'], task['review_key'], task['targets']['finding-1']),
+        self.assertEqual((task['rework_reason'], task['review_key'], task['targets']['finding-1']['problem']),
                          ('behind', key, 'restore coverage'))
         with self.mocked_github():
             worker.discover(self.root, self.state)

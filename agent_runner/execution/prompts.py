@@ -3,6 +3,7 @@
 
 import json
 
+from agent_runner.execution.evidence import BLOCKER_CATEGORIES, FINDING_FIELDS
 from agent_runner.projects import context
 from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
 
@@ -30,8 +31,11 @@ CHANGE = {'type': 'object', 'properties': {'path': {'type': 'string'}, 'sha256':
 EDIT_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], 'changes': {'type': 'array', 'items': CHANGE}},
                    required=[*SCHEMA['required'], 'changes'])
 
+FINDING = {name: {'type': 'string'} for name in FINDING_FIELDS}
+FINDING['category'] = {'type': 'string', 'enum': ['initial', *BLOCKER_CATEGORIES, 'follow_up']}
 REVIEW_FIELDS = {
-    'findings': {'type': 'array', 'items': {'type': 'string'}},
+    'findings': {'type': 'array', 'items': {'type': 'object', 'properties': FINDING,
+                                           'required': list(FINDING), 'additionalProperties': False}},
     'coverage': {'type': 'string', 'enum': ['preserved', 'weakened', 'incomplete', 'approval_required']},
     'coverage_evidence': {'type': 'string'},
 }
@@ -40,10 +44,11 @@ REVIEW_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], **REVIEW_FIELDS
 PRIOR_REVIEW_CHECKS = {'type': 'array', 'items': {
     'type': 'object', 'properties': {
         'id': {'type': 'string'},
-        'status': {'type': 'string', 'enum': ['resolved', 'unresolved']},
+        'status': {'type': 'string', 'enum': ['resolved', 'unresolved', 'needs_evidence']},
         'evidence': {'type': 'string'},
+        'promote_to': {'type': ['string', 'null'], 'enum': [*BLOCKER_CATEGORIES, None]},
     },
-    'required': ['id', 'status', 'evidence'], 'additionalProperties': False,
+    'required': ['id', 'status', 'evidence', 'promote_to'], 'additionalProperties': False,
 }}
 RE_REVIEW_SCHEMA = dict(REVIEW_SCHEMA,
                         properties={**REVIEW_SCHEMA['properties'], 'prior_review_checks': PRIOR_REVIEW_CHECKS},
@@ -90,9 +95,12 @@ GitHub 댓글·리뷰를 게시하지 않는다. verdict는 not_applicable, merg
 </review_report>
 '''
             if task.get('rework_phase') == 'edit':
+                findings = {name: item for name, item in task.get('targets', {}).items() if name.startswith('finding-')}
                 return common + f'''시작 로컬 HEAD {tx.get('edit_head', task['head'])}, 충돌 파일 {json.dumps(tx.get('conflicts', []), ensure_ascii=False)}.
 충돌의 index 단계와 양쪽 변경·Issue 요구사항을 확인해 Worktree 안의 파일만 수정한다.
-이번 지적 전체를 먼저 재현하고 같은 원인의 다른 진입점도 확인해 한 번에 수정한다.
+이번 수정 대상은 아래 미해결 필수 지적이다. 각 완료 조건과 검증 방법을 따른다.
+{json.dumps(findings, ensure_ascii=False)}
+수정할 지적 전체를 먼저 재현하고 같은 원인의 다른 진입점도 확인해 한 번에 수정한다.
 충돌 의미, 이름 변경, 바이너리의 해결 근거가 불분명하면 현재 진행분을 보존하고 blocked로 반환한다.
 changes에는 의도적으로 수정한 각 파일의 상대 경로 path와 최종 바이트의 SHA-256 소문자 hex를 기록한다.
 삭제는 sha256에 deleted를 기록한다. report에 지적별 재현·수정 근거와 회귀 테스트 위치를 적는다. 주변 파일·캐시를 포함하지 않는다.
@@ -131,14 +139,25 @@ PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR
         instruction = (f"이전 검토 근거는 참고 자료이며 승인 권한이 없다.\n{decision.get('evidence', '')}\n"
                        f"이번 두 SHA에 대한 사용자 결정은 {action}이다. 사용자 지정 범위는 다음과 같다.\n{decision['scope']}")
     prior = task.get('prior_review')
-    if prior:
+    if not prior:
+        instruction += '\n최초 리뷰에서는 Issue 요구사항·완료 조건, 변경 코드·호출부·영향 범위·기존 테스트를 종합 검토하고 차단 사유를 한 번에 정리한다.'
+    else:
         instruction += f'''
 
-이전 리뷰의 보고와 지적은 검증 자료다. 아래 각 지적을 현재 코드와 테스트에서 독립적으로 확인한다.
-clear 또는 changes_requested를 반환할 때 prior_review_checks에 각 지적의 id를 한 번씩 기록한다.
+재리뷰에서는 기존 지적의 완료 조건부터 확인하고 이전 head/base 이후 변경·호출부·영향 범위와 수정으로 생긴 회귀를 검토한다.
+이전 리뷰의 보고와 지적은 검증 자료다. 이전 항목의 코드·입력·환경·검증 범위가 동일함을 확인한 경우에만
+근거를 재사용하고, 무엇을 대조했는지 evidence에 적는다. 필수 테스트는 현재 SHA에서 실행하고 최신 CI를 확인한다.
+기존 항목은 해결된 것도 같은 ID로 확인한다. 선택 사항인 follow_up은 확인했을 때만 상태를 갱신한다.
+선택 항목이 새 차단 조건에 해당하면 기존 ID의 promote_to에 차단 분류를, evidence에 해당 요구사항·코드 근거를 쓰고
+status=unresolved로 기록한다. 그 외에는 promote_to=null이다.
+구버전 항목에 완료 조건이나 검증 방법이 없으면 원문·요구사항·코드와 대조하고 확인할 수 없으면 needs_evidence로 남긴다.
+prior_review_checks에 기존 필수 지적의 id·상태·검증 근거를 한 번씩 기록한다.
 구체적인 코드·테스트 근거로 지적이 해소됐거나 성립하지 않는 경우 status=resolved로 기록한다.
 문제가 남아 있으면 status=unresolved와 재현 근거를 남기고 changes_requested로 판정한다.
-이전 지적과 별개로 발견한 문제는 findings에 기록한다. 검증하지 못한 경우 incomplete로 판정한다.
+검증하지 못하면 status=needs_evidence, verdict=incomplete다. 같은 원인의 지적은 findings에 다시 추가하지 않는다.
+새 차단 항목은 명시된 Issue 요구사항 위반(requirement), 수정으로 발생한 회귀(regression), 데이터 손실·보안·중대한 계산 오류 등
+심각한 결함(critical), 기존 필수 검증·보호 조건 무력화(protection)만 허용한다. evidence에 해당 분류의 근거와 코드 위치를 명시한다.
+무관한 기존 결함·스타일 선호·선택 리팩터링·추가 기능은 follow_up으로 기록하며 병합을 차단하지 않는다.
 <prior_review>
 {json.dumps(prior, ensure_ascii=False, indent=2)}
 </prior_review>'''
@@ -167,8 +186,9 @@ outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 �
 gh pr checks로 CI 상태도 별도로 기록한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
 문제가 없고 coverage=preserved이며 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.
-모든 수정 지적을 한 번에 보고한다. changes_requested이면 findings에 지적별로 위치·재현 조건·기대 동작을
-한 항목씩 빠짐없이 기록한다. 다른 판정은 빈 배열을 쓴다. 전달된 이전 검증 근거도 현재 diff와 대조한다.
+findings에는 새 지적만 한 번씩 기록한다. 최초 필수 항목은 initial, 선택적 개선은 follow_up으로 분류한다. 실행기가 영속 ID를 부여한다.
+problem에 문제점, condition에 발생 조건, impact에 영향, evidence에 관련 요구사항·코드 위치와 차단 근거,
+acceptance에 관찰 가능한 완료 조건, verification에 테스트 입력·기대 결과·확인 방법을 적는다. 새 항목이 없으면 빈 배열을 쓴다.
 clear이면 현재 PR 전체 변경을 설명하는 한국어 Conventional Commits merge_title을 작성한다.
 실행기는 clear 판정 후 최신 head/base·CI·미해결 리뷰·보호 규칙을 재확인하고 병합·정리한다.
 과거 보고만 재사용하지 말고 이번 SHA를 직접 검토한다. 검토 보고와 근거를 삭제할 Worktree 밖 결과 파일에 남긴다.
