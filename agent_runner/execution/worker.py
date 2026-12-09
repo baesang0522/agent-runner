@@ -71,10 +71,19 @@ def queue_rework(state, key, task):
         review.pop('error', None)
 
 
+def unstarted_rework(record):
+    if not record.get('rework'):
+        return False
+    if 'coder_started' in record:
+        return not record['coder_started']
+    # Older reservations can have a worker start time even when preparation failed.
+    return record.get('queued_at') and not record.get('report_dir') and not record.get('codex_pid')
+
+
 def discover(root, state, **options):
     """구버전 인계 기록과 아직 시작하지 않은 자동 수정을 프로젝트 잠금 안에서 확인한다."""
     for key, record in state.items():
-        if record.get('status') == 'retry_pending' and record.get('queued_at') and not record.get('started_at'):
+        if record.get('status') == 'retry_pending' and not record.get('checkpoint') and unstarted_rework(record):
             try:
                 check_handoff(root, record)
             except failures.Blocked as exc:
@@ -248,20 +257,24 @@ def once(root, queue_id=None):
                     if key in state and task.get('status') != 'retry_pending':
                         queued['status'], queued['reason'] = queue.record_status(task, context.REPO)
                         return
-                    try:
-                        selection.validate(task, state)
-                    except failures.Blocked as exc:
-                        queued.update(status='blocked' if key in state else 'cancelled', reason=exc.code)
-                        if key in state:
-                            state[key].update(status='blocked', reason=exc.code)
-                            mail.notice(root, key, state[key])
-                            storage.save(root / 'state.json', state)
-                            mail.flush_mail(root)
-                        return
                     choices = [(key, task)]
                 else:
                     choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
+                    if queued is not None or task.get('re_review'):
+                        try:
+                            selection.validate(task, state)
+                        except failures.Blocked as exc:
+                            if task.get('re_review') and key not in state:
+                                state[key] = dict(task, stage='review', finished_at=storage.stamp())
+                            if queued is not None:
+                                queued.update(status='blocked' if key in state else 'cancelled', reason=exc.code)
+                            if key in state:
+                                state[key].update(status='blocked', reason=exc.code, error=str(exc))
+                                mail.notice(root, key, state[key])
+                                storage.save(root / 'state.json', state)
+                                mail.flush_mail(root)
+                            return
                     resources = storage.task_resources(task, state)
                     if any(
                             r.get('status') == 'running'
@@ -311,6 +324,8 @@ def once(root, queue_id=None):
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
+            if record.get('rework'):
+                record['coder_started'] = False
             if resume:
                 record['review_started_at'] = lifecycle.review_time(task)
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
@@ -446,13 +461,13 @@ def retry(root, key, *, decision=None, scope='', request=None):
             updates = followup
         elif record.get('checkpoint'):
             updates = recovery_target(root, record)
-        elif record.get('rework') and record.get('queued_at') and not record.get('started_at'):
+        elif unstarted_rework(record):
             updates = dict(base=check_handoff(root, record, refresh_base=True))
         elif record.get('rework'):
             if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
                 raise failures.Blocked('rework_limit')
             base = selection.rework_pr(record, refresh_base=True)['base']['sha']
-            updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1)
+            updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1, coder_started=False)
         timings.interrupt_timing(root, record)
         archive(root, key, record)
         if approval_request(record):

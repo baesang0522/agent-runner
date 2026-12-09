@@ -114,12 +114,13 @@ weakened는 changes_requested, incomplete는 incomplete로 판정한다.
 기존 요구사항 위반, 의도하지 않은 검사 우회, 누락된 회귀 검증은 수정 대상이다. 기존 정책 복구를 요구하고
 outcome=done, verdict=changes_requested, coverage=preserved 또는 weakened로 코더에게 구체적인 수정 근거를 넘긴다.
 결함을 그대로 허용할지 묻기 위해 승인을 요청하지 않는다.
-요구사항 자체가 CI·권한·병합 검사 완화를 의도하며 사용자 선택이 꼭 필요한 경우에만
+요구사항에 없는 완화는 원상복구를 요구한다. 의도적인 CI·권한·병합 검사 완화는 반드시 별도 승인을 확인한다.
+아래 사용자 결정이 해당 완화를 명시적으로 승인하지 않았거나 범위가 불분명하면
 outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 보류한다.
 근거에 완화 대상, 영향, 승인과 거부 시 조치를 명시한다.
 일반 구현 라벨은 별도 승인 근거가 아니다. 아래 결정은 명시한 범위에만 적용한다.
 {instruction}
-거부된 완화가 남아 있으면 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
+명시적으로 거부된 완화가 남아 있으면 보류 대신 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
 대체 검증을 독립 확인하고 결정 적용 근거를 기록한다. 필수 CI·권한·병합 조건은 항상 확인한다.
 gh pr checks로 CI 상태도 별도로 기록한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
 문제가 없고 coverage=preserved이며 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.

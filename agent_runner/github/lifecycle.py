@@ -47,7 +47,9 @@ def finalize(root, key, state):
         storage.save(root / 'state.json', state)
         with timings.timed_stage(root, task, 'merge'):
             verification.review_gate(task)
-            if task.get('grant') and selection.label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
+            if task.get('review_decision'):
+                selection.validate(task, state)
+            elif task.get('grant') and selection.label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
                 raise failures.Blocked('policy')
             latest = github.api(f'repos/{context.REPO}/pulls/{task['number']}')
             if (not selection.trusted_pr(latest) or (latest['head']['sha'], latest['base']['sha']) != (task['head'], task['base'])

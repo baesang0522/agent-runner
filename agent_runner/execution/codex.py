@@ -85,6 +85,8 @@ def execute(root, key, task, path, state, slot=None):
         awake = None
         try:
             state[key]['codex_pid'] = process.pid
+            if task.get('rework'):
+                state[key]['coder_started'] = True
             if slot:
                 storage.save(slot[0] / 'process.json', {'worker_pid': os.getpid(), 'codex_pid': process.pid})
             storage.save_task(root, key, state[key])

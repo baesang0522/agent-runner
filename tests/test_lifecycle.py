@@ -160,6 +160,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn('--delete-branch', command)
         self.assertEqual(state['review']['status'], 'done')
 
+    def test_scoped_decision_does_not_replace_revoked_implementation_grant(self):
+        state = {'review': task(source_key='coder', review_decision=dict(action='approve', head=H, base=B)),
+                 'coder': dict(role='coder', number=9, grant=12)}
+        with patch.object(github, 'api', side_effect=[pr(), pr(), {'state': 'open'}]), \
+                patch.object(selection, 'label_authorization', return_value=None), \
+                patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \
+                patch.object(verification, 'review_gate'), patch.object(system, 'run') as run, \
+                self.assertRaises(failures.Blocked) as error:
+            lifecycle.finalize(self.root, 'review', state)
+        self.assertEqual(error.exception.code, 'permission')
+        run.assert_not_called()
+
     def test_base_advancing_after_ci_blocks_merge_even_with_cached_pr_base(self):
         with patch.object(github, 'api', side_effect=[pr(), pr(), {'object': {'sha': 'd' * 40}}]), \
                 patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \

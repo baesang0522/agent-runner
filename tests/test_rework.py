@@ -15,6 +15,7 @@ from agent_runner.notifications import mail
 from agent_runner.projects import context
 from agent_runner.service import scheduler
 from agent_runner.runtime import errors as failures, queue, state as storage, system
+from menubar import bridge
 
 
 class ReworkTests(unittest.TestCase):
@@ -339,10 +340,15 @@ class ReworkTests(unittest.TestCase):
         self.assertIn('CONFLICT', result.stdout)
 
     def run_worker(self, execute, queue_id=None):
+        def start(root, key, task, *args, **kwargs):
+            if task.get('rework'):
+                task['coder_started'] = True
+            return execute(root, key, task, *args, **kwargs)
+
         with self.mocked_github(), patch.object(repository, 'prerequisites'), \
                 patch.object(system, 'on_ac_power', return_value=True), \
                 patch.object(mail, 'send_mail', side_effect=AssertionError('mail forbidden')), \
-                patch.object(codex, 'execute', side_effect=execute):
+                patch.object(codex, 'execute', side_effect=start):
             worker.once(self.root, queue_id)
         self.state = storage.load_state(self.root)
 
@@ -952,6 +958,48 @@ class ReworkTests(unittest.TestCase):
                 entry, = scheduler.scan(data)['entries']
                 self.assertEqual((entry['status'], entry['reason']), ('blocked', 'permission'))
             self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 1)
+
+    def test_prepare_failure_does_not_spend_last_coder_attempt(self):
+        self.make_repo()
+        self.behind = 0
+        self.add_feedback()
+        key, task = self.candidate()[0]
+        task['rework_attempt'] = selection.MAX_REWORK_ATTEMPTS
+        worker.queue_rework(self.state, key, task)
+        storage.save(self.root / 'state.json', self.state)
+        dirty = self.path / 'untracked.txt'
+        dirty.write_text('pending')
+        with self.local_transport():
+            self.run_worker(lambda *args, **kwargs: self.fail('unexpected model call'))
+        self.assertEqual(self.state[key]['reason'], 'operation')
+        self.assertFalse(self.state[key]['coder_started'])
+        dirty.unlink()
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        saved = storage.load_state(self.root)[key]
+        self.assertEqual((saved['status'], saved['rework_attempt']), ('retry_pending', task['rework_attempt']))
+
+    def test_revoked_re_review_is_blocked_in_queue_and_menu_and_notified_once(self):
+        self.behind = 0
+        self.state['coder'].update(rework=True, rework_attempt=1)
+        storage.save(self.root / 'state.json', self.state)
+        data = dict(mail_root=str(self.root / 'common'),
+                    projects={'test': dict(context.PROJECT, state_dir=str(self.root), auto_merge=False)})
+        context.set_project(data['projects']['test'], data['mail_root'])
+        config = self.root / 'projects.json'
+        storage.save(config, data)
+        entry, = queue.synchronize(data, {'test': self.candidate()})['entries']
+        self.grant = None
+        for _ in range(2):
+            self.run_worker(lambda *args, **kwargs: self.fail('unexpected model call'), entry['id'])
+        with patch.object(bridge, 'service_status', return_value='ready'):
+            snapshot = bridge.snapshot(config)
+        row, = snapshot['queue']
+        self.assertEqual((row['status'], row['reason']), ('blocked', 'permission'))
+        review, = [job for job in snapshot['tasks'] if job['role'] == 'reviewer']
+        self.assertEqual(review['status'], 'blocked')
+        self.assertFalse(any(job['progress'] for job in snapshot['tasks']))
+        self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 1)
 
     def test_clean_base_update_then_fresh_detached_review_in_temporary_git(self):
         self.check_update_and_review(conflict=False)
