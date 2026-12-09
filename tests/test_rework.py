@@ -1927,6 +1927,156 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual((self.pushes, self.pr['head']['sha']), (1, local))
         self.assertEqual(len(self.candidate()), 1)
 
+    def hook_fixture(self, name, body):
+        hook = self.repo / '.git/hooks' / name
+        hook.write_text('#!/bin/sh\n' + body)
+        hook.chmod(0o755)
+        sandbox = self.root / 'sandbox-cli'
+        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        sandbox.chmod(0o755)
+        return patch.object(rework.shutil, 'which', return_value=str(sandbox))
+
+    def test_denied_merge_hook_retries_hook_before_final_verification(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
+        storage.save(self.root / 'state.json', self.state)
+        log = self.root / 'checks'
+        hook = (f'echo hook >> "{log}"\n[ -f "{self.root}/fixed" ] && exit 0\n'
+                'echo "/bin/ps: Operation not permitted" >&2\nexit 126\n')
+
+        def verify(*args, **kwargs):
+            self.assertEqual(log.read_text().splitlines(), ['hook', 'hook'])
+            self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), task['head'])
+            return self.merge_and_test(*args, **kwargs)
+
+        with self.local_transport(), self.mocked_github(), self.hook_fixture('pre-merge-commit', hook), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(verify)
+            record = self.state[key]
+            self.assertEqual(record['reason'], 'environment', record.get('error'))
+            for message in ('pre-merge-commit', '/bin/ps', 'Operation not permitted'):
+                self.assertIn(message, record['error'])
+            with self.assertRaises(failures.Blocked):
+                worker.retry(self.root, key)
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            control.return_value = True
+            drift = self.path / 'coder.txt'
+            original = drift.read_bytes()
+            drift.write_text('changed after denial')
+            with self.assertRaises(failures.Blocked):
+                worker.retry(self.root, key)
+            drift.write_bytes(original)
+            (self.root / 'fixed').touch()
+            worker.retry(self.root, key)
+            self.run_worker(verify)
+        self.assertEqual((self.state[key]['status'], self.state[key]['rework_attempt']),
+                         ('done', selection.MAX_REWORK_ATTEMPTS), self.state[key].get('error'))
+        self.assertEqual(self.pushes, 1)
+
+    def test_hook_assertion_keeps_diagnostic_without_environment_retry(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
+        storage.save(self.root / 'state.json', self.state)
+        body = 'echo "AssertionError: expected /bin/ps to be denied" >&2\nexit 1\n'
+        with self.local_transport(), self.hook_fixture('pre-merge-commit', body), \
+                patch.object(codex, 'sandbox_ps_available') as control:
+            self.run_worker(lambda *a, **kw: self.fail('hook failed'))
+        self.assertEqual(self.state[key]['reason'], 'tests')
+        self.assertIn('AssertionError', self.state[key]['error'])
+        with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
+            worker.retry(self.root, key)
+        self.assertEqual(error.exception.code, 'rework_limit')
+        control.assert_not_called()
+        self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_confirmed_denial_after_commit_requires_manual_recovery(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        body = 'echo "/project/check.zsh:2: operation not permitted: /bin/ps" >&2\nexit 126\n'
+        with self.local_transport(), self.mocked_github(), self.hook_fixture('post-commit', body), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(lambda *a, **kw: self.fail('post-commit failed'))
+            record = self.state[key]
+            self.assertEqual(record['reason'], 'environment')
+            self.assertIn('수동 복구', record['environment_failure']['action'])
+            self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+            control.return_value = True
+            with self.assertRaisesRegex(failures.Blocked, '로컬 HEAD'):
+                worker.retry(self.root, key)
+        self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_edit_commit_retries_staged_hook_without_repeating_edit(self):
+        self.make_repo()
+        self.add_feedback()
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        phases = []
+        fixed = self.root / 'fixed'
+        body = (f'[ -f "{fixed}" ] && exit 0\n'
+                'echo "PermissionError: [Errno 1] Operation not permitted: \'/bin/ps\'" >&2\nexit 1\n')
+
+        def execute(root, key, task, path, state, slot=None):
+            phases.append(task['rework_phase'])
+            if task['rework_phase'] == 'edit':
+                (path / 'review.txt').write_text('fixed')
+                return self.edit_result('review.txt')
+            self.assertTrue(fixed.exists())
+            return self.verified(path, task)
+
+        with self.local_transport(), self.mocked_github(), self.hook_fixture('pre-commit', body), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(execute)
+            self.assertEqual(self.state[key]['reason'], 'environment')
+            control.return_value = True
+            worker.retry(self.root, key)
+            self.run_worker(execute)
+            self.assertEqual(self.state[key]['reason'], 'tests')
+            self.assertNotIn('environment_failure', self.state[key])
+            self.assertIn('PermissionError', self.state[key]['error'])
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            fixed.touch()
+            worker.retry(self.root, key)
+            self.run_worker(execute)
+        self.assertEqual((phases, self.state[key]['status']), (['edit', 'verify'], 'done'))
+        self.assertEqual(self.state[key]['rework_attempt'], 2)
+
+    def test_timeout_after_environment_recovery_exhausts_last_attempt(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
+        storage.save(self.root / 'state.json', self.state)
+        failure = dict(probe='ps_exec', command='test', diagnostic='denied',
+                       comparison='control denied', action='repair')
+        result = dict(outcome='blocked', reason='environment', report='required test', environment_failure=failure)
+        calls = []
+
+        def timeout(*args, **kwargs):
+            calls.append(args[2]['rework_phase'])
+            raise failures.Blocked('timeout')
+
+        with self.local_transport(), self.mocked_github(), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(lambda *a, **kw: (result, 'logs'))
+            control.return_value = True
+            worker.retry(self.root, key)
+            control.return_value = False
+            self.run_worker(timeout)
+            self.assertEqual((calls, self.state[key]['reason']), ([], 'environment'))
+            control.return_value = True
+            worker.retry(self.root, key)
+            self.run_worker(timeout)
+            self.assertEqual(self.state[key]['reason'], 'timeout')
+            with self.assertRaises(failures.Blocked) as error:
+                worker.retry(self.root, key)
+            self.assertEqual(error.exception.code, 'rework_limit')
+            self.run_worker(timeout)
+        self.assertEqual(calls, ['verify'])
+        self.assertTrue(any(json.loads(f.read_text()).get('environment_failure') == failure
+                            for f in (self.root / 'history').glob('*.json')))
+
     def test_environment_retry_preserves_last_attempt_and_reverifies_same_commit(self):
         self.make_repo()
         key, task = self.candidate()[0]
@@ -2048,6 +2198,48 @@ class ReworkTests(unittest.TestCase):
             worker.agent_result(self.root, 'task', state, self.path, None)
         llm.assert_not_called()
         self.assertEqual(tracked.read_text(), 'external edits')
+
+    def test_initial_coder_resumes_only_with_same_symlink_target(self):
+        self.make_repo()
+        link = self.path / 'latest.txt'
+        link.symlink_to('coder.txt')
+        task = dict(role='coder', number=9)
+        state = {'task': task}
+        result = dict(outcome='blocked', reason='environment', report='pending tests', environment_failure=dict(
+            probe='manual', command='test', diagnostic='denied', comparison='independent control denied', action='fix'))
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaises(failures.Blocked) as error:
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        self.assertEqual(error.exception.code, 'environment')
+        storage.save_task(self.root, 'task', task)
+        state = storage.load_state(self.root)
+        link.unlink()
+        link.symlink_to('./coder.txt')
+        with patch.object(codex, 'execute') as llm, self.assertRaises(failures.Blocked):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_not_called()
+        link.unlink()
+        link.symlink_to('coder.txt')
+        with patch.object(codex, 'execute', return_value=(dict(outcome='done', report='verified'), 'logs')) as llm:
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_called_once()
+
+    def test_initial_coder_refuses_hidden_index_before_snapshot_or_resume(self):
+        self.make_repo()
+        task = dict(role='coder', number=9)
+        state = {'task': task}
+        result = dict(outcome='blocked', reason='environment', report='pending tests', environment_failure=dict(
+            probe='manual', command='test', diagnostic='denied', comparison='independent control denied', action='fix'))
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaises(failures.Blocked):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        self.git('update-index', '--assume-unchanged', 'coder.txt', cwd=self.path)
+        with patch.object(codex, 'execute') as llm, self.assertRaisesRegex(failures.Blocked, 'index'):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_not_called()
+        (self.path / 'coder.txt').write_text('hidden change')
+        fresh = {'role': 'coder', 'number': 9}
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaisesRegex(failures.Blocked, 'index'):
+            worker.agent_result(self.root, 'task', {'task': fresh}, self.path, None)
+        self.assertNotIn('environment_failure', fresh)
 
     def test_permission_text_alone_never_grants_an_environment_retry(self):
         for outcome, reason, expected in [('blocked', 'tests', 'tests'), ('blocked', 'environment', 'operation'),

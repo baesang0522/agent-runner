@@ -100,10 +100,15 @@ def rework_location(root, task, expected, *, merging=False):
             or any((git_dir / name).exists() for name in other_ops)):
         raise failures.Blocked('operation', 'Worktree에 끝나지 않은 Git 작업이 있다.')
     guard_config(path)
+    check_visible_index(path)
+    return path, git_dir
+
+
+def check_visible_index(path):
     listed = entries(path, 'ls-files', '-v', '--stage')
     if any(row[0] == 'S' or row[0].islower() or row[2:8] == '160000' for row in listed):
-        raise failures.Blocked('operation', '숨겨진 index 변경 또는 서브모듈은 수동 확인이 필요하다.')
-    return path, git_dir
+        raise failures.Blocked('operation', '숨겨진 index 플래그·서브모듈이 있다. git ls-files -v --stage로 확인하고 '
+                              '변경을 보존한 뒤 숨김 플래그를 해제하거나 서브모듈을 수동 검증해 줘.')
 
 
 def check_rework_tree(root, task, expected):
