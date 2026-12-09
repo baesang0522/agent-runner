@@ -461,7 +461,7 @@ def once(root, queue_id=None):
             record = state[key]
             if record.get('rework'):
                 record['coder_started'] = False
-            if resume:
+            if task['role'] == 'reviewer' and task.get('status') == 'retry_pending':
                 record['review_started_at'] = evidence.review_time(task)
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
                 record.pop(field, None)
@@ -482,12 +482,13 @@ def once(root, queue_id=None):
             else:
                 record.pop('requested_model', None)
                 if task['role'] == 'reviewer':
-                    record['review_started_at'] = record['started_at']
                     try:
                         record.update(selection.reviewer_handoff(record, state.get(record.get('source_key')), state))
                     finally:
+                        record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)
+                    record.pop('findings', None)
                 try:
                     execute_verified(root, key, state, slot)
                 except failures.Blocked as exc:

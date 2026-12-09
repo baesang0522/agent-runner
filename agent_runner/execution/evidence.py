@@ -60,28 +60,68 @@ def feedback(state, pr, head, *, for_re_review=False):
     return {}
 
 
+def finding_identity(item):
+    if isinstance(item, str):
+        item = {'problem': item}
+    return tuple(' '.join(item.get(field, '').casefold().split())
+                 for field in ('problem', 'condition', 'evidence', 'acceptance'))
+
+
+def last_finding_number(items):
+    return max((int(name.removeprefix('finding-')) for name in items), default=0)
+
+
+def follow_up(item):
+    return isinstance(item, dict) and item.get('category') == 'follow_up'
+
+
 def prior_review(state, pr):
     previous = []
     for key, review in state.items():
         if (review.get('role') != 'reviewer' or review.get('number') != pr
                 or not key.startswith(f"pr-{pr}-{review.get('head')}-{review.get('base')}-")):
             continue
-        if review_feedback(review) or (review.get('review_verified') and review.get('verdict') == 'clear'):
-            previous.append((review_time(review), key, None))
+        incomplete_items = review.get('verdict') == 'incomplete' and review.get('findings')
+        if (review_feedback(review) or (review.get('review_verified') and review.get('verdict') == 'clear')
+                or incomplete_items):
+            previous.append(dict(review_key=key, head=review['head'], base=review['base'],
+                                 review_time=review_time(review), findings=findings(review),
+                                 review_report=review.get('report', ''),
+                                 review_coverage_evidence=review.get('coverage_evidence')))
         else:
-            # A retry can overwrite its own completed review with an incomplete result.
+            # A failed retry can overwrite the only record containing its previous findings.
             snapshot = review.get('prior_review') or {}
-            if snapshot.get('review_key') == key and 'review_time' in snapshot:
-                previous.append((snapshot['review_time'], key, snapshot))
+            prefix = f"pr-{pr}-{snapshot.get('head')}-{snapshot.get('base')}-"
+            if 'review_time' in snapshot and snapshot.get('review_key', '').startswith(prefix):
+                previous.append(snapshot)
     if not previous:
         return {}
-    when, key, snapshot = max(previous)
-    if snapshot is None:
-        review = state[key]
-        snapshot = dict(review_key=key, head=review['head'], base=review['base'], review_time=when,
-                        findings=findings(review), review_report=review.get('report', ''),
-                        review_coverage_evidence=review.get('coverage_evidence'))
-    return {'prior_review': snapshot}
+    previous.sort(key=lambda review: (review['review_time'], review['review_key']), reverse=True)
+    latest = previous[0]
+    ledger = dict(latest['findings'])
+    known = {finding_identity(item): name for name, item in ledger.items()}
+    earlier = list(latest.get('earlier_reviews', []))
+    last = max(last_finding_number(review['findings']) for review in previous)
+    # Legacy reports numbered findings independently and could clear without carrying the ledger.
+    for review in previous[1:]:
+        recovered = {}
+        for name, item in review['findings'].items():
+            identity = finding_identity(item)
+            if identity in known:
+                name = known[identity]
+                if not follow_up(ledger[name]) or follow_up(item):
+                    continue
+            elif name in ledger:
+                last += 1
+                name = f'finding-{last}'
+            ledger[name] = recovered[name] = item
+            known[identity] = name
+        if recovered:
+            earlier.append(dict(review, findings=recovered))
+    prior = dict(latest, findings=ledger)
+    if earlier:
+        prior['earlier_reviews'] = earlier
+    return {'prior_review': prior}
 
 
 def checked_findings(previous, checks, verdict):
@@ -102,7 +142,7 @@ def checked_findings(previous, checks, verdict):
             raise failures.Blocked('review', '이전 지적의 검토 근거가 없다.')
         unchecked.remove(name)
         ledger[name].update(status=status, check_evidence=reasoning)
-    required = [name for name in unchecked if ledger[name]['category'] != 'follow_up']
+    required = [name for name in unchecked if not follow_up(ledger[name])]
     if required and verdict != 'incomplete':
         raise failures.Blocked('review', '이전 지적의 검토 결과가 누락됐다.')
     for name in required:
@@ -117,23 +157,23 @@ def review_findings(prior, result):
     new = result.get('findings', [])
     if not isinstance(new, list):
         raise failures.Blocked('review', '새 지적 목록의 형식이 올바르지 않다.')
-    problems = {' '.join(item['problem'].casefold().split()) for item in ledger.values()}
+    identities = {finding_identity(item) for item in ledger.values()}
     categories = (*BLOCKER_CATEGORIES, 'follow_up')
     if not prior:
         categories += ('initial',)
-    for item in new:
+    for index, item in enumerate(new, last_finding_number(ledger) + 1):
         if not isinstance(item, dict) or not all(
                 isinstance(item.get(k), str) and item[k].strip() for k in FINDING_FIELDS):
             raise failures.Blocked('review', '새 지적의 발생 조건·영향·근거·완료 조건·검증 방법이 필요하다.')
         if item.get('category') not in categories:
             raise failures.Blocked('review', '새 차단 지적의 분류 근거가 필요하다.')
-        problem = ' '.join(item['problem'].casefold().split())
-        if problem in problems:
+        identity = finding_identity(item)
+        if identity in identities:
             raise failures.Blocked('review', '이미 기록한 지적이 중복됐다.')
-        problems.add(problem)
-        ledger[f'finding-{len(ledger) + 1}'] = dict(item, status='unresolved')
+        identities.add(identity)
+        ledger[f'finding-{index}'] = dict(item, status='unresolved')
 
-    statuses = {item['status'] for item in ledger.values() if item['category'] != 'follow_up'}
+    statuses = {item['status'] for item in ledger.values() if not follow_up(item)}
     if result['verdict'] in ('clear', 'changes_requested'):
         expected = 'changes_requested' if 'unresolved' in statuses else 'clear'
         if 'needs_evidence' in statuses or result['verdict'] != expected:

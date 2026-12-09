@@ -405,6 +405,7 @@ class ReworkTests(unittest.TestCase):
         self.review_grant = 10
         old = self.add_feedback(grant=10, source_key='coder', findings=['existing finding'])
         self.review_grant = 11
+        incomplete_key, _ = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
 
         def incomplete(*args, **kwargs):
@@ -421,7 +422,10 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.candidate(), [])
         self.review_grant = 12
         _, candidate = self.candidate()[0]
-        self.assertEqual(candidate['prior_review']['review_key'], old)
+        prior = candidate['prior_review']
+        self.assertEqual(prior['review_key'], incomplete_key)
+        self.assertEqual(prior['findings']['finding-1']['problem'], self.state[old]['findings'][0])
+        self.assertEqual(prior['findings']['finding-1']['status'], 'needs_evidence')
         self.pr['base']['sha'] = previous_base
         self.behind = 0
         key, _ = self.candidate()[0]
@@ -452,6 +456,84 @@ class ReworkTests(unittest.TestCase):
                     self.assertTrue(result['review_verified'])
                     self.assertEqual(result['prior_review_checks'], checks)
                     self.assertEqual(feedback, {})
+
+    def test_returned_head_cannot_clear_after_legacy_clear_on_other_head(self):
+        self.make_repo()
+        self.behind = 0
+        context.PROJECT['auto_merge'] = False
+        self.review_grant = 10
+        head = self.pr['head']['sha']
+        self.add_feedback(grant=10, reviewed_at='2026-01-01', findings=['required on A'])
+        self.pr['head']['sha'] = 'd' * 40
+        self.add_feedback(reviewed_at='2026-01-02', verdict='clear', review_verified=True, findings=[])
+        self.pr['head']['sha'] = head
+        self.review_grant = 11
+        storage.save(self.root / 'state.json', self.state)
+        key, _ = self.candidate()[0]
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (dict(outcome='done', verdict='clear', findings=[],
+                            prior_review_checks=[], coverage='preserved', coverage_evidence='tests passed',
+                            report='clear'), 'logs'))
+        record = self.state[key]
+        self.assertFalse(record.get('review_verified'))
+        self.assertEqual(record['reason'], 'review')
+        self.assertEqual(record['prior_review']['findings'], {'finding-1': 'required on A'})
+
+    def test_incomplete_review_requires_evidence_for_its_new_finding(self):
+        self.make_repo()
+        self.behind = 0
+        context.PROJECT['auto_merge'] = False
+        self.review_grant = 10
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        item = finding('missing quantity')
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (dict(outcome='done', verdict='incomplete', findings=[item],
+                            coverage='incomplete', coverage_evidence='CI pending', report='quantity missing'), 'logs'))
+            first = self.state[key]
+            self.assertEqual((first['reason'], first['findings']['finding-1']['acceptance']),
+                             ('review', item['acceptance']))
+            self.review_grant = 11
+            key, _ = self.candidate()[0]
+            clear = dict(outcome='done', verdict='clear', findings=[], prior_review_checks=[],
+                         coverage='preserved', coverage_evidence='tests passed', report='clear')
+            self.run_worker(lambda *args, **kw: (clear, 'logs'))
+            self.assertFalse(self.state[key].get('review_verified'))
+            self.assertEqual(self.state[key]['prior_review']['findings'], first['findings'])
+            self.review_grant = 12
+            key, _ = self.candidate()[0]
+            clear['prior_review_checks'] = [dict(id='finding-1', status='resolved', evidence='quantity test passed')]
+            self.run_worker(lambda *args, **kw: (clear, 'logs'))
+            self.assertTrue(self.state[key]['review_verified'])
+
+    def test_same_key_retry_keeps_findings_from_both_heads_after_id_collision(self):
+        self.make_repo()
+        self.behind = 0
+        self.review_grant = 10
+        head = self.pr['head']['sha']
+        first = finding('first defect')
+        shared = finding('shared defect')
+        key = self.add_feedback(grant=10, started_at='2026-01-01', verdict='incomplete', coverage='incomplete',
+                                review_completed=False, findings={'finding-1': dict(first, status='unresolved'),
+                                                                  'finding-2': dict(shared, status='unresolved')})
+        self.pr['head']['sha'] = 'd' * 40
+        second = finding('second defect')
+        latest = self.add_feedback(started_at='2026-01-02', findings={'finding-1': dict(second, status='unresolved'),
+                                   'finding-2': dict(shared, category='follow_up', status='unresolved')})
+        self.pr['head']['sha'] = head
+        storage.save(self.root / 'state.json', self.state)
+        worker.retry(self.root, key)
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (dict(outcome='done', verdict='clear', prior_review_checks=[],
+                            findings=[], coverage='preserved', coverage_evidence='tests passed', report='clear'), 'logs'))
+        self.assertFalse(self.state[key].get('review_verified'))
+        self.review_grant = 11
+        _, task = self.candidate()[0]
+        for prior in (self.state[key]['prior_review'], task['prior_review']):
+            self.assertEqual(prior['review_key'], latest)
+            self.assertEqual(prior['findings'], {'finding-1': dict(second, status='unresolved'),
+                                                 'finding-2': dict(shared, status='unresolved'),
+                                                 'finding-3': dict(first, status='unresolved')})
 
     def test_behind_managed_pr_runs_coder_before_new_independent_review(self):
         key, task = self.candidate()[0]
@@ -1760,6 +1842,16 @@ class ReworkTests(unittest.TestCase):
                 evidence.review_findings(prior, dict(verdict='changes_requested', prior_review_checks=checks,
                                                      findings=[item]))
         self.assertEqual(first['finding-2']['status'], 'unresolved')
+
+    def test_same_summary_allows_distinct_defects_and_rejects_duplicate(self):
+        quantity = dict(finding('missing input'), condition='no quantity', evidence='order.py',
+                        acceptance='reject missing quantity')
+        address = dict(quantity, condition='no address', evidence='shipping.py', acceptance='reject missing address')
+        result = dict(verdict='changes_requested', findings=[quantity, address])
+        items = evidence.review_findings(None, result)
+        self.assertEqual([item['condition'] for item in items.values()], ['no quantity', 'no address'])
+        with self.assertRaisesRegex(failures.Blocked, '중복'):
+            evidence.review_findings(None, dict(result, findings=[quantity, address, dict(address)]))
 
     def test_new_head_keeps_criteria_after_incomplete_retry_of_same_record(self):
         old = self.add_feedback(findings=['original'])
