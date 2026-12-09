@@ -52,6 +52,23 @@ def feedback(state, pr, head):
                 review_coverage_evidence=review.get('coverage_evidence'))
 
 
+def unresolved_findings(previous, checks):
+    confirmed = {}
+    if not isinstance(checks, list):
+        raise failures.Blocked('review', '이전 지적의 검토 결과가 누락됐다.')
+    for check in checks:
+        name = check.get('id') if isinstance(check, dict) else None
+        if not isinstance(name, str) or name not in previous or name in confirmed:
+            raise failures.Blocked('review', '이전 지적의 검토 항목이 일치하지 않거나 중복됐다.')
+        status, reasoning = check.get('status'), check.get('evidence')
+        if status not in ('resolved', 'unresolved') or not isinstance(reasoning, str) or not reasoning.strip():
+            raise failures.Blocked('review', '이전 지적의 검토 근거가 없다.')
+        confirmed[name] = status
+    if confirmed.keys() != previous.keys():
+        raise failures.Blocked('review', '이전 지적의 검토 결과가 누락됐다.')
+    return [finding for name, finding in previous.items() if confirmed[name] == 'unresolved']
+
+
 def targets(task, state):
     required = {'project': 'AGENTS.md와 개발 문서의 필수 검증 및 pre-push 확인'}
     for i, command in enumerate(context.PROJECT.get('test_commands', []), 1):

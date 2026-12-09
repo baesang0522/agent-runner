@@ -85,12 +85,15 @@ def replaced_review_grant(grant, review):
 
 
 def reviewer_handoff(task, source, state):
-    if source:
-        current = evidence.feedback(state, source.get('pr'), task['head'])
-        if current and (task.get('review_verified')
-                        or not replaced_review_grant(task.get('grant'), state[current['review_key']])):
-            raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
-    return evidence.handoff(source, state, task['head'])
+    current = evidence.feedback(state, source.get('pr'), task['head']) if source else {}
+    if not current:
+        return evidence.handoff(source, state, task['head'])
+    review = state[current['review_key']]
+    if task.get('review_verified') or not replaced_review_grant(task.get('grant'), review):
+        raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
+    previous = {f'finding-{i}': finding for i, finding in enumerate(evidence.findings(review), 1)}
+    return dict(evidence.handoff(source, state, task['head']),
+                prior_review=dict(current, findings=previous))
 
 
 def obsolete_candidate(task, state):

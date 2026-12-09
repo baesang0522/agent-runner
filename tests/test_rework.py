@@ -364,16 +364,55 @@ class ReworkTests(unittest.TestCase):
         archived = [json.loads(p.read_text()) for p in (self.root / 'history').glob('*.json')]
         self.assertTrue(any(r.get('review_key') == old_review and r.get('reason') == 'permission' for r in archived))
 
-        def review(root, review_key, task, *args, **kwargs):
+        def review(root, review_key, task, path, *args, **kwargs):
             self.assertEqual((task['role'], task['grant']), ('reviewer', 11))
+            for field in ('report', 'coverage_evidence'):
+                self.assertIn(self.state[old_review][field], prompts.prompt(task, path))
             return dict(outcome='done', verdict='changes_requested', findings=['new finding'],
-                        coverage='weakened', coverage_evidence='new evidence', report='new finding'), 'logs'
+                        coverage='weakened', coverage_evidence='new evidence', report='new finding',
+                        prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still reproduced')]), 'logs'
 
         with self.local_transport():
             self.run_worker(review, entry['id'])
         followup = self.state[key]
         self.assertEqual((followup['review_key'], followup['rework_attempt']), (entry['key'], 2))
         self.assertEqual(followup['targets']['finding-1'], 'new finding')
+        self.assertEqual(followup['targets']['finding-2'], self.state[old_review]['report'])
+
+    def test_reapproved_review_cannot_clear_unchecked_findings(self):
+        self.make_repo()
+        self.behind = 0
+        context.PROJECT['auto_merge'] = False
+        self.review_grant = 10
+        old = self.add_feedback(grant=10, source_key='coder', findings=['existing finding'])
+        self.review_grant = 11
+        key, _ = self.candidate()[0]
+        starting = copy.deepcopy(self.state)
+        for checks, expected in (([], 'blocked'),
+                                 ([dict(id='finding-1', status='resolved', evidence=' ')], 'blocked'),
+                                 ([dict(id='finding-1', status='unresolved', evidence='still reproduced')], 'blocked'),
+                                 ([dict(id='finding-1', status='resolved', evidence='test disproved finding')], 'done')):
+            with self.subTest(checks=checks):
+                self.state = copy.deepcopy(starting)
+                storage.save(self.root / 'state.json', self.state)
+
+                def review(*args, **kwargs):
+                    return dict(outcome='done', verdict='clear', findings=[], coverage='preserved',
+                                coverage_evidence='independent checks', report='review',
+                                prior_review_checks=checks), 'logs'
+
+                with self.local_transport():
+                    self.run_worker(review)
+                result = self.state[key]
+                self.assertEqual(result['status'], expected)
+                feedback = evidence.feedback(self.state, 10, self.pr['head']['sha'])
+                if expected == 'blocked':
+                    self.assertFalse(result.get('review_verified'))
+                    self.assertEqual(feedback['review_key'], old)
+                else:
+                    self.assertTrue(result['review_verified'])
+                    self.assertEqual(result['prior_review_checks'], checks)
+                    self.assertEqual(feedback, {})
 
     def test_behind_managed_pr_runs_coder_before_new_independent_review(self):
         key, task = self.candidate()[0]

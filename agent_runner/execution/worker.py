@@ -217,6 +217,20 @@ def agent_result(root, key, state, path, slot, **phase):
     if record['role'] == 'reviewer':
         record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'),
                       findings=result.get('findings', []))
+        prior = record.get('prior_review')
+        if (prior and result['outcome'] == 'done' and record['verdict'] in ('clear', 'changes_requested')
+                and record['coverage'] in ('weakened', 'preserved')):
+            checks = result.get('prior_review_checks')
+            try:
+                unresolved = evidence.unresolved_findings(prior['findings'], checks)
+                if unresolved and record['verdict'] == 'clear':
+                    raise failures.Blocked('review', '이전 리뷰의 미해결 지적이 남아 있다.')
+            except failures.Blocked:
+                record['verdict'] = 'incomplete'
+                raise
+            record['prior_review_checks'] = checks
+            if unresolved and isinstance(record['findings'], list):
+                record['findings'].extend(finding for finding in unresolved if finding not in record['findings'])
         if result['outcome'] == 'done' and record['verdict'] == 'changes_requested':
             evidence.findings(record)
         if record['verdict'] == 'clear' and record['findings']:

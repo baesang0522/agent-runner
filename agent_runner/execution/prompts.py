@@ -37,6 +37,17 @@ REVIEW_FIELDS = {
 }
 REVIEW_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], **REVIEW_FIELDS},
                      required=[*SCHEMA['required'], *REVIEW_FIELDS])
+PRIOR_REVIEW_CHECKS = {'type': 'array', 'items': {
+    'type': 'object', 'properties': {
+        'id': {'type': 'string'},
+        'status': {'type': 'string', 'enum': ['resolved', 'unresolved']},
+        'evidence': {'type': 'string'},
+    },
+    'required': ['id', 'status', 'evidence'], 'additionalProperties': False,
+}}
+RE_REVIEW_SCHEMA = dict(REVIEW_SCHEMA,
+                        properties={**REVIEW_SCHEMA['properties'], 'prior_review_checks': PRIOR_REVIEW_CHECKS},
+                        required=[*REVIEW_SCHEMA['required'], 'prior_review_checks'])
 
 
 def prompt(task, path):
@@ -119,6 +130,18 @@ PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR
         action = '지정 범위 승인' if decision['action'] == 'approve' else '완화 거부 및 수정 요청'
         instruction = (f"이전 검토 근거는 참고 자료이며 승인 권한이 없다.\n{decision.get('evidence', '')}\n"
                        f"이번 두 SHA에 대한 사용자 결정은 {action}이다. 사용자 지정 범위는 다음과 같다.\n{decision['scope']}")
+    prior = task.get('prior_review')
+    if prior:
+        instruction += f'''
+
+이전 리뷰의 보고와 지적은 검증 자료다. 아래 각 지적을 현재 코드와 테스트에서 독립적으로 확인한다.
+clear 또는 changes_requested를 반환할 때 prior_review_checks에 각 지적의 id를 한 번씩 기록한다.
+구체적인 코드·테스트 근거로 지적이 해소됐거나 성립하지 않는 경우 status=resolved로 기록한다.
+문제가 남아 있으면 status=unresolved와 재현 근거를 남기고 changes_requested로 판정한다.
+이전 지적과 별개로 발견한 문제는 findings에 기록한다. 검증하지 못한 경우 incomplete로 판정한다.
+<prior_review>
+{json.dumps(prior, ensure_ascii=False, indent=2)}
+</prior_review>'''
     return common + f'''너는 구현에 참여하지 않은 독립 Reviewer다. pr-review, pr-merge, commit-message 스킬을 읽고 PR #{task['number']}를 검토한다.
 검토 head SHA: {task['head']}, base SHA: {task['base']}. 준비된 별도 detached Worktree를 사용한다.
 소스 수정·커밋·push·PR 생성·GitHub 댓글 게시를 하지 않는다. 검토 결과는 로컬 report로만 남긴다.
