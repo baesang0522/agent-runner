@@ -121,7 +121,6 @@ def once(root, queue_id=None):
     with storage.worker_slot(root) as slot, ExitStack() as task_scope:
         with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
             try:
-                project_lock = task_scope.enter_context(storage.locked(root / 'execution'))
                 startup.enter_context(storage.locked(root))
             except BlockingIOError:
                 if queued is not None:
@@ -158,6 +157,12 @@ def once(root, queue_id=None):
                 return
             if interrupted and queued is None:
                 raise failures.Blocked('interrupted')
+            try:
+                project_lock = task_scope.enter_context(storage.locked(root / 'execution'))
+            except BlockingIOError:
+                if queued is not None:
+                    queued['reason'] = 'locked'
+                return
             pending = None
             try:
                 if not system.on_ac_power():

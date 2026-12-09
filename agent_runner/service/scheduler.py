@@ -102,8 +102,8 @@ def schedule(path, data, project=None):
                 with storage.locked(queue.folder(root), wait=True):
                     current = queue.reconcile(queue.read(root), data)
                     occupied = sum(e['status'] in ('running', 'starting') for e in current['entries'])
-                    busy_projects = {e['project'] for e in current['entries']
-                                     if e['status'] in ('running', 'starting') or e['id'] in children}
+                    # A replacement worker must be able to report an interrupted run.
+                    busy_projects = {e['project'] for e in current['entries'] if e['id'] in children}
                     for entry in current['entries']:
                         token = (entry['id'], entry['key'], entry.get('retry_requested_at'),
                                  entry['task'].get('base_recoveries', 0))

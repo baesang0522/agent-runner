@@ -272,6 +272,18 @@ class ParallelTests(unittest.TestCase):
             self.finish('run', child, project)
         self.assertEqual([storage.load_state(p)['run']['status'] for p in projects], ['done'] * 5)
 
+    def test_orphan_is_reported_while_project_lock_keeps_next_job_pending(self):
+        data, entries = self.queued_jobs()
+        storage.save(self.project / 'state.json', {
+            'old': dict(role='coder', number=99, status='running', codex_pid=os.getpid())})
+        with storage.locked(self.project / 'execution'):
+            child = self.start(queue_id=entries[0]['id'])
+            self.assertEqual(child.wait(timeout=10), 0, child.stderr.read())
+        self.assertEqual(storage.load_state(self.project)['old']['reason'], 'active_process')
+        self.assertTrue((self.project / 'notifications.json').exists())
+        waiting = next(e for e in queue.synchronize(data)['entries'] if e['id'] == entries[0]['id'])
+        self.assertEqual(waiting['status'], 'pending')
+
     def test_move_racing_with_claim_rejects_reserved_job_without_waiting(self):
         data, entries = self.queued_jobs()
         config = self.root / 'config.json'

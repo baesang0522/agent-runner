@@ -106,6 +106,10 @@ class CommonRunnerTests(unittest.TestCase):
 
     def test_single_project_waits_before_launching_second_worker(self):
         self.data['projects'].pop('two')
+        # A stale worker PID can belong to an unrelated live process.
+        (self.root / 'one').mkdir()
+        storage.save(self.root / 'one' / 'state.json', {
+            'old': dict(role='coder', number=3, status='running', worker_pid=os.getpid())})
         child = MagicMock(pid=os.getpid())
         child.poll.return_value = 0
         found = {'one': [(str(n), dict(role='coder', number=n, grant=n, authorized_at='2026-12-01T00:00:00Z'))

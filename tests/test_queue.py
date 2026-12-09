@@ -211,7 +211,7 @@ class QueueTests(unittest.TestCase):
     def test_scheduler_dispatches_other_project_while_project_lock_is_held(self):
         storage.save(self.root / 'a' / 'state.json', {
             'preparing': self.task(status='running', worker_pid=os.getpid())})
-        found = {'a': [('waiting', self.task(2))], 'b': [('independent', self.task(2))]}
+        found = {'b': [('independent', self.task(2))]}
         dispatched = threading.Event()
         errors, results = [], []
         locks = ExitStack()
