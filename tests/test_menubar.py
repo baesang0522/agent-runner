@@ -89,24 +89,26 @@ class MenuBarTests(unittest.TestCase):
     def test_rework_progress_and_findings_match_queue_through_handoff(self):
         source = dict(role='coder', number=9, pr=10, grant=1, status='done', started_at='1')
         review = dict(role='reviewer', number=10, source_key='source', status='blocked', reason='review',
-                      verdict='changes_requested', report='finding', started_at='2',
+                      verdict='changes_requested', head='abc', base='def', report='finding', started_at='2',
                       review_completed=True, coverage='preserved', coverage_evidence='evidence')
-        fix = dict(role='coder', number=9, pr=10, grant=1, source_key='source', review_key='review',
+        fix = dict(role='coder', number=9, pr=10, grant=1, source_key='source', review_key='pr-10-abc-def-0',
                    rework=True, rework_attempt=2, queued_at='3', review_report='finding',
-                   review_coverage_evidence='evidence')
+                   review_coverage_evidence='evidence', targets={'finding-1': 'missing regression'})
         limit = selection.MAX_REWORK_ATTEMPTS
         for status, label in [('retry_pending', f'수정 대기 2/{limit}'), ('running', f'수정 중 2/{limit}'),
                               ('done', '재검토 대기'), ('blocked', None)]:
             with self.subTest(status=status):
                 fix.update(status=status, worker_pid=os.getpid() if status == 'running' else None)
-                storage.save(self.state / 'state.json', dict(source=source, old=dict(review, started_at='0'),
-                                                           review=review, fix=fix))
+                storage.save(self.state / 'state.json', {
+                    'source': source, 'old': dict(review, started_at='0'), 'pr-10-abc-def-0': review, 'fix': fix,
+                })
                 result = self.snapshot()
                 self.assertEqual(len(result['tasks']), 1)
                 job, = result['tasks']
                 self.assertEqual((job['status'], job['progress'], result['queue'][0]['progress']),
                                  (status, label, label))
-                self.assertEqual((job['review_report'], job['coverage_evidence']), ('finding', 'evidence'))
+                self.assertEqual((job['review_report'], job['coverage_evidence']),
+                                 ('finding\n\n• missing regression', 'evidence'))
 
     def test_limit_before_start_replaces_earlier_rework_progress(self):
         source = dict(role='coder', number=9, pr=10, status='done', started_at='1')

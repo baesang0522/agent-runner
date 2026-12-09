@@ -5,8 +5,8 @@ import json
 import os
 import time
 
-from agent_runner.execution import codex
-from agent_runner.github import client as github, lifecycle, repository, selection, verification
+from agent_runner.execution import codex, evidence
+from agent_runner.github import client as github, lifecycle, repository, rework, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -63,7 +63,8 @@ def check_review_retry(key, state):
     return record.get('merge_commit')
 
 
-def check_handoff(root, task, *, refresh_base=False):
+def check_handoff(root, task, state, *, refresh_base=False):
+    selection.check_rework_review(task, state)
     pr = selection.rework_pr(task, refresh_base=refresh_base)
     if queue.approval_time(task.get('authorized_at')) is None:
         raise failures.Blocked('permission', '구현 승인 시각을 확인하지 못했다.')
@@ -94,10 +95,14 @@ def unstarted_rework(record):
 def retire_stale_reservations(root, state):
     # An unused reservation shares its key with the next valid handoff for this SHA.
     for key, record in list(state.items()):
-        if (record.get('status') in ('blocked', 'retry_pending') and not record.get('checkpoint')
+        if (record.get('status') in ('blocked', 'retry_pending')
+                and not record.get('checkpoint') and not record.get('transaction')
                 and (unstarted_rework(record) or selection.old_limit(record))
                 and selection.stale_rework(record, state)):
             archive(root, key, record)
+            source = state.get(record.get('source_key'))
+            if source is not None:
+                source['used_rework_attempts'] = max(source.get('used_rework_attempts', 0), record['rework_attempt'] - 1)
             del state[key]
 
 
@@ -105,10 +110,10 @@ def discover(root, state, **options):
     """구버전 인계 기록과 아직 시작하지 않은 자동 수정을 프로젝트 잠금 안에서 확인한다."""
     retire_stale_reservations(root, state)
     for key, record in state.items():
-        if record.get('status') == 'retry_pending' and not record.get('checkpoint') and unstarted_rework(record):
+        if (record.get('status') == 'retry_pending' and not record.get('checkpoint')
+                and not record.get('transaction') and unstarted_rework(record)):
             try:
-                selection.check_rework_review(record, state)
-                check_handoff(root, record)
+                check_handoff(root, record, state)
             except failures.Blocked as exc:
                 record.update(status='blocked', reason=exc.code, error=str(exc))
                 mail.notice(root, key, record)
@@ -132,7 +137,7 @@ def discover(root, state, **options):
             found.append((key, task))
             continue
         try:
-            check_handoff(root, task)
+            check_handoff(root, task, state)
         except failures.Blocked as exc:
             if old:
                 # Keep the unstarted attempt eligible for its original slot once the tree is usable.
@@ -168,6 +173,8 @@ def recovery_target(root, record, *, base_changed=False):
         return dict(base=base, head=remote, push_head=None, base_recoveries=count, push_retries=0)
     if checkpoint['head'] == remote == record.get('push_head'):
         return {}
+    if record.get('reason') == 'tests' and not record.get('push_head'):
+        return {}
     count = record.get('push_retries', 0) + 1
     if count > selection.MAX_PUSH_RETRIES:
         raise failures.Blocked('push_limit')
@@ -192,30 +199,106 @@ def publish_rework(root, key, record):
                    f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
 
 
+def agent_result(root, key, state, path, slot, **phase):
+    record = state[key]
+    result, folder = codex.execute(root, key, dict(record, **phase), path, state, slot=slot)
+    record.update(report=result['report'], report_dir=folder,
+                  verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
+    if record['role'] == 'reviewer':
+        record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'),
+                      findings=result.get('findings', []))
+        if result['outcome'] == 'done' and record['verdict'] == 'changes_requested':
+            evidence.findings(record)
+        if record['verdict'] == 'clear' and record['findings']:
+            raise failures.Blocked('review', '미해결 지적이 있어 통과 판정을 사용할 수 없다.')
+    if (result['outcome'] != 'done'
+            or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
+        if phase.get('rework_phase') == 'verify':
+            record['failed_checks'] = result.get('checks')
+        code = result.get('reason')
+        raise failures.Blocked(code if code in failures.REASONS else 'agent', result.get('report'))
+    return result
+
+
+def execute_rework(root, key, state, path, slot):
+    record = state[key]
+    if not record.get('transaction'):
+        rework.begin(root, key, record, path)
+    rework.check_transaction(root, key, record)
+    tx = record['transaction']
+    if tx['phase'] == 'edit':
+        changes = tx.get('edit_changes', [])
+        if 'edit_changes' not in tx and (tx['conflicts'] or (record.get('review_report') and not record.get('checkpoint'))):
+            try:
+                result = agent_result(root, key, state, path, slot, rework_phase='edit')
+            except Exception:
+                rework.remember_progress(root, key, record)
+                raise
+            tx.update(edit_report=result['report'], edit_report_dir=record['report_dir'])
+            changes = result.get('changes')
+        rework.commit(root, key, record, changes)
+    rework.check_transaction(root, key, record)
+    selection.rework_pr(record, refresh_base=True)
+    result = agent_result(root, key, state, path, slot, rework_phase='verify')
+    if result.get('tests_passed') is not True or result.get('pre_push_passed') is not True:
+        record['failed_checks'] = result.get('checks')
+        raise failures.Blocked('tests', '최종 커밋의 필수 검증·pre-push 성공 기록이 필요하다.')
+    head = result.get('tested_head')
+    checkpoint = repository.tested_commit(root, record, head)
+    checks = result.get('checks')
+    problems = evidence.problems(record['targets'], checks, head)
+    if problems:
+        record['failed_checks'] = checks
+        raise failures.Blocked('tests', '\n'.join(problems))
+    record['checkpoint'] = checkpoint
+    record['checks'] = checks
+    if 'edit_report' in tx:
+        record.update(edit_report=tx['edit_report'], edit_report_dir=tx['edit_report_dir'])
+    del record['transaction']
+    storage.save_task(root, key, record)
+
+
+def rework_feedback(state, record):
+    pr, head = record['pr'], record['head']
+    current = evidence.feedback(state, pr, head)
+    if (record.get('review_key') and record.get('checkpoint') and record.get('base_recoveries')
+            and head != record['previous_head']):
+        # Recovery may have observed our own previously verified push at the remote.
+        if current:
+            raise failures.Blocked('review', '복구 중 이미 전송된 커밋에 새 수정 지적이 생겼다.')
+        return evidence.feedback(state, pr, record['previous_head'])
+    return current
+
+
 def execute_verified(root, key, state, slot):
     record = state[key]
+    if record.get('rework'):
+        feedback = rework_feedback(state, record)
+        if record.get('review_key') and not feedback:
+            raise failures.Blocked('review', '재작업을 요청한 리뷰가 더 이상 유효하지 않다.')
+        record.update(feedback)
     with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
         path = repository.prepare(root, record)
     record['worktree'] = str(path)
     storage.save_task(root, key, record)
     checkpoint = record.get('checkpoint')
-    if not checkpoint or checkpoint['base'] != record['base']:
+    required = evidence.targets(record, state) if record.get('rework') else {}
+    if (not checkpoint or checkpoint['base'] != record['base'] or record.get('targets') != required
+            or evidence.problems(required, record.get('checks'), checkpoint['head'])):
+        if record.get('rework'):
+            record['targets'] = required
+            record.pop('checks', None)
         with timings.timed_stage(root, record, record['role']):
-            existing = repository.existing_commits(path) if record.get('rework') else set()
-            result, folder = codex.execute(root, key, record, path, state, slot=slot)
-            record.update(report=result['report'], report_dir=folder,
-                          verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
-            if record['role'] == 'reviewer':
-                record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
-            if result['outcome'] != 'done' or (record['role'] == 'reviewer' and result.get('reason')
-                                               not in (None, 'none', 'review')):
-                code = result.get('reason')
-                raise failures.Blocked(code if code in failures.REASONS else 'agent')
             if record.get('rework'):
-                record['checkpoint'] = repository.tested_commit(root, record, result.get('tested_head'), existing)
-                storage.save_task(root, key, record)
+                execute_rework(root, key, state, path, slot)
+            else:
+                agent_result(root, key, state, path, slot)
     with timings.timed_stage(root, record, 'verify'):
         if record.get('rework'):
+            latest = storage.load_state(root)
+            if rework_feedback(latest, record).get('review_key') != record.get('review_key'):
+                raise failures.Blocked('review', '검증 중 최신 리뷰가 변경됐다.')
+            evidence.verify(record, evidence.targets(record, latest), record['checkpoint']['head'])
             publish_rework(root, key, record)
         record.update(verification.verify_result(record, path))
 
@@ -359,7 +442,7 @@ def once(root, queue_id=None):
             if record.get('rework'):
                 record['coder_started'] = False
             if resume:
-                record['review_started_at'] = selection.review_time(task)
+                record['review_started_at'] = evidence.review_time(task)
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
@@ -380,12 +463,15 @@ def once(root, queue_id=None):
                 record.pop('requested_model', None)
                 if task['role'] == 'reviewer':
                     record['review_started_at'] = record['started_at']
-                    for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
-                        record.pop(field, None)
+                    try:
+                        record.update(evidence.handoff(state.get(record.get('source_key')), state, record['head']))
+                    finally:
+                        for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
+                            record.pop(field, None)
                 try:
                     execute_verified(root, key, state, slot)
                 except failures.Blocked as exc:
-                    if exc.code != 'base_changed' or not record.get('checkpoint'):
+                    if exc.code != 'base_changed' or not record.get('checkpoint') or record.get('transaction'):
                         raise
                     updates = recovery_target(root, record, base_changed=True)
                     record.update(status='blocked', reason=exc.code)
@@ -399,8 +485,8 @@ def once(root, queue_id=None):
                     if record['coverage'] == 'incomplete':
                         record['verdict'] = 'incomplete'
                         raise failures.Blocked('review')
-                    record['review_completed'] = True
-                    if selection.review_feedback(record):
+                    record.update(review_completed=True, reviewed_at=storage.stamp())
+                    if evidence.review_feedback(record):
                         with storage.locked(root, wait=True):
                             latest = storage.load_state(root)
                             latest[key] = dict(record, status='done')
@@ -409,7 +495,7 @@ def once(root, queue_id=None):
                             if not followup:
                                 raise failures.Blocked('review')
                             next_key, rework = followup
-                            check_handoff(root, rework)
+                            check_handoff(root, rework, latest)
                             queue_rework(latest, next_key, rework)
                             record['status'] = 'done'
                             storage.save(root / 'state.json', latest)
@@ -504,12 +590,24 @@ def retry(root, key, *, decision=None, scope='', request=None):
             followup = next((t for k, t in selection.candidates(state, only_pr=record['pr']) if k == key), None)
             if not followup:
                 raise failures.Blocked('review')
-            check_handoff(root, followup)
+            check_handoff(root, followup, state)
             updates = followup
+        elif record.get('transaction'):
+            if record.get('checkpoint'):
+                count = record.get('base_recoveries', 0)
+                if count >= selection.MAX_BASE_RECOVERIES:
+                    raise failures.Blocked('base_limit')
+                updates = dict(base_recoveries=count + 1)
+            elif not unstarted_rework(record):
+                if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
+                    raise failures.Blocked('rework_limit')
+                updates = dict(rework_attempt=record['rework_attempt'] + 1)
+            rework.check_transaction(root, key, record)
+            selection.rework_pr(record, refresh_base=True)
         elif record.get('checkpoint'):
             updates = recovery_target(root, record)
         elif unstarted_rework(record):
-            updates = dict(base=check_handoff(root, record, refresh_base=True))
+            updates = dict(base=check_handoff(root, record, state, refresh_base=True))
         elif record.get('rework'):
             if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
                 raise failures.Blocked('rework_limit')
