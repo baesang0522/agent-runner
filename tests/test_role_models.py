@@ -158,6 +158,7 @@ class RoleModelTests(unittest.TestCase):
             child.poll.side_effect = finish
             with patch.object(codex.prompts, 'prompt', return_value='test'), \
                     patch.object(codex.system, 'on_ac_power', return_value=True), \
+                    patch.object(codex.system, 'process_started_at', return_value=1_800_000_000_000_000), \
                     patch('subprocess.Popen', side_effect=[child, awake]) as start, \
                     patch.object(codex, 'stop_process'), self.assertRaisesRegex(RuntimeError, '모델을 사용할 수 없어') as error:
                 codex.execute(self.project, 'key', task, self.project, {'key': record})

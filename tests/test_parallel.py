@@ -328,7 +328,8 @@ class ParallelTests(unittest.TestCase):
         child, awake = MagicMock(pid=123), MagicMock()
         child.poll.return_value = None
         self.project.mkdir()
-        with storage.worker_slot(self.project) as slot, \
+        with patch.object(system, 'process_started_at', return_value=1_800_000_000_000_000), \
+                storage.worker_slot(self.project) as slot, \
                 patch.object(system, 'on_ac_power', return_value=True), \
                 patch.object(time, 'monotonic', side_effect=[0, 4000]), \
                 patch.object(subprocess, 'Popen', side_effect=[child, awake]) as popen, \

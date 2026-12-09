@@ -307,6 +307,7 @@ class LifecycleTests(unittest.TestCase):
         state = {'key': {}}
         with patch.object(system, 'on_ac_power', return_value=True), \
                 patch.object(time, 'monotonic', side_effect=[0, 61]), \
+                patch.object(system, 'process_started_at', return_value=1_800_000_000_000_000), \
                 patch.object(subprocess, 'Popen', side_effect=[process, awake]), patch.object(codex, 'stop_process') as stop:
             with self.assertRaisesRegex(failures.Blocked, '제한 시간'):
                 codex.execute(self.root, 'key', {'role': 'coder', 'number': 9}, self.root, state)
