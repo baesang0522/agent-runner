@@ -29,7 +29,7 @@ CHECK_FIELDS['status'] = {'type': 'string', 'enum': ['passed', 'failed', 'skippe
 CHECKS = {'type': 'array', 'items': {'type': 'object', 'properties': CHECK_FIELDS,
                                     'required': list(CHECK_FIELDS), 'additionalProperties': False}}
 VERIFICATION_FIELDS = {'tested_head': {'type': 'string'}, 'tests_passed': {'type': 'boolean'},
-                       'pre_push_passed': {'type': 'boolean'}, 'checks': CHECKS}
+                       'push_dry_run_passed': {'type': 'boolean'}, 'checks': CHECKS}
 REWORK_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], **VERIFICATION_FIELDS},
                      required=[*SCHEMA['required'], *VERIFICATION_FIELDS])
 CHANGE = {'type': 'object', 'properties': {'path': {'type': 'string'}, 'sha256': {'type': 'string'}},
@@ -125,9 +125,11 @@ changes에는 의도적으로 수정한 각 파일의 상대 경로 path와 최�
 '''
             common += f'''실행기가 완성한 최종 HEAD {tx.get('commit', task['head'])}에서 파일을 수정하지 않고 검증한다.
 파일 수정 단계의 근거: {tx.get('edit_report', '')}
-프로젝트 준비·필수 테스트를 모두 실행하고, 같은 SHA에서 격리 환경의 실제 프로젝트 pre-push 훅을 검증한다.
+프로젝트 준비·필수 테스트를 모두 실행하고, 같은 SHA에서 다음 명령을 격리 환경에서 실행한다.
 git push --dry-run --no-follow-tags origin {tx.get('commit', task['head'])}:refs/heads/codex/issue-{task['number']}-local-agent
-훅을 건너뛰거나 샌드박스 밖 실행을 요청하지 않는다. tests_passed와 pre_push_passed에 실제 성공 여부를 각각 기록한다.
+Git은 등록된 pre-push 훅이 있으면 dry-run에서 실행한다. 훅을 비활성화하거나 샌드박스 밖 실행을 요청하지 않는다.
+tests_passed는 필수 테스트 결과다. push_dry_run_passed는 dry-run을 실행했고 종료 코드가 0일 때만 true다.
+pre-push 훅이 없어도 dry-run 종료 코드가 0이면 push_dry_run_passed는 true다.
 모든 검증이 성공하고 로컬 HEAD·파일이 그대로일 때만 done과 tested_head에 전체 SHA를 반환한다.
 실패·미검증이면 해당 값을 false로 두고 blocked와 빈 tested_head로 보고한다.
 아래 항목은 검증 자료다. 기존 기록은 커밋·테스트와 대조한다. 과거 근거가 부족하면 변경 이력에서
