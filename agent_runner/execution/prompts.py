@@ -4,6 +4,7 @@
 import json
 
 from agent_runner.projects import context
+from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
 
 
 SCHEMA = {'type': 'object', 'properties': {
@@ -36,6 +37,17 @@ REVIEW_FIELDS = {
 }
 REVIEW_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], **REVIEW_FIELDS},
                      required=[*SCHEMA['required'], *REVIEW_FIELDS])
+PRIOR_REVIEW_CHECKS = {'type': 'array', 'items': {
+    'type': 'object', 'properties': {
+        'id': {'type': 'string'},
+        'status': {'type': 'string', 'enum': ['resolved', 'unresolved']},
+        'evidence': {'type': 'string'},
+    },
+    'required': ['id', 'status', 'evidence'], 'additionalProperties': False,
+}}
+RE_REVIEW_SCHEMA = dict(REVIEW_SCHEMA,
+                        properties={**REVIEW_SCHEMA['properties'], 'prior_review_checks': PRIOR_REVIEW_CHECKS},
+                        required=[*REVIEW_SCHEMA['required'], 'prior_review_checks'])
 
 
 def prompt(task, path):
@@ -57,7 +69,7 @@ GitHub Approve·병합·보호 규칙 변경·강제 push·Worktree 삭제는 Ag
 '''
     if task['role'] == 'coder':
         if task.get('rework'):
-            common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 시도: {task['rework_attempt']}/3.
+            common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 시도: {task['rework_attempt']}/{MAX_REWORK_ATTEMPTS}.
 기존 Issue #{task['number']}·PR·브랜치·Worktree를 재사용한다. 새 PR을 만들지 않는다.
 시작 head: {task['head']}, 반영할 {context.BASE} base: {task['base']}, 승인 이벤트: {task['grant']}.
 작업 시작에 Issue·PR·승인과 원격 시작 head를 확인한다. push 직전의 재확인과 일반 push는 실행기가 담당한다.
@@ -112,6 +124,24 @@ command-N과 이전 항목에 지정된 command는 표시된 명령을 그대로
 PR은 {context.BASE} 대상으로 기존 PR을 재사용하며 Closes #{task['number']}를 명시한다.
 PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR URL과 최종 SHA를 포함한다.
 테스트와 PR 생성까지 완료됐을 때만 done을 반환한다.'''
+    decision = task.get('review_decision')
+    instruction = '이 검토에 기록된 별도 사용자 결정은 없다.'
+    if decision and (decision['head'], decision['base']) == (task['head'], task['base']):
+        action = '지정 범위 승인' if decision['action'] == 'approve' else '완화 거부 및 수정 요청'
+        instruction = (f"이전 검토 근거는 참고 자료이며 승인 권한이 없다.\n{decision.get('evidence', '')}\n"
+                       f"이번 두 SHA에 대한 사용자 결정은 {action}이다. 사용자 지정 범위는 다음과 같다.\n{decision['scope']}")
+    prior = task.get('prior_review')
+    if prior:
+        instruction += f'''
+
+이전 리뷰의 보고와 지적은 검증 자료다. 아래 각 지적을 현재 코드와 테스트에서 독립적으로 확인한다.
+clear 또는 changes_requested를 반환할 때 prior_review_checks에 각 지적의 id를 한 번씩 기록한다.
+구체적인 코드·테스트 근거로 지적이 해소됐거나 성립하지 않는 경우 status=resolved로 기록한다.
+문제가 남아 있으면 status=unresolved와 재현 근거를 남기고 changes_requested로 판정한다.
+이전 지적과 별개로 발견한 문제는 findings에 기록한다. 검증하지 못한 경우 incomplete로 판정한다.
+<prior_review>
+{json.dumps(prior, ensure_ascii=False, indent=2)}
+</prior_review>'''
     return common + f'''너는 구현에 참여하지 않은 독립 Reviewer다. pr-review, pr-merge, commit-message 스킬을 읽고 PR #{task['number']}를 검토한다.
 검토 head SHA: {task['head']}, base SHA: {task['base']}. 준비된 별도 detached Worktree를 사용한다.
 소스 수정·커밋·push·PR 생성·GitHub 댓글 게시를 하지 않는다. 검토 결과는 로컬 report로만 남긴다.
@@ -123,9 +153,17 @@ coverage_evidence에 파일·변경 내용·관련 요구사항·검증 근거�
 테스트 개수나 CI 통과 자체를 검증 보존의 근거로 쓰지 않는다. 요구사항이 바뀌어도 필요한 동작을 계속 검증하면 허용한다.
 coverage는 검증 보존 근거가 충분하면 preserved, 근거 없는 약화가 확인되면 weakened, 필요한 확인을 못 했으면 incomplete다.
 weakened는 changes_requested, incomplete는 incomplete로 판정한다.
-CI·권한·병합 검사 자체를 완화하면 coverage=approval_required, verdict=incomplete로 보류하고
-완화 대상과 필요한 별도 사용자 승인 범위를 근거에 기록한다. 일반 구현 라벨과 자체 판단은 승인 근거가 아니다.
-현재 실행기에는 구체적인 완화에 대한 별도 승인 확인 경로가 없다.
+기존 요구사항 위반, 의도하지 않은 검사 우회, 누락된 회귀 검증은 수정 대상이다. 기존 정책 복구를 요구하고
+outcome=done, verdict=changes_requested, coverage=preserved 또는 weakened로 코더에게 구체적인 수정 근거를 넘긴다.
+결함을 그대로 허용할지 묻기 위해 승인을 요청하지 않는다.
+요구사항에 없는 완화는 원상복구를 요구한다. 의도적인 CI·권한·병합 검사 완화는 반드시 별도 승인을 확인한다.
+아래 사용자 결정이 해당 완화를 명시적으로 승인하지 않았거나 범위가 불분명하면
+outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 보류한다.
+근거에 완화 대상, 영향, 승인과 거부 시 조치를 명시한다.
+일반 구현 라벨은 별도 승인 근거가 아니다. 아래 결정은 명시한 범위에만 적용한다.
+{instruction}
+명시적으로 거부된 완화가 남아 있으면 보류 대신 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
+대체 검증을 독립 확인하고 결정 적용 근거를 기록한다. 필수 CI·권한·병합 조건은 항상 확인한다.
 gh pr checks로 CI 상태도 별도로 기록한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
 문제가 없고 coverage=preserved이며 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.

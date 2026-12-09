@@ -35,10 +35,11 @@ struct PanelView: View {
                         Text("현재 실행 중인 작업 없음").foregroundStyle(.secondary).padding(.vertical, 10)
                     }
                     section("실행 중", store.running)
+                    section("후속 작업 대기", store.jobs.filter { $0.progress != nil && $0.status != "running" })
                     section("확인 필요", Array(store.attention.prefix(3)))
                     section("실행기 안내", store.jobs.filter { $0.isServiceNotice })
                     section("외부 종료·병합", Array(store.jobs.filter { $0.externallyClosed }.prefix(3)))
-                    section("최근 완료", Array(store.jobs.filter { $0.status == "done" }.prefix(3)))
+                    section("최근 완료", Array(store.jobs.filter { $0.status == "done" && $0.progress == nil }.prefix(3)))
                     ForEach(store.snapshot?.projects ?? []) { project in
                         if let error = project.error { Text("\(project.id): \(error)").font(.caption).foregroundStyle(.primary) }
                     }

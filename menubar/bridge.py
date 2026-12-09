@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-from agent_runner.execution import codex
+from agent_runner.execution import codex, evidence, worker as execution
 from agent_runner.github import external
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration, settings
@@ -45,6 +45,18 @@ def elapsed(item, live, now):
     return None
 
 
+def task_time(record):
+    return record.get('started_at') or record.get('queued_at') or record.get('finished_at') or ''
+
+
+def review_detail(record):
+    report = record.get('review_report') or ''
+    items = record.get('findings') or [value for key, value in record.get('targets', {}).items()
+                                       if key.startswith('finding-')]
+    lines = [f'• {item}' for item in items if isinstance(item, str) and item.strip() and item not in report]
+    return '\n\n'.join(filter(None, (report, '\n'.join(lines)))) or None
+
+
 def snapshot(path):
     data = configuration(path)
     projects, tasks = [], []
@@ -60,6 +72,8 @@ def snapshot(path):
             latest = {}
             repo = project['repo'].lower()
             completed = external.completed_pulls(state, repo)
+            handed_off = {r.get('review_key') for r in state.values() if r.get('rework')}
+            reviewed = {r.get('source_key') for r in state.values() if r.get('role') == 'reviewer'}
             for key, record in state.items():
                 identity = (record.get('role'), record.get('number', key))
                 # A closed PR and an outstanding local failure may belong to the same job.
@@ -72,9 +86,14 @@ def snapshot(path):
                     fact = record['external']
                     identity += (fact['kind'], fact['number'])
                 previous = latest.get(identity)
-                if previous is None or record.get('started_at', '') >= previous[1].get('started_at', ''):
+                order_time = evidence.review_time if record.get('role') == 'reviewer' else task_time
+                if previous is None or order_time(record) >= order_time(previous[1]):
                     latest[identity] = (key, record)
             for key, record in latest.values():
+                if key in handed_off and record.get('verdict') == 'changes_requested' and (
+                        record.get('status') == 'done' or
+                        (record.get('status') == 'blocked' and record.get('reason') == 'review')):
+                    continue
                 metric = record.get('timing')
                 metric = timings.read_timing(root, metric) if metric else {}
                 status = record.get('status', 'unknown')
@@ -86,7 +105,7 @@ def snapshot(path):
                 if status == 'running' and not live:
                     status = 'interrupted'
                 stages = metric.get('stages', [])
-                stage = stages[-1]['name'] if stages else record.get('stage', '')
+                stage = stages[-1]['name'] if stages else record.get('stage') or ('rework' if record.get('rework') else '')
                 number, role = record.get('number'), record.get('role', 'service')
                 observed = external.observation(record, project['repo'])
                 pr = number if role == 'reviewer' else record.get('pr')
@@ -96,13 +115,18 @@ def snapshot(path):
                 report_dir = record.get('report_dir')
                 if report_dir and not Path(report_dir).resolve().is_relative_to((root / 'reports').resolve()):
                     report_dir = None
+                displayed = external.display_status(record, project['repo']) or status
                 tasks.append({
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
                     'requested_model': record.get('requested_model'),
-                    'role': role, 'status': external.display_status(record, project['repo']) or status,
+                    'role': role, 'status': displayed,
+                    'approval_request': execution.approval_request(record) if displayed == 'blocked' else None,
+                    'progress': None if key in reviewed else queue.progress(record, displayed),
+                    'review_report': review_detail(record),
+                    'coverage_evidence': record.get('review_coverage_evidence') or record.get('coverage_evidence'),
                     'external': observed or None,
                     'execution_status': status, 'stage': stage,
-                    'started_at': record.get('started_at', ''),
+                    'started_at': task_time(record),
                     'elapsed_seconds': elapsed(metric or record, live, now),
                     'reason': failures.REASONS.get(record.get('reason'), record.get('reason', '')),
                     'error': record.get('error', ''), 'report': record.get('report', ''),
@@ -178,7 +202,10 @@ def model_settings(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move', 'models', 'save-models'])
+    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move', 'models', 'save-models', 'decide'])
+    parser.add_argument('--decision', choices=['approve', 'reject'])
+    parser.add_argument('--scope', default='')
+    parser.add_argument('--request')
     parser.add_argument('--path', type=Path)
     parser.add_argument('--coder')
     parser.add_argument('--reviewer')
@@ -194,6 +221,13 @@ def main():
                 root = Path(configuration(args.config)['mail_root'])
                 result = (model_settings(root) if args.command == 'models'
                           else settings.save_models(root, args.coder, args.reviewer))
+            elif args.command == 'decide':
+                if not args.id or not args.decision:
+                    raise ValueError('작업과 결정을 선택해 줘.')
+                project, key = args.id.split(':', 1)
+                root = project_config.select(configuration(args.config), project)
+                execution.retry(root, key, decision=args.decision, scope=args.scope, request=args.request)
+                result = {'message': '결정을 기록하고 독립 재검토를 예약했어.'}
             elif args.command == 'move':
                 queue.move(configuration(args.config), args.id, args.direction)
                 result = {'message': '대기 순서를 변경했어.'}
@@ -207,7 +241,7 @@ def main():
         message = str(exc)
         if isinstance(exc, BlockingIOError):
             message = ('공통 설정을 사용 중이라 저장하지 못했어. 잠시 뒤 다시 저장해 줘.' if args.command == 'save-models'
-                       else '실행기가 작업 중이야. 현재 작업이 끝난 뒤 등록을 다시 눌러 줘.')
+                       else '실행기가 작업 중이야. 잠시 뒤 다시 시도해 줘.')
         print(json.dumps({'error': message}, ensure_ascii=False))
         return 1
     return 0

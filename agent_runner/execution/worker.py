@@ -52,6 +52,123 @@ def archive(root, key, record):
     storage.save(history / f'{key}-{time.time_ns()}.json', record)
 
 
+def check_review_retry(key, state):
+    record = state[key]
+    if record.get('rework'):
+        selection.check_rework_review(record, state)
+    if not record.get('merge_commit') and selection.superseded_review(key, state):
+        if record.get('merge_attempted'):
+            return verification.merged_pr(record)['merge_commit_sha']
+        raise failures.Blocked('review', '같은 PR과 SHA의 최신 독립 검토에서 재개해야 한다.')
+    return record.get('merge_commit')
+
+
+def check_handoff(root, task, state, *, refresh_base=False):
+    selection.check_rework_review(task, state)
+    pr = selection.rework_pr(task, refresh_base=refresh_base)
+    if queue.approval_time(task.get('authorized_at')) is None:
+        raise failures.Blocked('permission', '구현 승인 시각을 확인하지 못했다.')
+    if task['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
+        raise failures.Blocked('rework_limit')
+    repository.check_rework_tree(root, task, task['head'])
+    return pr['base']['sha']
+
+
+def queue_rework(state, key, task):
+    state[key] = dict(task, status='retry_pending', queued_at=storage.stamp())
+    if task.get('review_key'):
+        review = state[task['review_key']]
+        review['status'] = 'done'
+        review.pop('reason', None)
+        review.pop('error', None)
+
+
+def unstarted_rework(record):
+    if not record.get('rework'):
+        return False
+    if 'coder_started' in record:
+        return not record['coder_started']
+    # Older reservations can have a worker start time even when preparation failed.
+    return record.get('queued_at') and not record.get('report_dir') and not record.get('codex_pid')
+
+
+def retire_stale_reservations(root, state, *, check_grants=False):
+    # An unused reservation shares its key with the next valid handoff for this SHA.
+    grants = {}
+    for key, record in list(state.items()):
+        if (record.get('status') not in ('blocked', 'retry_pending')
+                or any(record.get(field) for field in ('checkpoint', 'transaction', 'push_head'))
+                or not (unstarted_rework(record) or selection.old_limit(record))):
+            continue
+        stale = selection.stale_rework(record, state)
+        review = state.get(record.get('review_key'), {})
+        if check_grants and not stale and review.get('grant'):
+            pr = record['pr']
+            if pr not in grants:
+                grants[pr] = selection.label_authorization(pr, context.LABELS['reviewer'])
+            stale = selection.replaced_review_grant(grants[pr], review)
+        if stale:
+            archive(root, key, record)
+            source = state.get(record.get('source_key'))
+            if source is not None:
+                source['used_rework_attempts'] = max(source.get('used_rework_attempts', 0), record['rework_attempt'] - 1)
+            del state[key]
+
+
+def discover(root, state, **options):
+    """구버전 인계 기록과 아직 시작하지 않은 자동 수정을 프로젝트 잠금 안에서 확인한다."""
+    retire_stale_reservations(root, state, check_grants=True)
+    for key, record in state.items():
+        if (record.get('status') == 'retry_pending' and not record.get('checkpoint')
+                and not record.get('transaction') and unstarted_rework(record)):
+            try:
+                check_handoff(root, record, state)
+            except failures.Blocked as exc:
+                record.update(status='blocked', reason=exc.code, error=str(exc))
+                mail.notice(root, key, record)
+        review = state.get(record.get('review_key'), {})
+        if (record.get('rework') and not selection.old_limit(record)
+                and selection.blocked_feedback(review)):
+            archive(root, record['review_key'], review)
+            review['status'] = 'done'
+            review.pop('reason')
+            review.pop('error', None)
+    found = []
+    for key, task in selection.candidates(state, **options):
+        old = state.get(key)
+        review = state.get(task.get('review_key'))
+        if not review and task.get('rework_attempt', 0) > selection.MAX_REWORK_ATTEMPTS:
+            record = state[key] = dict(task, status='blocked', stage='prepare', reason='rework_limit',
+                                       finished_at=storage.stamp())
+            mail.notice(root, key, record)
+            continue
+        if not selection.old_limit(old or {}) and not review:
+            found.append((key, task))
+            continue
+        try:
+            check_handoff(root, task, state)
+        except failures.Blocked as exc:
+            if old:
+                # Keep the unstarted attempt eligible for its original slot once the tree is usable.
+                old['error'] = str(exc)
+                continue
+            if (review.get('status'), review.get('reason'), review.get('error')) != ('blocked', exc.code, str(exc)):
+                archive(root, task['review_key'], review)
+                review.update(status='blocked', reason=exc.code, error=str(exc))
+            mail.notice(root, task['review_key'], review)
+            continue
+        if old:
+            archive(root, key, old)
+        if review:
+            archive(root, task['review_key'], review)
+        queue_rework(state, key, task)
+    for key, record in state.items():
+        if ((selection.blocked_feedback(record) and not selection.superseded_review(key, state))
+                or selection.old_limit(record)):
+            mail.notice(root, key, record)
+    return found
+
+
 def recovery_target(root, record, *, base_changed=False):
     checkpoint = record['checkpoint']
     repository.check_rework_tree(root, record, checkpoint['head'])
@@ -100,11 +217,26 @@ def agent_result(root, key, state, path, slot, **phase):
     if record['role'] == 'reviewer':
         record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'),
                       findings=result.get('findings', []))
+        prior = record.get('prior_review')
+        if (prior and result['outcome'] == 'done' and record['verdict'] in ('clear', 'changes_requested')
+                and record['coverage'] in ('weakened', 'preserved')):
+            checks = result.get('prior_review_checks')
+            try:
+                unresolved = evidence.unresolved_findings(prior['findings'], checks)
+                if unresolved and record['verdict'] == 'clear':
+                    raise failures.Blocked('review', '이전 리뷰의 미해결 지적이 남아 있다.')
+            except failures.Blocked:
+                record['verdict'] = 'incomplete'
+                raise
+            record['prior_review_checks'] = checks
+            if unresolved and isinstance(record['findings'], list):
+                record['findings'].extend(finding for finding in unresolved if finding not in record['findings'])
         if result['outcome'] == 'done' and record['verdict'] == 'changes_requested':
             evidence.findings(record)
         if record['verdict'] == 'clear' and record['findings']:
             raise failures.Blocked('review', '미해결 지적이 있어 통과 판정을 사용할 수 없다.')
-    if result['outcome'] != 'done':
+    if (result['outcome'] != 'done'
+            or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
         if phase.get('rework_phase') == 'verify':
             record['failed_checks'] = result.get('checks')
         code = result.get('reason')
@@ -169,8 +301,6 @@ def execute_verified(root, key, state, slot):
         if record.get('review_key') and not feedback:
             raise failures.Blocked('review', '재작업을 요청한 리뷰가 더 이상 유효하지 않다.')
         record.update(feedback)
-    if record['role'] == 'reviewer':
-        record.update(evidence.handoff(state.get(record.get('source_key')), state, record['head']))
     with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
         path = repository.prepare(root, record)
     record['worktree'] = str(path)
@@ -212,6 +342,7 @@ def once(root, queue_id=None):
                 queued['status'] = 'pending'
             mail.flush_mail(root)
             state = storage.load_state(root)
+            retire_stale_reservations(root, state)
             active = interrupted = False
             for key, record in state.items():
                 if record.get('status') == 'running':
@@ -225,7 +356,8 @@ def once(root, queue_id=None):
                         timings.interrupt_timing(root, record)
                     active |= alive
                     mail.notice(root, key, record)
-                elif record.get('status') == 'blocked':
+                elif (record.get('status') == 'blocked' and not selection.blocked_feedback(record)
+                      and not selection.old_limit(record)):
                     mail.notice(root, key, record)
             if state:
                 storage.save(root / 'state.json', state)
@@ -242,28 +374,54 @@ def once(root, queue_id=None):
                     print('전원 미연결: 대기', flush=True)
                     return
                 repository.prerequisites()
+                legacy = any(selection.old_limit(r) or selection.blocked_feedback(r) for r in state.values())
+                if legacy:
+                    found = discover(root, state)
+                    storage.save(root / 'state.json', state)
+                    mail.flush_mail(root)
+                else:
+                    count = len(state)
+                    retire_stale_reservations(root, state, check_grants=True)
+                    if len(state) != count:
+                        storage.save(root / 'state.json', state)
                 retries = ((k, r) for k, r in state.items() if r.get('status') == 'retry_pending')
                 if queued is not None:
                     key = queued['key']
                     task = dict(state.get(key, queued['task']))
+                    if key not in state and task.get('status') == 'retry_pending':
+                        queued.update(status='cancelled', reason='review')
+                        return
                     source = queue.source_key(task, state)
                     if source:
                         task.setdefault('source_key', source)
                     if key in state and task.get('status') != 'retry_pending':
                         queued['status'], queued['reason'] = queue.record_status(task, context.REPO)
                         return
-                    try:
-                        selection.validate(task, state)
-                    except failures.Blocked as exc:
-                        queued.update(status='cancelled', reason=exc.code)
-                        if key in state:
-                            state[key].update(status='blocked', reason=exc.code)
-                            storage.save(root / 'state.json', state)
-                        return
                     choices = [(key, task)]
                 else:
-                    choices = chain(retries, selection.candidates(state))
+                    choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
+                    if key not in state and selection.obsolete_candidate(task, state):
+                        if queued is not None:
+                            queued.update(status='cancelled', reason='review')
+                        return
+                    if queued is not None or task.get('re_review') or task.get('status') == 'retry_pending':
+                        try:
+                            if task.get('status') == 'retry_pending':
+                                check_review_retry(key, state)
+                            if queued is not None or task.get('re_review'):
+                                selection.validate(task, state)
+                        except failures.Blocked as exc:
+                            if task.get('re_review') and key not in state:
+                                state[key] = dict(task, stage='review', finished_at=storage.stamp())
+                            if queued is not None:
+                                queued.update(status='blocked' if key in state else 'cancelled', reason=exc.code)
+                            if key in state:
+                                state[key].update(status='blocked', reason=exc.code, error=str(exc))
+                                mail.notice(root, key, state[key])
+                                storage.save(root / 'state.json', state)
+                                mail.flush_mail(root)
+                            return
                     resources = storage.task_resources(task, state)
                     if any(
                             r.get('status') == 'running'
@@ -311,10 +469,12 @@ def once(root, queue_id=None):
             key, task = pending
             resume = (task.get('status') == 'retry_pending' and task['role'] == 'reviewer'
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
-            if resume and task.get('started_at'):
-                task.setdefault('reviewed_at', task['started_at'])
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
+            if record.get('rework'):
+                record['coder_started'] = False
+            if resume:
+                record['review_started_at'] = evidence.review_time(task)
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
@@ -334,8 +494,12 @@ def once(root, queue_id=None):
             else:
                 record.pop('requested_model', None)
                 if task['role'] == 'reviewer':
-                    for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
-                        record.pop(field, None)
+                    record['review_started_at'] = record['started_at']
+                    try:
+                        record.update(selection.reviewer_handoff(record, state.get(record.get('source_key')), state))
+                    finally:
+                        for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
+                            record.pop(field, None)
                 try:
                     execute_verified(root, key, state, slot)
                 except failures.Blocked as exc:
@@ -354,6 +518,20 @@ def once(root, queue_id=None):
                         record['verdict'] = 'incomplete'
                         raise failures.Blocked('review')
                     record.update(review_completed=True, reviewed_at=storage.stamp())
+                    if evidence.review_feedback(record):
+                        with storage.locked(root, wait=True):
+                            latest = storage.load_state(root)
+                            latest[key] = dict(record, status='done')
+                            followup = next(((k, t) for k, t in selection.candidates(latest, only_pr=record['number'])
+                                             if t.get('review_key') == key), None)
+                            if not followup:
+                                raise failures.Blocked('review')
+                            next_key, rework = followup
+                            check_handoff(root, rework, latest)
+                            queue_rework(latest, next_key, rework)
+                            record['status'] = 'done'
+                            storage.save(root / 'state.json', latest)
+                        return
                     if not verification.review_has_coverage(record):
                         if record['verdict'] == 'clear':
                             record['verdict'] = 'incomplete'
@@ -394,11 +572,18 @@ def once(root, queue_id=None):
             print(json.dumps(record, ensure_ascii=False), flush=True)
             if queue_id is not None:
                 with queued_selection(root, queue_id) as queued:
-                    queued['status'], queued['reason'] = queue.record_status(record, context.REPO)
-                    queued['task'] = dict(record)
+                    if queued['key'] == key:
+                        queued['status'], queued['reason'] = queue.record_status(record, context.REPO)
+                        queued['task'] = dict(record)
 
 
-def retry(root, key):
+def approval_request(record):
+    if (record.get('role') == 'reviewer' and record.get('status') == 'blocked'
+            and record.get('coverage') == 'approval_required' and record.get('reason') == 'requirements'):
+        return record.get('finished_at')
+
+
+def retry(root, key, *, decision=None, scope='', request=None):
     common = context.MAIL_ROOT or root
     with storage.locked(queue.folder(common), wait=True), storage.locked(root):
         state = storage.load_state(root)
@@ -410,14 +595,45 @@ def retry(root, key):
             raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
-        updates = {}
-        if record.get('transaction'):
+        merged = check_review_retry(key, state)
+        retire_stale_reservations(root, state)
+        data = queue.read(common)
+        entry = None
+        if record.get('role') in ('coder', 'reviewer') and record.get('number'):
+            identifier, _ = queue.identity(context.REPO, key, record, state)
+            entry = next((e for e in data['entries'] if e['id'] == identifier), None)
+            other = entry if entry and entry['key'] != key else None
+            busy = other and other['status'] in ('starting', 'running')
+            pending = identifier in queue.pending_reservations(context.REPO, state) or (
+                other and other['status'] == 'pending' and other['key'] not in state
+                and not selection.obsolete_candidate(other['task'], state))
+            if busy or (pending and not merged):
+                raise failures.Blocked('active_process', '같은 작업의 다른 단계가 이미 예약되었거나 실행 중이다.')
+        updates = {'merge_commit': merged} if merged else {}
+        if decision is not None:
+            if not request or approval_request(record) != request:
+                raise ValueError('승인 요청이 바뀌었어. 최신 작업 상세를 확인해 줘.')
+            if decision not in ('approve', 'reject') or not scope.strip():
+                raise ValueError('승인 범위 또는 수정 요구를 입력해 줘.')
+            selection.validate(record, state)
+            if selection.current_base() != record['base']:
+                raise failures.Blocked('sha')
+            updates['review_decision'] = dict(action=decision, scope=scope.strip(), request=request,
+                                              evidence=record.get('coverage_evidence', ''),
+                                              head=record['head'], base=record['base'], at=storage.stamp())
+        elif selection.old_limit(record):
+            followup = next((t for k, t in selection.candidates(state, only_pr=record['pr']) if k == key), None)
+            if not followup:
+                raise failures.Blocked('review')
+            check_handoff(root, followup, state)
+            updates = followup
+        elif record.get('transaction'):
             if record.get('checkpoint'):
                 count = record.get('base_recoveries', 0)
                 if count >= selection.MAX_BASE_RECOVERIES:
                     raise failures.Blocked('base_limit')
                 updates = dict(base_recoveries=count + 1)
-            else:
+            elif not unstarted_rework(record):
                 if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
                     raise failures.Blocked('rework_limit')
                 updates = dict(rework_attempt=record['rework_attempt'] + 1)
@@ -425,27 +641,29 @@ def retry(root, key):
             selection.rework_pr(record, refresh_base=True)
         elif record.get('checkpoint'):
             updates = recovery_target(root, record)
+        elif unstarted_rework(record):
+            updates = dict(base=check_handoff(root, record, state, refresh_base=True))
         elif record.get('rework'):
             if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
                 raise failures.Blocked('rework_limit')
             base = selection.rework_pr(record, refresh_base=True)['base']['sha']
-            updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1)
+            updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1, coder_started=False)
         timings.interrupt_timing(root, record)
         archive(root, key, record)
+        if approval_request(record):
+            record.pop('review_decision', None)
+            record.pop('review_verified', None)
+            record.pop('review_completed', None)
         record.pop('external', None)
         record.update(updates, retry_requested_at=storage.stamp(), status='retry_pending')
         storage.save(root / 'state.json', state)
-        data = queue.read(common)
-        if record.get('role') in ('coder', 'reviewer') and record.get('number'):
-            identifier, _ = queue.identity(context.REPO, key, record, state)
-            entry = next((e for e in data['entries'] if e['id'] == identifier), None)
-            if entry is not None:
-                entry.update(key=key, task=dict(record), status='pending', reason='',
-                             retry_requested_at=record['retry_requested_at'], requested_at=record['retry_requested_at'])
-                if key not in entry['steps']:
-                    entry['steps'].append(key)
-                data['entries'].remove(entry)
-                data['entries'].append(entry)
-                data['manual_order'] = True
-                queue.save(common, data)
+        if entry is not None:
+            entry.update(key=key, task=dict(record), status='pending', reason='',
+                         retry_requested_at=record['retry_requested_at'], requested_at=record['retry_requested_at'])
+            if key not in entry['steps']:
+                entry['steps'].append(key)
+            data['entries'].remove(entry)
+            data['entries'].append(entry)
+            data['manual_order'] = True
+            queue.save(common, data)
         print('재시도 대기. 기존 파일·보고 보존. 병합 시도 이력은 삭제하지 않습니다.')

@@ -16,30 +16,57 @@ def findings(review):
     return items
 
 
-def feedback(state, pr, head):
+def review_time(record):
+    # Retrying a merge changes started_at without producing a new verdict.
+    return (record.get('review_started_at') or record.get('reviewed_at')
+            or record.get('started_at') or record.get('finished_at') or '')
+
+
+def review_feedback(record):
+    return (record.get('role') == 'reviewer' and record.get('review_completed')
+            and record.get('verdict') == 'changes_requested'
+            and record.get('coverage') in ('weakened', 'preserved')
+            and all(isinstance(record.get(k), str) and record[k].strip()
+                    for k in ('report', 'coverage_evidence')))
+
+
+def feedback(state, pr, head, *, for_re_review=False):
     # A new base or review label does not resolve findings on unchanged code.
     valid = []
     for key, review in state.items():
         if (review.get('role') != 'reviewer' or review.get('number') != pr or review.get('head') != head
-                or not key.startswith(f"pr-{pr}-{head}-{review.get('base')}-")
-                or not review.get('review_completed') or review.get('coverage') in ('incomplete', 'approval_required')):
+                or not key.startswith(f"pr-{pr}-{head}-{review.get('base')}-")):
             continue
-        report = review.get('report')
-        if review.get('verdict') == 'changes_requested':
-            if (review.get('status') != 'blocked' or review.get('reason') != 'review'
-                    or not isinstance(report, str) or not report.strip()):
-                continue
-        elif review.get('verdict') != 'clear' or not review.get('review_verified'):
-            continue
-        valid.append((review.get('reviewed_at') or review.get('started_at') or review.get('finished_at') or '', key))
-    if not valid:
-        return {}
-    key = max(valid)[1]
-    review = state[key]
-    if review['verdict'] == 'clear':
-        return {}
-    return dict(review_key=key, review_report=review['report'],
-                review_coverage_evidence=review.get('coverage_evidence'))
+        if review.get('review_completed') or review.get('coverage') in ('incomplete', 'approval_required'):
+            valid.append((review_time(review), key))
+    for _, key in sorted(valid, reverse=True):
+        review = state[key]
+        # A verified review remains evidence even if its Coder handoff was blocked.
+        eligible = review.get('status') == 'done' or (
+            review.get('status') == 'blocked' and (review.get('reviewed_at') or review.get('reason') == 'review'))
+        if eligible and review_feedback(review):
+            return dict(review_key=key, review_report=review['report'],
+                        review_coverage_evidence=review.get('coverage_evidence'))
+        if not for_re_review or (review.get('review_verified') and review.get('verdict') == 'clear'):
+            break
+    return {}
+
+
+def unresolved_findings(previous, checks):
+    confirmed = {}
+    if not isinstance(checks, list):
+        raise failures.Blocked('review', '이전 지적의 검토 결과가 누락됐다.')
+    for check in checks:
+        name = check.get('id') if isinstance(check, dict) else None
+        if not isinstance(name, str) or name not in previous or name in confirmed:
+            raise failures.Blocked('review', '이전 지적의 검토 항목이 일치하지 않거나 중복됐다.')
+        status, reasoning = check.get('status'), check.get('evidence')
+        if status not in ('resolved', 'unresolved') or not isinstance(reasoning, str) or not reasoning.strip():
+            raise failures.Blocked('review', '이전 지적의 검토 근거가 없다.')
+        confirmed[name] = status
+    if confirmed.keys() != previous.keys():
+        raise failures.Blocked('review', '이전 지적의 검토 결과가 누락됐다.')
+    return [finding for name, finding in previous.items() if confirmed[name] == 'unresolved']
 
 
 def targets(task, state):
@@ -115,8 +142,6 @@ def verify(task, required, head):
 
 
 def handoff(source, state, head):
-    if source and feedback(state, source.get('pr'), head):
-        raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
     if not source or not source.get('rework'):
         return {}
     required = targets(source, state)

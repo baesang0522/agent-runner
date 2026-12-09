@@ -7,9 +7,9 @@ from agent_runner.github import client as github, external
 from agent_runner.projects import context
 from agent_runner.runtime import state as storage
 from agent_runner.runtime import errors as failures
+from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
 
 
-MAX_REWORK_ATTEMPTS = 3
 MAX_BASE_RECOVERIES = 2
 MAX_PUSH_RETRIES = 2
 
@@ -57,8 +57,90 @@ def trusted_pr(pr):
             and pr['base']['ref'] == context.BASE)
 
 
-def candidates(state, *, sync_external=False, queued_entries=()):
-    issues = github.pages(f'repos/{context.REPO}/issues?state=open&labels=agent%3Aimplement&per_page=100')
+def revision_reviews(state, number, head, base):
+    return ((key, review) for key, review in state.items()
+            if review.get('role') == 'reviewer' and review.get('number') == number
+            and (review.get('head'), review.get('base')) == (head, base))
+
+
+def latest_review(state, number, head, base):
+    return max(revision_reviews(state, number, head, base),
+               key=lambda item: evidence.review_time(item[1]), default=(None, {}))
+
+
+def superseded_review(key, state):
+    task = state[key]
+    return task.get('role') == 'reviewer' and any(
+        other_key != key and evidence.review_time(review) >= evidence.review_time(task)
+        for other_key, review in revision_reviews(state, task['number'], task.get('head'), task.get('base')))
+
+
+def new_review_allowed(task, state):
+    _, latest = latest_review(state, task['number'], task.get('head'), task.get('base'))
+    return not latest or bool(task.get('grant') and task['grant'] != latest.get('grant'))
+
+
+def replaced_review_grant(grant, review):
+    return bool(grant and review.get('grant') and grant != review['grant'])
+
+
+def reviewer_handoff(task, source, state):
+    current = evidence.feedback(state, task['number'], task['head'], for_re_review=True)
+    if not current:
+        return evidence.handoff(source, state, task['head'])
+    review = state[current['review_key']]
+    if task.get('review_verified') or not task.get('grant') or task['grant'] == review.get('grant'):
+        raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
+    previous = {f'finding-{i}': finding for i, finding in enumerate(evidence.findings(review), 1)}
+    return dict(evidence.handoff(source, state, task['head']),
+                prior_review=dict(current, findings=previous))
+
+
+def obsolete_candidate(task, state):
+    if task.get('role') == 'reviewer':
+        return not new_review_allowed(task, state)
+    return stale_rework(task, state)
+
+
+def blocked_feedback(record):
+    return record.get('status') == 'blocked' and record.get('reason') == 'review' and evidence.review_feedback(record)
+
+
+def stale_rework(task, state):
+    if not task.get('rework'):
+        return False
+    _, latest = latest_review(state, task.get('pr'), task.get('head'), task.get('base'))
+    if latest.get('coverage') in ('approval_required', 'incomplete'):
+        return True
+    key = task.get('review_key')
+    if not key:
+        return False
+    review = state.get(key, {})
+    current = evidence.feedback(state, task.get('pr'), review.get('head'))
+    return (key != current.get('review_key')
+            or review.get('report') != task.get('review_report')
+            or review.get('coverage_evidence') != task.get('review_coverage_evidence'))
+
+
+def check_rework_review(task, state):
+    if stale_rework(task, state):
+        raise failures.Blocked('review', '최신 독립 검토와 일치하지 않는 수정 요청이다.')
+    review = state.get(task.get('review_key'), {})
+    if review.get('grant') and label_authorization(task['pr'], context.LABELS['reviewer']) != review['grant']:
+        raise failures.Blocked('permission')
+
+
+def old_limit(record):
+    # The old prepare guard stopped attempt four before starting Codex.
+    return (record.get('rework') and record.get('status') == 'blocked'
+            and record.get('reason') == 'rework_limit' and record.get('rework_attempt') == 4
+            and not record.get('transaction') and not record.get('checkpoint') and not record.get('coder_started')
+            and 'requested_model' not in record and not record.get('report_dir'))
+
+
+def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
+    issues = [] if only_pr else github.pages(
+        f'repos/{context.REPO}/issues?state=open&labels=agent%3Aimplement&per_page=100')
     for issue in issues:
         if 'pull_request' in issue:
             continue
@@ -72,7 +154,8 @@ def candidates(state, *, sync_external=False, queued_entries=()):
     history = state
     retired = storage.retired_coders(history)
     state = {key: record for key, record in history.items() if key not in retired}
-    pulls = github.pages(f'repos/{context.REPO}/pulls?state=open&per_page=100')
+    pulls = ([github.api(f'repos/{context.REPO}/pulls/{only_pr}')] if only_pr else
+             github.pages(f'repos/{context.REPO}/pulls?state=open&per_page=100'))
     for index, pr in enumerate(pulls):
         if not trusted_pr(pr):
             continue
@@ -89,13 +172,25 @@ def candidates(state, *, sync_external=False, queued_entries=()):
                             and not r.get('superseded_by')), None)
         managed = state.get(managed_key)
         reworks = [r for r in state.values() if r.get('rework') and r.get('pr') == n]
-        if any(r.get('status') != 'done' for r in reworks):
+        unfinished = [r for r in reworks if r.get('status') != 'done']
+        legacy = unfinished[0] if len(unfinished) == 1 and old_limit(unfinished[0]) else None
+        if unfinished and not legacy:
             continue
+        head = pr['head']['sha']
+        feedback = evidence.feedback(state, n, head)
+        pending_feedback = feedback or evidence.feedback(state, n, head, for_re_review=True)
+        feedback_review = state.get(pending_feedback.get('review_key'), {})
+        reapproved = bool(grant and pending_feedback and grant != feedback_review.get('grant')
+                          and (feedback_review.get('grant') or not feedback))
         managed_timing = {}
-        if (managed and issue_number == managed.get('number') and managed.get('grant')
-                and managed.get('worktree') and managed.get('head') == pr['head']['sha']
-                and label_authorization(issue_number, context.LABELS['coder'], timing=managed_timing) == managed['grant']):
-            latest = github.api(f'repos/{context.REPO}/pulls/{n}')
+        managed_authorized = (managed and issue_number == managed.get('number') and managed.get('grant')
+                              and managed.get('worktree') and managed.get('head') == head
+                              and label_authorization(issue_number, context.LABELS['coder'],
+                                                      timing=managed_timing) == managed['grant'])
+        if managed_authorized and not reapproved:
+            if pending_feedback and not feedback:
+                continue
+            latest = pr if only_pr else github.api(f'repos/{context.REPO}/pulls/{n}')
             if sync_external:
                 pulls[index] = latest
             if (not trusted_pr(latest) or latest.get('merged')
@@ -105,9 +200,13 @@ def candidates(state, *, sync_external=False, queued_entries=()):
             head, base = latest['head']['sha'], current_base()
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
             review_base = latest['base']['sha']
-            review_key = f'pr-{n}-{head}-{review_base}-{grant or 0}'
-            review = state.get(review_key, {})
-            feedback = evidence.feedback(state, n, head)
+            _, review = latest_review(state, n, head, base)
+            if feedback_review.get('reason') == 'rework_limit' or (feedback_review.get('grant') and not grant):
+                continue
+            if (review.get('status') == 'blocked' and not feedback
+                    and review.get('reason') in ('review', 'requirements', 'rework_limit')
+                    and (not grant or grant == review.get('grant'))):
+                continue
             reason = 'review' if feedback else None
             if latest.get('mergeable') is False:
                 reason = 'conflict'
@@ -116,18 +215,21 @@ def candidates(state, *, sync_external=False, queued_entries=()):
             # An older runner may already have published this commit without itemized checks.
             if not reason and not review and managed.get('rework') and not managed.get('targets'):
                 reason = 'verify_history'
-            if reason:
+            if reason and review.get('coverage') not in ('approval_required', 'incomplete'):
                 key = f'rework-{n}-{head}-{base}-{managed["grant"]}'
                 if reason == 'verify_history':
                     key += '-history'
-                if key not in state:
+                used = max((r['rework_attempt'] for r in reworks if r is not legacy), default=0)
+                attempt = max(used, managed.get('used_rework_attempts', 0)) + 1
+                if ((not legacy and key not in state) or
+                        (legacy and state.get(key) is legacy and attempt == legacy['rework_attempt']
+                         and legacy.get('source_key') == managed_key and legacy.get('worktree') == managed['worktree']
+                         and legacy.get('review_key') == feedback.get('review_key'))):
                     task = dict(role='coder', number=issue_number, pr=n, grant=managed['grant'],
-                                    head=head, base=base, previous_head=head, rework=True,
-                                    rework_reason=reason, source_key=managed_key,
-                                    rework_attempt=max((r['rework_attempt'] for r in reworks), default=0) + 1,
-                                    authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
-                                    worktree=managed['worktree'],
-                                    **feedback)
+                                head=head, base=base, previous_head=head, rework=True,
+                                rework_reason=reason, source_key=managed_key, rework_attempt=attempt,
+                                authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
+                                worktree=managed['worktree'], **feedback)
                     if reason == 'verify_history':
                         task['previous_head'] = managed.get('previous_head', head)
                     task['targets'] = evidence.targets(task, history)
@@ -135,23 +237,27 @@ def candidates(state, *, sync_external=False, queued_entries=()):
                 continue
             if review_base != base:
                 continue
-        if grant or managed:
+        if not legacy and (grant or managed):
             head, base = pr['head']['sha'], pr['base']['sha']
             key = f'pr-{n}-{head}-{base}-{grant or 0}'
             if key not in state:
                 if issue_number:
                     timing['issue'] = issue_number
+                if reapproved or (managed and managed.get('rework')):
+                    timing['re_review'] = True
                 if managed:
-                    try:
-                        timing.update(evidence.handoff(managed, history, head))
-                    except failures.Blocked:
-                        continue
                     timing['source_key'] = managed_key
                     timing['issue'] = managed.get('number')
                     timing['authorized_at'] = managed.get('authorized_at') or managed_timing.get('authorized_at')
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
-                yield key, dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
+                task = dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
+                if new_review_allowed(task, state):
+                    try:
+                        task.update(reviewer_handoff(task, managed, history))
+                    except failures.Blocked:
+                        continue
+                    yield key, task
 
     if sync_external:
         external.refresh(history, issues, pulls, queued_entries)
@@ -182,8 +288,8 @@ def validate(task, state):
     if task.get('source_key') in storage.retired_coders(state):
         raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
     source = state.get(task.get('source_key'))
+    task.update(reviewer_handoff(task, source, state))
     if source:
-        task.update(evidence.handoff(source, state, task['head']))
         issue = github.api(f'repos/{context.REPO}/issues/{source["number"]}')
         if (issue['state'] != 'open' or not source.get('grant')
                 or label_authorization(source['number'], context.LABELS['coder']) != source['grant']):

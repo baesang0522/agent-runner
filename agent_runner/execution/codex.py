@@ -86,6 +86,8 @@ def execute(root, key, task, path, state, slot=None):
     folder.mkdir(parents=True)
     output, schema = folder / 'result.json', folder / 'schema.json'
     result_schema = prompts.REVIEW_SCHEMA if task['role'] == 'reviewer' else prompts.SCHEMA
+    if task.get('prior_review'):
+        result_schema = prompts.RE_REVIEW_SCHEMA
     if task.get('rework'):
         result_schema = prompts.EDIT_SCHEMA if task.get('rework_phase') == 'edit' else prompts.REWORK_SCHEMA
     storage.save(schema, result_schema)
@@ -110,6 +112,8 @@ def execute(root, key, task, path, state, slot=None):
         awake = None
         try:
             state[key]['codex_pid'] = process.pid
+            if task.get('rework'):
+                state[key]['coder_started'] = True
             if slot:
                 storage.save(slot[0] / 'process.json', {'worker_pid': os.getpid(), 'codex_pid': process.pid})
             storage.save_task(root, key, state[key])

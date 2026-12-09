@@ -62,15 +62,40 @@ def send_mail(config, message_id, subject, body, keychain_timeout=15):
             raise RuntimeError('SMTP 수신자 거절')
 
 
+def implementation_grant(record, state):
+    source = state.get(record.get('source_key'), {}) if record.get('role') == 'reviewer' else record
+    return source.get('grant')
+
+
 def notice(root, key, record):
     import hashlib
     box_path = root / 'notifications.json'
     box = json.loads(box_path.read_text()) if box_path.exists() else {}
     code = record.get('reason', 'operation')
     code = code if code in failures.REASONS else 'operation'
-    event = hashlib.sha256(f'{context.REPO}:{key}:{record.get("started_at")}:{record.get("stage")}:{code}'.encode()).hexdigest()
+    identity = f'{context.REPO}:{key}:{record.get("started_at")}:{record.get("stage")}:{code}'
+    event = hashlib.sha256(identity.encode()).hexdigest()
     if event in box:
         return
+    if code == 'rework_limit':
+        pr = record.get('pr') if record.get('role') == 'coder' else record.get('number')
+        if pr:
+            limit = record['rework_attempt'] - 1 if record.get('rework') else failures.MAX_REWORK_ATTEMPTS
+            identity = f'{context.REPO}:pr-{pr}:rework_limit:{limit}'
+            state = storage.load_state(root)
+            grant = implementation_grant(record, state)
+            legacy = box.get(hashlib.sha256(identity.encode()).hexdigest())
+            if legacy:
+                previous = next((line.removeprefix('작업: ') for line in legacy.get('body', '').splitlines()
+                                 if line.startswith('작업: ')), None)
+                # Keep legacy deliveries without a recoverable source deduplicated.
+                if previous == key or not grant or implementation_grant(state.get(previous, {}), state) in (None, grant):
+                    return
+            if grant:
+                identity += f':{grant}'
+            event = hashlib.sha256(identity.encode()).hexdigest()
+            if event in box:
+                return
     number = record.get('number')
     link = (f'https://github.com/{context.REPO}/'
             f'{"pull" if record.get("role") == "reviewer" else "issues"}/{number}') if number else ''

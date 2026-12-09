@@ -6,7 +6,8 @@ import sys
 import time
 
 from agent_runner import paths
-from agent_runner.github import external, repository, selection
+from agent_runner.execution import worker
+from agent_runner.github import external, repository
 from agent_runner.notifications import mail
 from agent_runner.projects import configuration
 from agent_runner.runtime import errors as failures, queue, state as storage, system
@@ -31,7 +32,7 @@ def scan(data, names=None):
                     project_repo = data['projects'][name]['repo'].lower()
                     queued = [entry for entry in blocked_entries if entry['project'] == name
                               and entry['repo'].lower() == project_repo and entry['key'] not in state]
-                    found[name] = list(selection.candidates(state, sync_external=True, queued_entries=queued))
+                    found[name] = worker.discover(root, state, sync_external=True, queued_entries=queued)
                     observations.update({(e['id'], e['key']): e['external'] for e in queued if 'external' in e})
                     state.pop('_service', None)
                     storage.save(root / 'state.json', state)
