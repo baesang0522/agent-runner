@@ -6,7 +6,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -255,11 +254,10 @@ class LocalAgentTests(unittest.TestCase):
     def assert_child_stops(self, parent_exits):
         child_code = ('import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); '
                       'print(os.getpid(), flush=True); time.sleep(60)')
+        # The child inherits stdout. EOF proves it stopped even if init has not reaped it yet.
         parent_code = ('import subprocess, sys, time; '
-                       f'p = subprocess.Popen([sys.executable, "-c", {child_code!r}], '
-                       'stdout=subprocess.PIPE, text=True); '
-                       'print(p.stdout.readline().strip(), flush=True); '
-                       + ('p.stdout.close()' if parent_exits else 'time.sleep(60)'))
+                       f'p = subprocess.Popen([sys.executable, "-c", {child_code!r}]); '
+                       + ('sys.exit()' if parent_exits else 'time.sleep(60)'))
         process = subprocess.Popen([sys.executable, '-c', parent_code], start_new_session=True,
                                    stdout=subprocess.PIPE, text=True)
         try:
@@ -270,16 +268,9 @@ class LocalAgentTests(unittest.TestCase):
                 process.wait(timeout=5)
             with patch.object(codex, 'STOP_GRACE_SECONDS', 0.2, create=True):
                 codex.stop_process(process)
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                result = subprocess.run(['ps', '-o', 'stat=', '-p', str(child_pid)],
-                                        text=True, capture_output=True)
-                # An orphan may briefly be a zombie until the host init process reaps it.
-                if not result.stdout.strip() or result.stdout.strip().startswith('Z'):
-                    break
-                time.sleep(0.02)
-            else:
-                self.fail('SIGTERM을 무시하는 자식이 부모 종료 후 계속 실행 중이다')
+            self.assertTrue(select.select([process.stdout], [], [], 2)[0],
+                            'SIGTERM을 무시하는 자식이 부모 종료 후 계속 실행 중이다')
+            self.assertEqual(process.stdout.read(1), '')
             self.assertIsNotNone(process.poll())
         finally:
             try:

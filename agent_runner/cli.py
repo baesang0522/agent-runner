@@ -25,6 +25,7 @@ def main():
     parser.add_argument('command', choices=['once', 'install', 'stop', 'check', 'status', 'retry',
                                           'pending', 'register', 'configure-mail', 'mail-test'])
     parser.add_argument('key', nargs='?')
+    parser.add_argument('--environment-fix', help='환경 중단 원인의 조치와 같은 격리 환경에서 확인한 결과')
     parser.add_argument('--repo')
     parser.add_argument('--path', type=Path)
     parser.add_argument('--id')
@@ -34,6 +35,8 @@ def main():
     parser.add_argument('--timeout-minutes', type=int, default=60)
     parser.add_argument('--timings', action='store_true', help='status에 실행별 단계 시간 표시')
     args = parser.parse_args()
+    if args.environment_fix is not None and args.command != 'retry':
+        parser.error('--environment-fix는 retry에서만 사용할 수 있다.')
     if args.queue_id and (args.command != 'once' or not args.project):
         parser.error('--queue-id는 프로젝트 worker의 once에서만 사용할 수 있다.')
     if args.timings and args.command != 'status':
@@ -96,7 +99,7 @@ def main():
             elif args.command == 'status':
                 print(json.dumps(storage.load_state(root), ensure_ascii=False, indent=2))
             elif args.command == 'retry':
-                worker.retry(root, args.key)
+                worker.retry(root, args.key, environment_fix=args.environment_fix)
     except BlockingIOError:
         if args.command in ('configure-mail', 'mail-test'):
             sys.exit('공통 설정을 사용 중이라 명령을 완료하지 못했어. 잠시 뒤 다시 시도해 줘.')

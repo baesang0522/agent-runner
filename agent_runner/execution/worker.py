@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from itertools import chain
 import json
 import os
+from pathlib import Path
 import time
 
 from agent_runner.execution import codex, evidence
@@ -209,11 +210,39 @@ def publish_rework(root, key, record):
                    f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
 
 
+def coder_file_state(path):
+    git_dir = Path(system.run('git', 'rev-parse', '--absolute-git-dir', cwd=path))
+    repository.check_git_operation(git_dir)
+    repository.check_visible_index(path)
+    names = repository.entries(path, 'ls-files', '--modified', '--others', '--exclude-standard')
+    return dict(head=system.run('git', 'rev-parse', 'HEAD', cwd=path), index=rework.index_hash(path),
+                files=rework.file_state(path, names, symlinks=True))
+
+
+def resume_environment(record, path):
+    previous = record.get('environment_failure')
+    if previous and previous['probe'] == 'ps_exec' and not codex.sandbox_ps_available(path):
+        raise failures.Blocked('environment', f"/bin/ps 실행이 계속 차단됐다. {previous['action']}")
+    if previous and record['role'] == 'coder' and not record.get('rework') and (
+            not record.get('environment_tree') or coder_file_state(path) != record['environment_tree']):
+        raise failures.Blocked('operation', '환경 중단 뒤 구현 파일·index·HEAD가 바뀌었다. 보존한 작업을 확인해 줘.')
+    for field in ('environment_failure', 'environment_tree', 'environment_fix'):
+        record.pop(field, None)
+
+
 def agent_result(root, key, state, path, slot, **phase):
     record = state[key]
-    result, folder = codex.execute(root, key, dict(record, **phase), path, state, slot=slot)
+    task = dict(record, **phase)
+    resume_environment(record, path)
+    result, folder = codex.execute(root, key, task, path, state, slot=slot)
     record.update(report=result['report'], report_dir=folder,
                   verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
+    code = result.get('reason')
+    failure = result.get('environment_failure')
+    if (code == 'environment' or failure is not None) and (result['outcome'], code) != ('blocked', 'environment'):
+        if record['role'] == 'reviewer':
+            record['verdict'] = 'incomplete'
+        raise failures.Blocked('operation', '환경 중단 보고와 완료 상태가 일치하지 않는다.')
     if record['role'] == 'reviewer':
         record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
         if result['outcome'] != 'done':
@@ -229,7 +258,24 @@ def agent_result(root, key, state, path, slot, **phase):
             or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
         if phase.get('rework_phase') == 'verify':
             record['failed_checks'] = result.get('checks')
-        code = result.get('reason')
+        if code == 'environment':
+            if (not isinstance(failure, dict)
+                    or not all(isinstance(failure.get(f), str) and failure[f].strip()
+                               for f in ('command', 'diagnostic', 'comparison', 'action'))
+                    or failure.get('probe') not in ('ps_exec', 'manual')):
+                raise failures.Blocked('operation', '필수 검증의 환경 거부 진단·대조 근거·복구 조치가 필요하다.')
+            if failure['probe'] == 'ps_exec' and codex.sandbox_ps_available(path):
+                raise failures.Blocked('operation', '격리 대조에서 /bin/ps 실행 거부를 확인하지 못했다.')
+            if phase.get('rework_phase') == 'edit':
+                failure = dict(failure, changes=result.get('changes'))
+            if record['role'] == 'reviewer':
+                record['coverage'] = 'incomplete'
+            if record['role'] == 'coder' and not record.get('rework'):
+                record['environment_tree'] = coder_file_state(path)
+            record['environment_failure'] = failure
+            retry_hint = ('retry에서 /bin/ps 실행 가능 여부를 다시 확인해.'
+                          if failure['probe'] == 'ps_exec' else 'retry --environment-fix에 조치와 확인 결과를 적어 줘.')
+            raise failures.Blocked(code, f"{failure['command']} — {failure['diagnostic']}\n{failure['action']}\n{retry_hint}")
         raise failures.Blocked(code if code in failures.REASONS else 'agent', result.get('report'))
     return result
 
@@ -238,6 +284,9 @@ def execute_rework(root, key, state, path, slot):
     record = state[key]
     if not record.get('transaction'):
         rework.begin(root, key, record, path)
+    elif record['transaction']['phase'] in rework.STAGED_HOOK_PHASES:
+        resume_environment(record, path)
+        rework.finish_staged(root, key, record)
     rework.check_transaction(root, key, record)
     tx = record['transaction']
     if tx['phase'] == 'edit':
@@ -584,7 +633,7 @@ def approval_request(record):
         return record.get('finished_at')
 
 
-def retry(root, key, *, decision=None, scope='', request=None):
+def retry(root, key, *, decision=None, scope='', request=None, environment_fix=None):
     common = context.MAIL_ROOT or root
     with storage.locked(queue.folder(common), wait=True), storage.locked(root):
         state = storage.load_state(root)
@@ -611,6 +660,19 @@ def retry(root, key, *, decision=None, scope='', request=None):
             if busy or (pending and not merged):
                 raise failures.Blocked('active_process', '같은 작업의 다른 단계가 이미 예약되었거나 실행 중이다.')
         updates = {'merge_commit': merged} if merged else {}
+        env_block = record.get('environment_failure') if record.get('reason') == 'environment' else None
+        if environment_fix is not None and not env_block:
+            raise ValueError('--environment-fix는 환경 중단 기록이 있는 작업에서만 사용할 수 있다.')
+        if env_block:
+            fix = (environment_fix or '').strip()
+            if env_block['probe'] == 'ps_exec':
+                if not codex.sandbox_ps_available(record['worktree']):
+                    raise failures.Blocked('environment', f"/bin/ps 실행이 계속 차단됐다. {env_block['action']}")
+                fix = fix or '격리 대조에서 /bin/ps 프로세스 시작 성공'
+            elif not fix:
+                raise failures.Blocked('environment', f"{env_block['action']} 조치 후 --environment-fix에 "
+                                       "같은 격리에서 확인한 결과를 적어 줘.")
+            updates['environment_fix'] = fix
         if decision is not None:
             if not request or approval_request(record) != request:
                 raise ValueError('승인 요청이 바뀌었어. 최신 작업 상세를 확인해 줘.')
@@ -629,15 +691,16 @@ def retry(root, key, *, decision=None, scope='', request=None):
             check_handoff(root, followup, state)
             updates = followup
         elif record.get('transaction'):
-            if record.get('checkpoint'):
-                count = record.get('base_recoveries', 0)
-                if count >= selection.MAX_BASE_RECOVERIES:
-                    raise failures.Blocked('base_limit')
-                updates = dict(base_recoveries=count + 1)
-            elif not unstarted_rework(record):
-                if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
-                    raise failures.Blocked('rework_limit')
-                updates = dict(rework_attempt=record['rework_attempt'] + 1)
+            if not env_block:
+                if record.get('checkpoint'):
+                    count = record.get('base_recoveries', 0)
+                    if count >= selection.MAX_BASE_RECOVERIES:
+                        raise failures.Blocked('base_limit')
+                    updates['base_recoveries'] = count + 1
+                elif record['transaction']['phase'] in rework.STAGED_HOOK_PHASES or not unstarted_rework(record):
+                    if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
+                        raise failures.Blocked('rework_limit')
+                    updates['rework_attempt'] = record['rework_attempt'] + 1
             rework.check_transaction(root, key, record)
             selection.rework_pr(record, refresh_base=True)
         elif record.get('checkpoint'):
