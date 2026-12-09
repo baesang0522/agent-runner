@@ -103,7 +103,7 @@ CI·권한·병합 검사 자체의 완화는 `approval_required`로 표시하�
 
 충돌이나 리뷰 지적이 있으면 Coder는 같은 Worktree에서 파일만 수정한다. 재작업 세션과 격리된 Git 훅은 이미 쓰기가 허용된 OS 임시 영역에 별도 Python 환경·uv 캐시·Ruff 캐시를 만들고 정상 종료 시 정리한다. 양쪽 변경을 검토한 근거와 수정 경로·최종 SHA-256을 보고하고 삭제한 파일도 명시한다. 실행기는 브랜치·HEAD·병합 식별 정보·index를 다시 확인하고 보고와 일치하는 경로만 stage한다. 충돌 index의 각 버전을 직접 확인해 바이너리·삭제/수정 충돌처럼 텍스트 병합으로 확인하기 어려운 경우는 파일을 보존하고 중단한다. 미해결 index와 잔여 충돌 마커, 커밋의 부모와 트리를 검사한다. 해결 내용의 의미는 Coder와 후속 독립 Reviewer가 검토한다.
 
-Git 메타데이터와 실행 기록은 샌드박스의 공유 임시 디렉터리 밖에 둔다. 병합·stage·commit에서 Git이 부르는 파일 훅은 `codex sandbox`의 `:workspace` 권한 프로필로 실행한다. 격리 실행이 실패하거나 훅이 Git 메타데이터에 직접 써야 하면 작업을 중단한다. 외부 merge·diff 드라이버, clean/smudge 필터, 설정 파일 include, 설정 기반 훅, 서명이 필수인 저장소, 서브모듈·숨겨진 index 항목은 자동 재작업이 지원하지 않는다.
+Git 메타데이터와 실행 기록은 샌드박스의 공유 임시 디렉터리 밖에 둔다. 병합·stage·commit에서 Git이 부르는 파일 훅은 `codex sandbox`의 `:workspace` 권한 프로필로 실행한다. `prepare-commit-msg`와 `commit-msg`에는 수정 가능한 메시지 사본을 전달하고 훅이 성공한 경우에만 결과를 반영한다. 격리 실행이 실패하거나 그 밖의 Git 메타데이터를 직접 써야 하면 작업을 중단한다. 외부 merge·diff 드라이버, clean/smudge 필터, 설정 파일 include, 설정 기반 훅, 서명이 필수인 저장소, 서브모듈·숨겨진 index 항목은 자동 재작업이 지원하지 않는다.
 
 별도 Coder 세션이 완성된 커밋에서 프로젝트 필수 테스트와 pre-push 훅을 포함한 `git push --dry-run`을 실행한다. 실행기는 두 검증의 성공 여부, 보고 SHA, 깨끗한 Worktree, 시작 head·base와의 관계, 커밋 객체와 실행별 reflog를 확인한 뒤 `checkpoint`를 저장한다. 열린 Issue·승인·PR·원격 head·실제 base를 다시 조회하고 검증한 SHA를 기존 브랜치로 일반 push한다. 호스트의 fetch와 push에서는 로컬 훅을 비활성화한다.
 

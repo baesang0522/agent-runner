@@ -589,6 +589,26 @@ class ReworkTests(unittest.TestCase):
     def test_review_hook_failure_after_clean_merge_preserves_files_without_pushing(self):
         self.check_clean_merge_and_review_hooks(reject=True)
 
+    def test_message_hook_cannot_replace_message_with_a_symlink(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        hook = self.repo / '.git/hooks/commit-msg'
+        hook.write_text('#!/bin/sh\nset -eu\nrm "$1"\nln -s "$PWD/shared.txt" "$1"\n')
+        hook.chmod(0o755)
+        sandbox = self.root / 'sandbox-cli'
+        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        sandbox.chmod(0o755)
+
+        with self.local_transport(), patch.object(rework.shutil, 'which', return_value=str(sandbox)):
+            self.run_worker(lambda *a, **kw: self.fail('message hook failure must stop before verification'))
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+        self.assertIn('commit-msg', record['error'])
+        self.assertNotIn('checkpoint', record)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+        self.assertEqual(self.pr['head']['sha'], task['head'])
+
     def test_failed_native_post_commit_hook_keeps_local_commit_without_checkpoint(self):
         self.make_repo()
         hook = self.repo / '.git/hooks/post-commit'
@@ -1008,11 +1028,19 @@ class ReworkTests(unittest.TestCase):
                               f'printf x >> "{pre_commit_runs}"\n')
         pre_commit.chmod(0o755)
         pre_merge = pre_commit.with_name('pre-merge-commit')
-        pre_merge.write_text(f'#!/bin/sh\nexec "{pre_commit}"\n')
+        index = self.git('rev-parse', '--path-format=absolute', '--git-path', 'index', cwd=self.path)
+        pre_merge.write_text(f'#!/bin/sh\nset -eu\n[ "$GIT_EDITOR" = : ]\n[ "$GIT_INDEX_FILE" = "{index}" ]\n'
+                             f'exec "{pre_commit}"\n')
         pre_merge.chmod(0o755)
         prepare_message = pre_commit.with_name('prepare-commit-msg')
-        prepare_message.write_text('#!/bin/sh\n[ "$2" = merge ]\n')
+        prepare_message.write_text('#!/bin/sh\nset -eu\n[ "$2" = merge ]\n'
+                                   '[ "$1" != "$(git rev-parse --path-format=absolute --git-path COMMIT_EDITMSG)" ]\n'
+                                   'printf "\\nprepare hook added this\\n" >> "$1"\n')
         prepare_message.chmod(0o755)
+        commit_message = pre_commit.with_name('commit-msg')
+        commit_message.write_text('#!/bin/sh\nset -eu\ngrep -qx "prepare hook added this" "$1"\n'
+                                  'printf "\\ncommit hook added this\\n" >> "$1"\n')
+        commit_message.chmod(0o755)
         for name in ('pre-push', 'reference-transaction'):
             marker = self.root / (name + '-runs')
             hook = self.repo / '.git/hooks' / name
@@ -1046,6 +1074,8 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(execute, self.queue_id)
         self.assertEqual(self.state[key]['status'], 'done', self.state[key])
         self.assertEqual(pre_commit_runs.read_text(), 'x')
+        message = self.git('log', '-1', '--format=%B', cwd=self.path)
+        self.assertEqual(message.splitlines()[-3:], ['prepare hook added this', '', 'commit hook added this'])
         self.assertFalse(fetch_hook.exists())
         self.assertEqual({name: marker.read_text() for name, marker in hook_runs.items()}, expected)
         branch = self.pr['head']['ref']

@@ -25,17 +25,32 @@ def sandboxed_hooks(root, path, task):
         failed = proxy / 'failed'
         executable = shutil.which('codex')
         sandbox = str(Path(executable).resolve()) if executable else '/usr/bin/false'
+        sandbox_args = [sandbox, 'sandbox', '-C', str(path),
+                        '--permission-profile', ':workspace', '--include-managed-config',
+                        '--', '/usr/bin/env', '-u', 'GIT_CONFIG_PARAMETERS', '-u', 'GIT_LITERAL_PATHSPECS']
         for name in ('post-index-change', 'reference-transaction', 'pre-merge-commit', 'pre-commit',
                      'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-merge'):
-            hook = directory / name
+            hook = shlex.quote(str(directory / name))
+            command = f'{shlex.join(sandbox_args)} {hook} "$@"'
+            if name in ('prepare-commit-msg', 'commit-msg'):
+                # The sandbox cannot write Git’s message file; relay only successful edits.
+                message_hook = shlex.quote("""hook=$1
+shift 2
+scratch=$(/usr/bin/mktemp -d)
+trap '/bin/rm -rf "$scratch"' EXIT
+message=$scratch/COMMIT_EDITMSG
+/bin/cat > "$message"
+"$hook" "$message" "$@" >&2
+[ -f "$message" ] && [ ! -L "$message" ] || exit 1
+/bin/cat "$message"
+""")
+                relay = shlex.quote(str(proxy / 'message'))
+                command = (f'{shlex.join(sandbox_args)} /bin/sh -ec {message_hook} sh {hook} "$@" < "$1" > {relay}'
+                           f' && /bin/cat {relay} > "$1"')
             # A merge can introduce a new version of a tracked hook.
-            command = shlex.join([sandbox, 'sandbox', '-C', str(path),
-                                  '--permission-profile', ':workspace', '--include-managed-config',
-                                  '--', '/usr/bin/env', '-u', 'GIT_CONFIG_PARAMETERS',
-                                  '-u', 'GIT_LITERAL_PATHSPECS', str(hook)])
             script = proxy / name
-            script.write_text(f'#!/bin/sh\n[ -x {shlex.quote(str(hook))} ] || exit 0\n'
-                              f'{command} "$@" || {{ echo {name} > {shlex.quote(str(failed))}; exit 1; }}\n')
+            script.write_text(f'#!/bin/sh\n[ -x {hook} ] || exit 0\n'
+                              f'{command} || {{ echo {name} > {shlex.quote(str(failed))}; exit 1; }}\n')
             script.chmod(0o700)
         try:
             yield proxy, env
@@ -159,7 +174,8 @@ def begin(root, key, task, path):
         with sandboxed_hooks(root, path, task) as (hooks, env):
             env['GIT_REFLOG_ACTION'] = tx['run_id']
             tree = git(path, 'write-tree').stdout.strip()
-            git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=env)
+            merge_env = dict(env, GIT_INDEX_FILE=str(git_dir / 'index'), GIT_EDITOR=':')
+            git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=merge_env)
             # Native clean merges leave pre-commit delegation to pre-merge-commit.
             (hooks / 'pre-commit').unlink()
             git(path, 'commit', '--no-gpg-sign', '--no-edit', hooks=hooks, env=env)
