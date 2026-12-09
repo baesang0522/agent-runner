@@ -9,10 +9,13 @@ import shutil
 import subprocess
 import tempfile
 
-from agent_runner.execution.codex import rework_environment
+from agent_runner.execution import codex
 from agent_runner.github import repository, selection
 from agent_runner.github.repository import entries, local_git as git
 from agent_runner.runtime import errors as failures, state as storage
+
+
+STAGED_HOOK_PHASES = ('merge_hooks', 'commit_hooks')
 
 
 @contextmanager
@@ -20,7 +23,7 @@ def sandboxed_hooks(root, path, task):
     # Ask Git for the effective project hook directory before overriding it for host writes.
     directory = Path(subprocess.check_output(
         ['git', 'rev-parse', '--path-format=absolute', '--git-path', 'hooks'], cwd=path, text=True).strip())
-    with rework_environment(root, task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
+    with codex.rework_environment(root, task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
         proxy = Path(tmp)
         failed = proxy / 'failed'
         executable = shutil.which('codex')
@@ -28,6 +31,8 @@ def sandboxed_hooks(root, path, task):
         sandbox_args = [sandbox, 'sandbox', '-C', str(path),
                         '--permission-profile', ':workspace', '--include-managed-config',
                         '--', '/usr/bin/env', '-u', 'GIT_CONFIG_PARAMETERS', '-u', 'GIT_LITERAL_PATHSPECS']
+        output = shlex.quote(str(proxy / 'output'))
+        diagnostic = shlex.quote(str(proxy / 'diagnostic'))
         for name in ('post-index-change', 'reference-transaction', 'pre-merge-commit', 'pre-commit',
                      'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-merge'):
             hook = shlex.quote(str(directory / name))
@@ -50,13 +55,55 @@ message=$scratch/COMMIT_EDITMSG
             # A merge can introduce a new version of a tracked hook.
             script = proxy / name
             script.write_text(f'#!/bin/sh\n[ -x {hook} ] || exit 0\n'
-                              f'{command} || {{ echo {name} > {shlex.quote(str(failed))}; exit 1; }}\n')
+                              f'{{ {command}; }} > {output} 2>&1 || {{\n'
+                              f'  if [ ! -f {shlex.quote(str(failed))} ]; then\n'
+                              f'    echo {name} > {shlex.quote(str(failed))}\n    /bin/mv {output} {diagnostic}\n'
+                              f'  fi\n  exit 1\n}}\n')
             script.chmod(0o700)
         try:
             yield proxy, env
         finally:
             if failed.exists():
-                raise failures.Blocked('tests', f'격리된 Git 훅 실패: {failed.read_text().strip()}')
+                raise hook_failure(root, path, task, failed.read_text().strip(), proxy / 'diagnostic')
+
+
+def hook_failure(root, path, task, name, output):
+    reports = root / 'reports'
+    reports.mkdir(exist_ok=True)
+    folder = Path(tempfile.mkdtemp(prefix='git-hook-', dir=reports))
+    log = output.replace(folder / f'{name}.log')
+    # Match an exec diagnostic, then reproduce it independently of the project.
+    error = rb'(?:operation not permitted|permission denied)'
+    denial = re.compile(rb"(?:PermissionError: \[Errno (?:1|13)\] " + error + rb": '/bin/ps'|"
+                        rb"(?:(?:/[^:\n]*|sh|bash): (?:(?:line )?\d+: )?)?/bin/ps: " + error +
+                        rb"|(?:/[^:\n]*|zsh):\d+: " + error + rb": /bin/ps)", re.I)
+    with log.open('rb') as stream:
+        denied = next((line.decode(errors='replace').rstrip() for line in stream if denial.fullmatch(line.rstrip())), '')
+        stream.seek(max(0, log.stat().st_size - 8192))
+        diagnostic = stream.read().decode(errors='replace').strip()
+    detail = f'격리된 Git 훅 실패: {name}\n{diagnostic}\n전체 출력: {log}'
+    action = ('Worktree를 보존했어. git status와 HEAD·index·MERGE_HEAD를 실행 기록과 대조해 줘. '
+              '일치 여부를 확인할 수 없는 Git 작업은 수동 복구가 필요해.')
+    if denied:
+        try:
+            available = codex.sandbox_ps_available(path)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            return failures.Blocked('operation', f'{detail}\n{exc}\n{action}')
+        if not available:
+            tx = task['transaction']
+            try:
+                check_transaction(root, tx['key'], task)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                action = f'{tx["phase"]} 단계에서 상태 확인 실패: {exc}\n{action}'
+            else:
+                action = '같은 격리에서 /bin/ps 실행을 복구한 뒤 retry로 훅 검증을 재개해 줘.'
+            if denied not in diagnostic:
+                detail += f'\n{denied}'
+            task['environment_failure'] = dict(
+                command=f'Git {name} (/bin/ps)', probe='ps_exec', diagnostic=denied,
+                comparison='프로젝트 없는 격리 대조에서도 /bin/ps 실행 거부', action=action)
+            return failures.Blocked('environment', f'{detail}\n{action}')
+    return failures.Blocked('tests', f'{detail}\n{action}')
 
 
 def working_paths(path):
@@ -72,11 +119,13 @@ def working_paths(path):
     return changed
 
 
-def file_hash(path, name):
+def file_hash(path, name, *, symlinks=False):
     file = path / name
     if (not name or Path(name).is_absolute() or '..' in Path(name).parts or '.git' in Path(name).parts
-            or file.parent.resolve() != file.parent or file.is_symlink()):
+            or file.parent.resolve() != file.parent or (file.is_symlink() and not symlinks)):
         raise failures.Blocked('operation', f'안전하게 확인할 수 없는 경로: {name!r}')
+    if file.is_symlink():
+        return 'symlink:' + hashlib.sha256(os.fsencode(os.readlink(file))).hexdigest()
     if not file.exists():
         return 'deleted'
     if not file.is_file():
@@ -84,8 +133,10 @@ def file_hash(path, name):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 
 
-def file_state(path, names):
-    return {n: [file_hash(path, n), os.access(path / n, os.X_OK)] for n in names}
+def file_state(path, names, *, symlinks=False):
+    return {n: [file_hash(path, n, symlinks=symlinks), os.access(path / n, os.X_OK, follow_symlinks=False)]
+            for n in names}
+
 
 
 def index_hash(path):
@@ -104,7 +155,7 @@ def check_transaction(root, key, task, *, files=True):
         raise failures.Blocked('sha', '저장한 병합 작업의 식별 정보가 다르다.')
     if tx['phase'] == 'verify':
         return repository.check_rework_tree(root, task, tx['commit'])
-    if tx['phase'] != 'edit':
+    if tx['phase'] != 'edit' and tx['phase'] not in STAGED_HOOK_PHASES:
         raise failures.Blocked('operation', 'Git 변경 경계에서 중단됐다. Worktree와 기록을 수동 확인해야 한다.')
     path, git_dir = repository.rework_location(root, task, tx.get('edit_head', tx['start']),
                                               merging=tx['merging'])
@@ -166,25 +217,7 @@ def begin(root, key, task, path):
         meta, name = entry.split('\t', 1)
         mode, blob, stage = meta.split()
         stages.setdefault(name, []).append((mode, blob, stage))
-    if merging and not stages:
-        if working_paths(path):
-            raise failures.Blocked('operation', '병합 결과에 출처 불명 파일이 있다.')
-        selection.rework_pr(task, refresh_base=True)
-        existing = repository.existing_commits(path)
-        with sandboxed_hooks(root, path, task) as (hooks, env):
-            env['GIT_REFLOG_ACTION'] = tx['run_id']
-            tree = git(path, 'write-tree').stdout.strip()
-            merge_env = dict(env, GIT_INDEX_FILE=str(git_dir / 'index'), GIT_EDITOR=':')
-            git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=merge_env)
-            # Native clean merges leave pre-commit delegation to pre-merge-commit.
-            (hooks / 'pre-commit').unlink()
-            git(path, 'commit', '--no-gpg-sign', '--no-edit', hooks=hooks, env=env)
-            git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
-            edit_head = check_commit(path, tree, [edit_head, tx['base']], existing)
-        repository.check_rework_tree(root, task, edit_head)
-        tx['clean_merge'] = edit_head
-        merging = False
-    tx.update(conflicts=sorted(stages), merging=merging)
+    tx.update(conflicts=sorted(stages), merging=merging, edit_head=edit_head)
     marker_sizes = {}
     for name, blobs in stages.items():
         attributes = git(path, 'check-attr', '-z', 'merge', 'conflict-marker-size', '--', name).stdout.split(b'\0')
@@ -201,20 +234,38 @@ def begin(root, key, task, path):
             raise failures.Blocked('requirements', f'텍스트 내용 병합으로 확인할 수 없는 충돌: {name!r}')
     if working_paths(path) != stages.keys():
         raise failures.Blocked('operation', '병합 결과에 출처 불명 파일이 있다.')
-    tx.update(phase='edit', edit_head=edit_head, index=index_hash(path), files=file_state(path, stages),
-              marker_sizes=marker_sizes)
+    clean_merge = merging and not stages
+    tx.update(phase='merge_hooks' if clean_merge else 'edit', index=index_hash(path),
+              files=file_state(path, stages), marker_sizes=marker_sizes)
     task['transaction'] = tx
     storage.save_task(root, key, task)
+    if clean_merge:
+        finish_staged(root, key, task)
+
+
+def checked_manifest(path, names, conflicts, changes):
+    if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
+                                            for c in changes):
+        raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
+    manifest = {c['path']: c.get('sha256') for c in changes}
+    if (len(manifest) != len(changes) or names != manifest.keys() or not set(conflicts) <= names
+            or any(file_hash(path, n) != manifest[n] for n in names)):
+        raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
+    return manifest
 
 
 def remember_progress(root, key, task):
-    """실패한 세션에서는 기존 충돌 파일 안에서 진행한 수정만 재개할 수 있다."""
+    """충돌 파일과 환경 중단 시 Coder가 내용까지 보고한 변경만 재개한다."""
     path = check_transaction(root, key, task, files=False)
     tx = task['transaction']
     names = working_paths(path)
-    if names == set(tx['conflicts']):
-        tx['files'] = file_state(path, names)
-        storage.save_task(root, key, task)
+    if names != set(tx['conflicts']):
+        changes = task.get('environment_failure', {}).get('changes')
+        if changes is None:
+            return
+        checked_manifest(path, names, tx['conflicts'], changes)
+    tx['files'] = file_state(path, names)
+    storage.save_task(root, key, task)
 
 
 def check_commit(path, tree, parents, existing):
@@ -232,13 +283,7 @@ def commit(root, key, task, changes):
     path = check_transaction(root, key, task, files=False)
     edit_head = tx.get('edit_head', tx['start'])
     names = working_paths(path)
-    if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
-                                            for c in changes):
-        raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
-    manifest = {c['path']: c.get('sha256') for c in changes}
-    if (len(manifest) != len(changes) or names != manifest.keys() or not set(tx['conflicts']) <= names
-            or any(file_hash(path, n) != manifest[n] for n in names)):
-        raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
+    manifest = checked_manifest(path, names, tx['conflicts'], changes)
     for name in tx['conflicts']:
         if manifest[name] != 'deleted':
             data = (path / name).read_bytes()
@@ -250,24 +295,49 @@ def commit(root, key, task, changes):
     tx.update(files=file_state(path, names), edit_changes=changes)
     storage.save_task(root, key, task)
     selection.rework_pr(task, refresh_base=True)
-    existing = repository.existing_commits(path)
     check_transaction(root, key, task, files=False)
     tx.update(phase='committing', changes=manifest)
     storage.save_task(root, key, task)
     with sandboxed_hooks(root, path, task) as (hooks, env):
-        env['GIT_REFLOG_ACTION'] = tx['run_id']
         if names:
             git(path, 'add', '-A', '--', *sorted(names), hooks=hooks, env=env)
         if (working_paths(path) or git(path, 'ls-files', '-u').stdout
                 or any(file_hash(path, n) != manifest[n] for n in names)):
             raise failures.Blocked('operation', 'stage 뒤 미반영 변경이나 미해결 index가 있다.')
-        head = edit_head
-        if tx['merging'] or names:
-            tree = git(path, 'write-tree').stdout.strip()
-            message = ['--no-edit'] if tx['merging'] else ['-m', f"fix: PR #{task['pr']} 재작업 반영"]
-            git(path, 'commit', '--no-gpg-sign', *message, hooks=hooks, env=env)
-            parents = [edit_head, *([tx['base']] if tx['merging'] else [])]
-            head = check_commit(path, tree, parents, existing)
+    if not tx['merging'] and not names:
+        repository.check_rework_tree(root, task, edit_head)
+        tx.update(phase='verify', commit=edit_head)
+        storage.save_task(root, key, task)
+        return
+    tx.update(phase='commit_hooks', index=index_hash(path), files={})
+    storage.save_task(root, key, task)
+    finish_staged(root, key, task)
+
+
+def finish_staged(root, key, task):
+    tx = task['transaction']
+    path = check_transaction(root, key, task)
+    selection.rework_pr(task, refresh_base=True)
+    clean_merge = tx['phase'] == 'merge_hooks'
+    existing = repository.existing_commits(path)
+    tree = git(path, 'write-tree').stdout.strip()
+    parents = [tx.get('edit_head', tx['start']), *([tx['base']] if tx['merging'] else [])]
+    with sandboxed_hooks(root, path, task) as (hooks, env):
+        env['GIT_REFLOG_ACTION'] = tx['run_id']
+        if clean_merge:
+            index = git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'index').stdout
+            merge_env = dict(env, GIT_INDEX_FILE=os.fsdecode(index).strip(), GIT_EDITOR=':')
+            git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=merge_env)
+            # Native clean merges leave pre-commit delegation to pre-merge-commit.
+            (hooks / 'pre-commit').unlink()
+        message = ['--no-edit'] if tx['merging'] else ['-m', f"fix: PR #{task['pr']} 재작업 반영"]
+        git(path, 'commit', '--no-gpg-sign', *message, hooks=hooks, env=env)
+        if clean_merge:
+            git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
+        head = check_commit(path, tree, parents, existing)
     repository.check_rework_tree(root, task, head)
-    tx.update(phase='verify', commit=head)
+    if clean_merge:
+        tx.update(phase='edit', clean_merge=head, edit_head=head, merging=False, index=index_hash(path))
+    else:
+        tx.update(phase='verify', commit=head)
     storage.save_task(root, key, task)

@@ -91,19 +91,28 @@ def rework_location(root, task, expected, *, merging=False):
     if system.run('git', 'rev-parse', 'HEAD', cwd=path) != expected:
         raise failures.Blocked('sha', '로컬 HEAD가 실행 기록과 다르다.')
     git_dir = Path(system.run('git', 'rev-parse', '--absolute-git-dir', cwd=path))
-    other_ops = ('MERGE_AUTOSTASH', 'BISECT_START', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
-                 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock')
     if (git_dir.parent != root.resolve() / 'repository' / '.git' / 'worktrees'
             or git_dir.resolve() != git_dir
-            or (git_dir / (git_dir / 'gitdir').read_text().strip()).resolve() != path.resolve() / '.git'
-            or (git_dir / 'MERGE_HEAD').exists() != merging
-            or any((git_dir / name).exists() for name in other_ops)):
+            or (git_dir / (git_dir / 'gitdir').read_text().strip()).resolve() != path.resolve() / '.git'):
         raise failures.Blocked('operation', 'Worktree에 끝나지 않은 Git 작업이 있다.')
+    check_git_operation(git_dir, merging=merging)
     guard_config(path)
+    check_visible_index(path)
+    return path, git_dir
+
+
+def check_git_operation(git_dir, *, merging=False):
+    other_ops = ('MERGE_AUTOSTASH', 'BISECT_START', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
+                 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock')
+    if (git_dir / 'MERGE_HEAD').exists() != merging or any((git_dir / name).exists() for name in other_ops):
+        raise failures.Blocked('operation', 'Worktree에 끝나지 않은 Git 작업이 있다.')
+
+
+def check_visible_index(path):
     listed = entries(path, 'ls-files', '-v', '--stage')
     if any(row[0] == 'S' or row[0].islower() or row[2:8] == '160000' for row in listed):
-        raise failures.Blocked('operation', '숨겨진 index 변경 또는 서브모듈은 수동 확인이 필요하다.')
-    return path, git_dir
+        raise failures.Blocked('operation', '숨겨진 index 플래그·서브모듈이 있다. git ls-files -v --stage로 확인하고 '
+                              '변경을 보존한 뒤 숨김 플래그를 해제하거나 서브모듈을 수동 검증해 줘.')
 
 
 def check_rework_tree(root, task, expected):

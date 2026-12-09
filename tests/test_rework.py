@@ -823,8 +823,8 @@ class ReworkTests(unittest.TestCase):
 
     def verified(self, path, task):
         head = self.git('rev-parse', 'HEAD', cwd=path)
-        return dict(outcome='done', report='verified local commit and pre-push', tests_passed=True, pre_push_passed=True,
-                    tested_head=head, checks=self.passed(task, head)), 'mock-logs'
+        return dict(outcome='done', report='verified local commit and dry-run', tests_passed=True,
+                    push_dry_run_passed=True, tested_head=head, checks=self.passed(task, head)), 'mock-logs'
 
     def test_included_base_skips_merge_and_unstarted_retry_uses_refreshed_base(self):
         self.make_repo()
@@ -1101,7 +1101,12 @@ class ReworkTests(unittest.TestCase):
         self.make_repo()
         hooks = self.repo / '.git/hooks'
         hook = hooks / 'pre-commit'
-        hook.write_text('#!/bin/sh\ntouch hooked\nsleep 1\ntouch too-late\n')
+        # The descendant itself attempts the late write, even after the hook receives SIGTERM.
+        child = ('import signal, time; from pathlib import Path; '
+                 'signal.signal(signal.SIGTERM, signal.SIG_IGN); Path("hooked").touch(); '
+                 'time.sleep(1); Path("too-late").touch()')
+        hook.write_text('#!/usr/bin/env python3\nimport subprocess, sys\n'
+                        f'subprocess.run([sys.executable, "-c", {child!r}], check=True)\n')
         hook.chmod(0o755)
         with patch.object(repository, 'LOCAL_GIT_TIMEOUT', 0.5), patch.object(codex, 'STOP_GRACE_SECONDS', 0.2), \
                 self.assertRaises(subprocess.TimeoutExpired):
@@ -1143,14 +1148,30 @@ class ReworkTests(unittest.TestCase):
                     self.assertNotIn('conflicts', task['transaction'])
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
 
-    def test_missing_final_hook_evidence_preserves_committed_head_for_retry(self):
+    def test_missing_or_failed_dry_run_blocks_push_until_verified(self):
         self.make_repo()
         key, task = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
         def incomplete(root, key, task, path, state, slot=None):
             result, folder = self.verified(path, task)
-            del result['pre_push_passed']
+            del result['push_dry_run_passed']
             return result, folder
+
+        hook = self.repo / '.git/hooks/pre-push'
+        branch = self.pr['head']['ref']
+
+        def verify_dry_run(root, key, task, path, state, slot=None):
+            result, folder = self.verified(path, task)
+            dry_run = self.git('push', '--dry-run', '--no-follow-tags', str(self.remote),
+                               f"{result['tested_head']}:refs/heads/{branch}", cwd=path, check=False)
+            if hook.exists():
+                self.assertIn('fixture pre-push rejected', dry_run.stderr)
+                self.assertNotEqual(dry_run.returncode, 0)
+            else:
+                self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
+            result['push_dry_run_passed'] = dry_run.returncode == 0
+            return result, folder
+
         with self.local_transport():
             self.run_worker(incomplete)
             record = self.state[key]
@@ -1159,9 +1180,22 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(self.pr['head']['sha'], task['head'])
             commit = self.git('rev-parse', 'HEAD', cwd=self.path)
             self.assertEqual(record['transaction']['commit'], commit)
+            hook.write_text("#!/bin/sh\necho 'fixture pre-push rejected' >&2\nexit 1\n")
+            hook.chmod(0o755)
             with self.mocked_github():
                 worker.retry(self.root, key)
-            self.run_worker(lambda *args, **kw: self.verified(args[3], args[2]))
+            self.run_worker(verify_dry_run)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+            self.assertNotIn('checkpoint', record)
+            self.assertEqual(record['transaction']['commit'], commit)
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+
+            hook.unlink()
+            with self.mocked_github():
+                worker.retry(self.root, key)
+            self.run_worker(verify_dry_run)
+        self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.pr['head']['sha'], commit)
 
     def run_worker(self, execute, queue_id=None):
@@ -1573,6 +1607,62 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.pushes, 1)
 
+    def legacy_finding_checkpoint(self, *, published):
+        self.make_repo()
+        self.add_feedback()
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        self.lose_response = published
+        self.fail_push = not published
+
+        def execute(root, key, task, path, state, slot=None):
+            if task['rework_phase'] == 'edit':
+                (path / 'coder.txt').write_text('review fix\n')
+                return self.edit_result('coder.txt')
+            return self.verified(path, task)
+
+        with self.local_transport():
+            self.run_worker(execute)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'blocked')
+        self.assertEqual(record['checkpoint']['head'], record['push_head'])
+        self.assertEqual(self.pr['head']['sha'], record['push_head'] if published else record['head'])
+        self.assertIn('finding-1', record['targets'])
+        for row in record['checks']:
+            del row['root_cause'], row['related_paths']
+        storage.save(self.root / 'state.json', self.state)
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        self.fail_push = False
+        return key, record['checks']
+
+    def test_legacy_finding_retry_after_lost_response_hands_off_original_checks(self):
+        key, checks = self.legacy_finding_checkpoint(published=True)
+        with self.local_transport():
+            self.run_worker(lambda *a, **kw: self.fail('Coder ran twice'))
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
+        self.assertEqual(self.pushes, 1)
+        (_, review), = self.candidate()
+        self.assertEqual(review['role'], 'reviewer')
+        self.assertEqual(review['rework_evidence']['checks'], checks)
+
+    def test_legacy_finding_retry_before_publication_requires_analysis(self):
+        key, checks = self.legacy_finding_checkpoint(published=False)
+
+        def verify(root, key, task, path, state, slot=None):
+            self.assertEqual(task['rework_phase'], 'verify')
+            result, folder = self.verified(path, task)
+            result['checks'] = checks
+            return result, folder
+
+        with self.local_transport():
+            self.run_worker(verify)
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+        self.assertIn('finding-1 누락 root_cause, related_paths', record['error'])
+        self.assertEqual(self.pr['head']['sha'], record['head'])
+        self.assertEqual(getattr(self, 'pushes', 0), 0)
+
     def check_lost_feedback_push_response_and_base_drift(self, *, new_feedback=False):
         self.make_repo()
         review_key = self.add_feedback()
@@ -1722,7 +1812,7 @@ class ReworkTests(unittest.TestCase):
         def execute(root, key, task, path, state, slot=None):
             self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
             self.git('update-ref', 'HEAD', existing, cwd=path)
-            return dict(outcome='done', report='reported verified', tests_passed=True, pre_push_passed=True,
+            return dict(outcome='done', report='reported verified', tests_passed=True, push_dry_run_passed=True,
                         tested_head=existing), 'logs'
 
         with self.local_transport():
@@ -1956,6 +2046,354 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual((self.pushes, self.pr['head']['sha']), (1, local))
         self.assertEqual(len(self.candidate()), 1)
+
+    def hook_fixture(self, name, body):
+        hook = self.repo / '.git/hooks' / name
+        hook.write_text('#!/bin/sh\n' + body)
+        hook.chmod(0o755)
+        sandbox = self.root / 'sandbox-cli'
+        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        sandbox.chmod(0o755)
+        return patch.object(rework.shutil, 'which', return_value=str(sandbox))
+
+    def test_denied_merge_hook_retries_hook_before_final_verification(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
+        storage.save(self.root / 'state.json', self.state)
+        log = self.root / 'checks'
+        hook = (f'echo hook >> "{log}"\n[ -f "{self.root}/fixed" ] && exit 0\n'
+                'echo "/bin/ps: Operation not permitted" >&2\nexit 126\n')
+
+        def verify(*args, **kwargs):
+            self.assertEqual(log.read_text().splitlines(), ['hook', 'hook'])
+            self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), task['head'])
+            return self.merge_and_test(*args, **kwargs)
+
+        with self.local_transport(), self.mocked_github(), self.hook_fixture('pre-merge-commit', hook), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(verify)
+            record = self.state[key]
+            self.assertEqual(record['reason'], 'environment', record.get('error'))
+            for message in ('pre-merge-commit', '/bin/ps', 'Operation not permitted'):
+                self.assertIn(message, record['error'])
+            with self.assertRaises(failures.Blocked):
+                worker.retry(self.root, key)
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            control.return_value = True
+            drift = self.path / 'coder.txt'
+            original = drift.read_bytes()
+            drift.write_text('changed after denial')
+            with self.assertRaises(failures.Blocked):
+                worker.retry(self.root, key)
+            drift.write_bytes(original)
+            (self.root / 'fixed').touch()
+            worker.retry(self.root, key)
+            self.run_worker(verify)
+        self.assertEqual((self.state[key]['status'], self.state[key]['rework_attempt']),
+                         ('done', selection.MAX_REWORK_ATTEMPTS), self.state[key].get('error'))
+        self.assertEqual(self.pushes, 1)
+
+    def test_hook_assertion_keeps_diagnostic_without_environment_retry(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
+        storage.save(self.root / 'state.json', self.state)
+        body = 'echo "AssertionError: expected /bin/ps to be denied" >&2\nexit 1\n'
+        with self.local_transport(), self.hook_fixture('pre-merge-commit', body), \
+                patch.object(codex, 'sandbox_ps_available') as control:
+            self.run_worker(lambda *a, **kw: self.fail('hook failed'))
+        self.assertEqual(self.state[key]['reason'], 'tests')
+        self.assertIn('AssertionError', self.state[key]['error'])
+        with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
+            worker.retry(self.root, key)
+        self.assertEqual(error.exception.code, 'rework_limit')
+        control.assert_not_called()
+        self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_confirmed_denial_after_commit_requires_manual_recovery(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        body = 'echo "/project/check.zsh:2: operation not permitted: /bin/ps" >&2\nexit 126\n'
+        with self.local_transport(), self.mocked_github(), self.hook_fixture('post-commit', body), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(lambda *a, **kw: self.fail('post-commit failed'))
+            record = self.state[key]
+            self.assertEqual(record['reason'], 'environment')
+            self.assertIn('수동 복구', record['environment_failure']['action'])
+            self.assertNotEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+            control.return_value = True
+            with self.assertRaisesRegex(failures.Blocked, '로컬 HEAD'):
+                worker.retry(self.root, key)
+        self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_edit_commit_retries_staged_hook_without_repeating_edit(self):
+        self.make_repo()
+        self.add_feedback()
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        phases = []
+        fixed = self.root / 'fixed'
+        body = (f'[ -f "{fixed}" ] && exit 0\n'
+                'echo "PermissionError: [Errno 1] Operation not permitted: \'/bin/ps\'" >&2\nexit 1\n')
+
+        def execute(root, key, task, path, state, slot=None):
+            phases.append(task['rework_phase'])
+            if task['rework_phase'] == 'edit':
+                (path / 'review.txt').write_text('fixed')
+                return self.edit_result('review.txt')
+            self.assertTrue(fixed.exists())
+            return self.verified(path, task)
+
+        with self.local_transport(), self.mocked_github(), self.hook_fixture('pre-commit', body), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(execute)
+            self.assertEqual(self.state[key]['reason'], 'environment')
+            control.return_value = True
+            worker.retry(self.root, key)
+            self.run_worker(execute)
+            self.assertEqual(self.state[key]['reason'], 'tests')
+            self.assertNotIn('environment_failure', self.state[key])
+            self.assertIn('PermissionError', self.state[key]['error'])
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            fixed.touch()
+            worker.retry(self.root, key)
+            self.run_worker(execute)
+        self.assertEqual((phases, self.state[key]['status']), (['edit', 'verify'], 'done'))
+        self.assertEqual(self.state[key]['rework_attempt'], 2)
+
+    def test_timeout_after_environment_recovery_exhausts_last_attempt(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
+        storage.save(self.root / 'state.json', self.state)
+        failure = dict(probe='ps_exec', command='test', diagnostic='denied',
+                       comparison='control denied', action='repair')
+        result = dict(outcome='blocked', reason='environment', report='required test', environment_failure=failure)
+        calls = []
+
+        def timeout(*args, **kwargs):
+            calls.append(args[2]['rework_phase'])
+            raise failures.Blocked('timeout')
+
+        with self.local_transport(), self.mocked_github(), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as control:
+            self.run_worker(lambda *a, **kw: (result, 'logs'))
+            control.return_value = True
+            worker.retry(self.root, key)
+            control.return_value = False
+            self.run_worker(timeout)
+            self.assertEqual((calls, self.state[key]['reason']), ([], 'environment'))
+            control.return_value = True
+            worker.retry(self.root, key)
+            self.run_worker(timeout)
+            self.assertEqual(self.state[key]['reason'], 'timeout')
+            with self.assertRaises(failures.Blocked) as error:
+                worker.retry(self.root, key)
+            self.assertEqual(error.exception.code, 'rework_limit')
+            self.run_worker(timeout)
+        self.assertEqual(calls, ['verify'])
+        self.assertTrue(any(json.loads(f.read_text()).get('environment_failure') == failure
+                            for f in (self.root / 'history').glob('*.json')))
+
+    def test_environment_retry_preserves_last_attempt_and_reverifies_same_commit(self):
+        self.make_repo()
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
+        storage.save(self.root / 'state.json', self.state)
+        phases = []
+
+        def execute(root, key, task, path, state, slot=None):
+            phases.append(task['rework_phase'])
+            result, folder = self.merge_and_test(root, key, task, path, state)
+            if phases.count('verify') == 1:
+                result.update(outcome='blocked', reason='environment', report='필수 검증 중 실행 차단',
+                              tests_passed=False, environment_failure=dict(command='required suite',
+                              probe='manual', diagnostic='fixture exec denied', comparison='isolated control denied too',
+                              action='restore fixture executable access'))
+            return result, folder
+
+        with self.local_transport(), self.mocked_github():
+            self.run_worker(execute)
+            record = self.state[key]
+            self.assertEqual(record['reason'], 'environment')
+            commit = record['transaction']['commit']
+            self.assertNotIn('checkpoint', record)
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            with self.assertRaisesRegex(failures.Blocked, 'environment-fix'):
+                worker.retry(self.root, key)
+            self.run_worker(execute)
+            self.assertEqual(phases.count('verify'), 1)
+            worker.retry(self.root, key, environment_fix='isolated fixture control now passes')
+            self.run_worker(execute)
+        self.assertEqual(phases.count('verify'), 2)
+        self.assertEqual(phases[-2:], ['verify', 'verify'])
+        self.assertEqual((self.state[key]['status'], self.state[key]['rework_attempt'], self.pr['head']['sha']),
+                         ('done', selection.MAX_REWORK_ATTEMPTS, commit))
+        archived, = (self.root / 'history').glob('*.json')
+        old = json.loads(archived.read_text())
+        self.assertEqual(old['failed_checks'], record['failed_checks'])
+        self.assertEqual(old['report_dir'], record['report_dir'])
+
+    def test_environment_interrupted_edit_resumes_only_reported_files(self):
+        self.make_repo(conflict=True)
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+
+        def interrupted(root, key, task, path, state, slot=None):
+            (path / 'shared.txt').write_text('partial resolution')
+            (path / 'regression.txt').write_text('regression fixture')
+            result, folder = self.edit_result('shared.txt', 'regression.txt')
+            result.update(outcome='blocked', reason='environment', environment_failure=dict(
+                command='required check', diagnostic='denied', comparison='control denied',
+                probe='manual', action='restore fixture'))
+            return result, folder
+
+        with self.local_transport(), self.mocked_github():
+            self.run_worker(interrupted)
+            record = self.state[key]
+            self.assertEqual(record['reason'], 'environment')
+            self.assertEqual(set(record['transaction']['files']), {'shared.txt', 'regression.txt'})
+            extra = self.path / 'external.txt'
+            extra.touch()
+            with self.assertRaisesRegex(failures.Blocked, '작업 파일'):
+                worker.retry(self.root, key, environment_fix='control passed')
+            extra.unlink()
+            worker.retry(self.root, key, environment_fix='control passed')
+            def finish(root, key, task, path, state, slot=None):
+                if task['rework_phase'] == 'edit':
+                    self.assertEqual((path / 'regression.txt').read_text(), 'regression fixture')
+                    self.assertEqual((path / 'shared.txt').read_text(), 'partial resolution')
+                    return self.edit_result('shared.txt', 'regression.txt')
+                return self.verified(path, task)
+            self.run_worker(finish)
+        self.assertEqual((self.state[key]['status'], self.state[key]['rework_attempt']), ('done', 1))
+
+    def test_reviewer_environment_retry_checks_ps_before_queue_and_again_before_llm(self):
+        self.behind = 0
+        storage.save(self.root / 'state.json', self.state)
+        failure = dict(command='required test', probe='ps_exec', diagnostic='exec denied',
+                       comparison='clean /bin/ps exec denied', action='restore isolated verification')
+        result = dict(outcome='blocked', reason='environment', environment_failure=failure,
+                      verdict='incomplete', coverage='incomplete', findings=[], report='test blocked')
+        with patch.object(repository, 'prepare', return_value=self.path), self.mocked_github(), \
+                patch.object(codex, 'sandbox_ps_available', return_value=False) as probe:
+            self.run_worker(lambda *a, **kw: (result, 'review-logs'))
+            key, = [key for key, row in self.state.items() if row.get('role') == 'reviewer']
+            record = self.state[key]
+            self.assertEqual((record['reason'], record['verdict']), ('environment', 'incomplete'))
+            for fix in (None, 'reported fixed'):
+                with self.assertRaises(failures.Blocked):
+                    worker.retry(self.root, key, environment_fix=fix)
+            self.assertEqual(storage.load_state(self.root)[key], record)
+            probe.return_value = True
+            worker.retry(self.root, key)
+            probe.return_value = False
+            self.run_worker(lambda *a, **kw: self.fail('sandbox was still blocked'))
+            self.assertEqual(self.state[key]['reason'], 'environment')
+            self.assertFalse(self.state[key].get('review_verified'))
+            probe.return_value = True
+            worker.retry(self.root, key)
+            with patch.object(verification, 'verify_result', return_value={}):
+                context.PROJECT['auto_merge'] = False
+                self.run_worker(lambda *a, **kw: (dict(outcome='done', reason='none', verdict='clear',
+                                    report='fresh review', coverage='preserved', coverage_evidence='checked'), 'logs'))
+            self.assertTrue(self.state[key]['review_verified'])
+
+    def test_coder_environment_resume_preserves_dirty_tree_and_rejects_drift(self):
+        self.make_repo()
+        tracked = self.path / 'coder.txt'
+        tracked.write_text('finished edits')
+        task = dict(role='coder', number=9, worktree=str(self.path))
+        state = {'task': task}
+        result = dict(outcome='blocked', reason='environment', report='pending tests', environment_failure=dict(
+            probe='manual', command='test', diagnostic='denied', comparison='independent control denied', action='fix'))
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaises(failures.Blocked):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        self.assertEqual(tracked.read_text(), 'finished edits')
+        self.assertIn('pending tests', prompts.prompt(task, self.path))
+        tracked.write_text('external edits')
+        with patch.object(codex, 'execute') as llm, self.assertRaisesRegex(failures.Blocked, '바뀌었다'):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_not_called()
+        self.assertEqual(tracked.read_text(), 'external edits')
+
+    def test_initial_coder_resumes_only_with_same_symlink_target(self):
+        self.make_repo()
+        link = self.path / 'latest.txt'
+        link.symlink_to('coder.txt')
+        task = dict(role='coder', number=9)
+        state = {'task': task}
+        result = dict(outcome='blocked', reason='environment', report='pending tests', environment_failure=dict(
+            probe='manual', command='test', diagnostic='denied', comparison='independent control denied', action='fix'))
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaises(failures.Blocked) as error:
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        self.assertEqual(error.exception.code, 'environment')
+        storage.save_task(self.root, 'task', task)
+        state = storage.load_state(self.root)
+        link.unlink()
+        link.symlink_to('./coder.txt')
+        with patch.object(codex, 'execute') as llm, self.assertRaises(failures.Blocked):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_not_called()
+        link.unlink()
+        link.symlink_to('coder.txt')
+        with patch.object(codex, 'execute', return_value=(dict(outcome='done', report='verified'), 'logs')) as llm:
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_called_once()
+
+    def test_initial_coder_refuses_unfinished_merge_with_unchanged_tree(self):
+        self.make_repo()
+        tracked = self.path / 'coder.txt'
+        tracked.write_text('finished edits')
+        task = dict(role='coder', number=9)
+        state = {'task': task}
+        result = dict(outcome='blocked', reason='environment', report='pending tests', environment_failure=dict(
+            probe='manual', command='test', diagnostic='denied', comparison='independent control denied', action='fix'))
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaises(failures.Blocked) as error:
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        self.assertEqual(error.exception.code, 'environment')
+
+        tree = self.git('rev-parse', 'HEAD^{tree}', cwd=self.path)
+        other = self.git('commit-tree', tree, '-p', 'HEAD^', '-m', 'Independent change', cwd=self.path)
+        self.git('merge', '--no-commit', '--no-ff', other, cwd=self.path)
+        completed = dict(outcome='done', report='verified'), 'logs'
+        with patch.object(codex, 'execute', return_value=completed) as llm, \
+                self.assertRaisesRegex(failures.Blocked, '끝나지 않은 Git 작업'):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_not_called()
+        self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=self.path), other)
+        self.assertEqual(tracked.read_text(), 'finished edits')
+
+    def test_initial_coder_refuses_hidden_index_before_snapshot_or_resume(self):
+        self.make_repo()
+        task = dict(role='coder', number=9)
+        state = {'task': task}
+        result = dict(outcome='blocked', reason='environment', report='pending tests', environment_failure=dict(
+            probe='manual', command='test', diagnostic='denied', comparison='independent control denied', action='fix'))
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaises(failures.Blocked):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        self.git('update-index', '--assume-unchanged', 'coder.txt', cwd=self.path)
+        with patch.object(codex, 'execute') as llm, self.assertRaisesRegex(failures.Blocked, 'index'):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_not_called()
+        (self.path / 'coder.txt').write_text('hidden change')
+        fresh = {'role': 'coder', 'number': 9}
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaisesRegex(failures.Blocked, 'index'):
+            worker.agent_result(self.root, 'task', {'task': fresh}, self.path, None)
+        self.assertNotIn('environment_failure', fresh)
+
+    def test_permission_text_alone_never_grants_an_environment_retry(self):
+        for outcome, reason, expected in [('blocked', 'tests', 'tests'), ('blocked', 'environment', 'operation'),
+                                          ('done', 'environment', 'operation')]:
+            record = dict(role='coder', number=9)
+            result = dict(outcome=outcome, reason=reason, report="PermissionError: 'ps'")
+            with self.subTest(outcome=outcome, reason=reason), patch.object(codex, 'execute', return_value=(result, 'logs')), \
+                    self.assertRaises(failures.Blocked) as error:
+                worker.agent_result(self.root, 'key', {'key': record}, self.path, None)
+            self.assertEqual(error.exception.code, expected)
+            self.assertNotIn('environment_failure', record)
 
     def test_other_commit_evidence_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows[-1].update(head='f' * 40), 'SHA 불일치')
