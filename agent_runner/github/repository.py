@@ -1,11 +1,14 @@
 """프로젝트 사전 점검과 전용 clone·Worktree 준비."""
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
+from agent_runner.execution.codex import stop_process
 from agent_runner.github import client as github, selection
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -13,6 +16,7 @@ from agent_runner.runtime import errors as failures, system
 
 
 REWORK_CACHE_ENTRIES = {'!! .pytest_cache/', '!! .ruff_cache/', '!! .mypy_cache/'}
+LOCAL_GIT_TIMEOUT = 120
 
 
 def prerequisites():
@@ -31,7 +35,51 @@ def prerequisites():
             raise RuntimeError(f'공통 Skill 누락: {name}')
 
 
-def check_rework_tree(root, task, expected):
+def local_git(path, *args, check=True, hooks='/dev/null', env=None):
+    command = ['git', '--literal-pathspecs', '-c', f'core.hooksPath={hooks}',
+               '-c', 'core.fsmonitor=false', '-c', 'maintenance.auto=false',
+               '-c', 'gc.auto=0', '-c', 'submodule.recurse=false', '-c', 'rerere.enabled=false', *args]
+    with subprocess.Popen(command, cwd=path, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=LOCAL_GIT_TIMEOUT)
+        except BaseException:
+            stop_process(process)
+            raise
+    result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+    if check and result.returncode:
+        raise failures.Blocked('operation', os.fsdecode(result.stderr).strip() or f'git 종료 {result.returncode}')
+    return result
+
+
+def guard_config(path):
+    names = local_git(path, 'config', '--null', '--name-only', '--list').stdout.decode().split('\0')
+    for setting in ('commit.gpgsign', 'merge.verifysignatures'):
+        if setting in names and local_git(path, 'config', '--bool', '--get', setting).stdout.strip() == b'true':
+            raise failures.Blocked('requirements', '서명·서명 검증이 필요한 병합은 수동 확인이 필요하다.')
+    if any(re.fullmatch(r'filter\..+\.(clean|smudge|process)|merge\..+\.driver|'
+                        r'hook\..+|include\.path|includeif\..+\.path|branch\..+\.mergeoptions|diff\..+\.(command|textconv)|'
+                        r'trailer\..+\.(cmd|command)|core\.alternaterefscommand|extensions\.partialclone|remote\..+\.promisor', n)
+           for n in names):
+        raise failures.Blocked('operation', '외부 Git 드라이버·필터 또는 사용자 지정 병합 설정은 수동 확인이 필요하다.')
+
+
+def entries(path, *args):
+    raw = local_git(path, *args, '-z').stdout
+    return [os.fsdecode(item) for item in raw.split(b'\0') if item]
+
+
+def check_state_location(root):
+    # The sandbox can write its shared temporary roots as well as its own worktree.
+    shared = [Path('/tmp'), Path(tempfile.gettempdir())]
+    if os.environ.get('TMPDIR'):
+        shared.append(Path(os.environ['TMPDIR']))
+    if any(root.resolve().is_relative_to(folder.resolve()) for folder in shared):
+        raise failures.Blocked('permission', '재작업 Git·실행 기록은 샌드박스의 공유 임시 경로 밖에 있어야 한다.')
+
+
+def rework_location(root, task, expected, *, merging=False):
+    check_state_location(root)
     path = root / 'worktrees' / f'issue-{task["number"]}'
     branch = f'codex/issue-{task["number"]}-local-agent'
     if (str(path) != task['worktree'] or path.parent.is_symlink() or path.is_symlink() or not path.is_dir()
@@ -43,9 +91,23 @@ def check_rework_tree(root, task, expected):
     if system.run('git', 'rev-parse', 'HEAD', cwd=path) != expected:
         raise failures.Blocked('sha', '로컬 HEAD가 실행 기록과 다르다.')
     git_dir = Path(system.run('git', 'rev-parse', '--absolute-git-dir', cwd=path))
-    if any((git_dir / name).exists() for name in
-           ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'sequencer')):
+    other_ops = ('MERGE_AUTOSTASH', 'BISECT_START', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
+                 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock')
+    if (git_dir.parent != root.resolve() / 'repository' / '.git' / 'worktrees'
+            or git_dir.resolve() != git_dir
+            or (git_dir / (git_dir / 'gitdir').read_text().strip()).resolve() != path.resolve() / '.git'
+            or (git_dir / 'MERGE_HEAD').exists() != merging
+            or any((git_dir / name).exists() for name in other_ops)):
         raise failures.Blocked('operation', 'Worktree에 끝나지 않은 Git 작업이 있다.')
+    guard_config(path)
+    listed = entries(path, 'ls-files', '-v', '--stage')
+    if any(row[0] == 'S' or row[0].islower() or row[2:8] == '160000' for row in listed):
+        raise failures.Blocked('operation', '숨겨진 index 변경 또는 서브모듈은 수동 확인이 필요하다.')
+    return path, git_dir
+
+
+def check_rework_tree(root, task, expected):
+    path, _ = rework_location(root, task, expected)
     status = system.run('git', 'status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching', cwd=path)
     remaining = [entry for entry in status.splitlines() if entry not in REWORK_CACHE_ENTRIES]
     if remaining:
@@ -59,33 +121,28 @@ def existing_commits(path):
     return {line.removeprefix('commit ') for line in objects.splitlines() if line.startswith('commit ')}
 
 
-def tested_commit(root, task, head, existing):
+def tested_commit(root, task, head):
     start = task.get('checkpoint', {}).get('head', task['head'])
     if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head) or head == task['previous_head']:
         raise failures.Blocked('sha', '재작업에서 검증한 새 커밋 SHA가 필요하다.')
+    tx = task['transaction']
+    if tx['phase'] != 'verify' or tx['commit'] != head:
+        raise failures.Blocked('sha', '검증한 SHA가 실행기가 완성한 커밋과 다르다.')
     path = check_rework_tree(root, task, head)
     for ancestor in (start, task['base']):
         system.run('git', 'merge-base', '--is-ancestor', ancestor, head, cwd=path)
-    # Only commits from this Codex process or the two verified histories can enter the checkpoint.
+    # Only commits from this runner transaction or the two verified histories can enter the checkpoint.
     commits = system.run('git', 'log', '--format=%H%x09%P%x09%s', head, '--not', start, task['base'],
                          cwd=path).splitlines()
-    run_id = task['timing']['run_id']
+    run_id = tx['run_id']
     reflog = system.run('git', 'reflog', 'show', '--format=%H%x09%gs', 'HEAD', cwd=path)
-    actions = {}
-    prefix = run_id + ': '
-    for line in reflog.splitlines():
-        sha, _, action = line.partition('\t')
-        if action.startswith(prefix):
-            if (operation := action.removeprefix(prefix)) not in ('Fast-forward', 'updating HEAD'):
-                actions.setdefault(sha, set()).add(operation)
+    allowed = {tx['commit'], tx.get('clean_merge')}
     for commit in commits:
-        sha, parents, subject = commit.split('\t', 2)
-        recorded = actions.get(sha, set())
-        if sha in existing or not (
-                subject in recorded or (len(parents.split()) > 1 and any(
-                    re.fullmatch(r"Merge made by the '.+' strategy\.", action) for action in recorded))):
-            raise failures.Blocked('sha', '이번 Coder 실행으로 출처를 확인할 수 없는 로컬 커밋이 있다.')
-    return dict(head=head, start=start, base=task['base'], run_id=run_id)
+        sha, _, subject = commit.split('\t', 2)
+        if sha not in allowed or f'{sha}\t{run_id}: {subject}' not in reflog.splitlines():
+            raise failures.Blocked('sha', '이번 실행기 작업으로 출처를 확인할 수 없는 로컬 커밋이 있다.')
+    return dict(head=head, start=start, base=task['base'], run_id=run_id,
+                conflicts=tx['conflicts'], changes=tx['changes'])
 
 
 def prepare(root, task):
@@ -93,7 +150,9 @@ def prepare(root, task):
     if task.get('rework'):
         if task['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
             raise failures.Blocked('rework_limit')
-        selection.rework_pr(task)
+        check_state_location(root)
+        selection.rework_pr(task, refresh_base=bool(task.get('transaction')))
+        guard_config(repo)
     if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
         raise RuntimeError('전용 저장소 원격이 예상과 다르다.')
     system.run('git', 'fetch', 'origin', context.BASE, cwd=repo)
@@ -105,10 +164,13 @@ def prepare(root, task):
         path = root / 'worktrees' / f'issue-{n}'
         branch = f'codex/issue-{n}-local-agent'
         if task.get('rework'):
-            check_rework_tree(root, task, task.get('checkpoint', {}).get('head', task['head']))
-            if system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=repo) != task['base']:
-                raise failures.Blocked('base_changed')
-            selection.rework_pr(task)
+            if str(path) != task['worktree']:
+                raise failures.Blocked('operation', '기록된 전용 Worktree 경로가 다르다.')
+            if not task.get('transaction'):
+                check_rework_tree(root, task, task.get('checkpoint', {}).get('head', task['head']))
+                if system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=repo) != task['base']:
+                    raise failures.Blocked('base_changed')
+            selection.rework_pr(task, refresh_base=bool(task.get('transaction')))
             return path
         if path.exists():
             if (system.run('git', 'branch', '--show-current', cwd=path) != branch

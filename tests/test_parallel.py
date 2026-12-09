@@ -50,8 +50,12 @@ def validate(task, state):
             time.sleep(.01)
 selection.validate = validate
 repository.prepare = lambda root, task: root / 'worktrees' / str(task['number'])
-repository.existing_commits = lambda path: set()
-repository.tested_commit = lambda root, task, head, existing: {'head': 'mock'}
+def execute_rework(root, key, state, path, slot):
+    result = worker.agent_result(root, key, state, path, slot)
+    record = state[key]
+    record['checkpoint'] = dict(head='mock', base=record.get('base'))
+    record['checks'] = result['checks']
+worker.execute_rework = execute_rework
 worker.publish_rework = lambda root, key, record: None
 verification.verify_result = lambda task, path: {'pr': task.get('pr', task['number'] + 100)} if task['role'] == 'coder' else {}
 def execute(root, key, task, path, state, slot=None):

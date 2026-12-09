@@ -159,7 +159,7 @@ def validate(task, state):
         if not task.get('grant'):
             raise failures.Blocked('permission')
         if task.get('rework'):
-            rework_pr(task, refresh_base=bool(task.get('checkpoint')))
+            rework_pr(task, refresh_base=bool(task.get('checkpoint') or task.get('transaction')))
             return
         issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
         if (issue['state'] != 'open' or 'pull_request' in issue

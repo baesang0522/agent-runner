@@ -144,6 +144,13 @@ class RoleModelTests(unittest.TestCase):
             def finish():
                 if role == 'reviewer' and model == 'model-b':
                     self.save('new-model', '')
+                if rework:
+                    env = start.call_args_list[0].kwargs['env']
+                    scratch = Path(env['UV_PROJECT_ENVIRONMENT']).parent
+                    self.assertEqual(scratch.parent.resolve(), Path(tempfile.gettempdir()).resolve())
+                    self.assertEqual(Path(env['UV_CACHE_DIR']).parent, scratch)
+                    self.assertEqual(Path(env['RUFF_CACHE_DIR']).parent, scratch)
+                    scratch.joinpath('fixture').write_text('test scratch')
                 log = start.call_args_list[0].kwargs['stderr']
                 print('ERROR: model_not_found', file=log, flush=True)
                 return 1
@@ -158,7 +165,13 @@ class RoleModelTests(unittest.TestCase):
             self.assertEqual(start.call_count, 2)
             args = start.call_args_list[0].args[0]
             if rework:
-                self.assertEqual(start.call_args_list[0].kwargs['env']['GIT_REFLOG_ACTION'], 'fixture-run')
+                self.assertNotIn('--add-dir', args)
+                scratch = Path(start.call_args_list[0].kwargs['env']['UV_PROJECT_ENVIRONMENT']).parent
+                self.assertFalse(scratch.exists())
+                self.assertNotIn('--approve-for-me', args)
+                self.assertIn('approval_policy="never"', args)
+                self.assertEqual(args[args.index('--sandbox') + 1], 'workspace-write')
+                self.assertEqual(start.call_args_list[0].kwargs['env']['GIT_OPTIONAL_LOCKS'], '0')
             if model:
                 self.assertEqual(args[args.index('--model') + 1], model)
             else:

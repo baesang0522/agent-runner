@@ -1,8 +1,11 @@
 """격리된 Codex 프로세스 실행과 종료·시간 제한 처리."""
+from contextlib import contextmanager, nullcontext
 import json
 import os
+from pathlib import Path
 import signal
 import subprocess
+import tempfile
 import time
 
 from agent_runner.execution import prompts
@@ -21,8 +24,34 @@ def codex_env():
     return env
 
 
-def codex_command(path, output, schema, model=''):
-    return ['codex', 'exec', '--approve-for-me',
+def task_env(root, task):
+    env = codex_env()
+    if task.get('rework'):
+        env['GIT_OPTIONAL_LOCKS'] = '0'
+        env['LC_ALL'] = 'C'
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    env['GH_PROMPT_DISABLED'] = '1'
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env['UV_PROJECT_ENVIRONMENT'] = str(root / 'python-envs' / f'{task["role"]}-{task["number"]}')
+    env['RUFF_CACHE_DIR'] = str(root / 'caches' / 'ruff' / f'{task["role"]}-{task["number"]}')
+    return env
+
+
+@contextmanager
+def rework_environment(root, task):
+    with tempfile.TemporaryDirectory(prefix='agent-runner-rework-') as scratch:
+        env = task_env(root, task)
+        env.update(UV_PROJECT_ENVIRONMENT=str(Path(scratch) / 'uv-env'),
+                   UV_CACHE_DIR=str(Path(scratch) / 'uv-cache'),
+                   RUFF_CACHE_DIR=str(Path(scratch) / 'ruff-cache'))
+        yield env
+
+
+def codex_command(path, output, schema, model='', *, rework=False):
+    permissions = ['--approve-for-me']
+    if rework:
+        permissions = ['--sandbox', 'workspace-write', '-c', 'approval_policy="never"']
+    return ['codex', 'exec', *permissions,
             *AUTH_OPTIONS, *(['--model', model] if model else []),
             '-c', 'sandbox_workspace_write.network_access=true',
             '--cd', str(path), '--output-schema', str(schema),
@@ -57,17 +86,12 @@ def execute(root, key, task, path, state, slot=None):
     folder.mkdir(parents=True)
     output, schema = folder / 'result.json', folder / 'schema.json'
     result_schema = prompts.REVIEW_SCHEMA if task['role'] == 'reviewer' else prompts.SCHEMA
-    storage.save(schema, prompts.REWORK_SCHEMA if task.get('rework') else result_schema)
-    (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
-    env = codex_env()
     if task.get('rework'):
-        env['GIT_REFLOG_ACTION'] = state[key]['timing']['run_id']
-        env['LC_ALL'] = 'C'
-    env['GIT_TERMINAL_PROMPT'] = '0'
-    env['GH_PROMPT_DISABLED'] = '1'
-    env['PYTHONDONTWRITEBYTECODE'] = '1'
-    env['UV_PROJECT_ENVIRONMENT'] = str(root / 'python-envs' / f'{task["role"]}-{task["number"]}')
-    env['RUFF_CACHE_DIR'] = str(root / 'caches' / 'ruff' / f'{task["role"]}-{task["number"]}')
+        result_schema = prompts.EDIT_SCHEMA if task.get('rework_phase') == 'edit' else prompts.REWORK_SCHEMA
+    storage.save(schema, result_schema)
+    (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
+    rework = task.get('rework', False)
+    environment = rework_environment(root, task) if rework else nullcontext(task_env(root, task))
     if not system.on_ac_power():
         raise RuntimeError('작업 시작 전 전원 연결이 해제됐다.')
     config = settings.read(context.MAIL_ROOT or root)
@@ -76,10 +100,11 @@ def execute(root, key, task, path, state, slot=None):
     requested = model or 'Codex 기본 설정 사용'
     timeout = context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
     started = time.monotonic()
-    with (folder / 'execution.log').open('w') as log:
+    with environment as env, (folder / 'execution.log').open('w') as log:
         print(f'{role} 요청 모델: {requested}', file=log, flush=True)
         state[key].update(requested_model=model, report_dir=str(folder))
-        process = subprocess.Popen(codex_command(path, output, schema, model), stdin=subprocess.PIPE,
+        command = codex_command(path, output, schema, model, rework=rework)
+        process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                    stdout=log, stderr=log, text=True, env=env, start_new_session=True,
                                    pass_fds=(slot[1],) if slot else ())
         awake = None
