@@ -89,7 +89,8 @@ class MenuBarTests(unittest.TestCase):
     def test_rework_progress_and_findings_match_queue_through_handoff(self):
         source = dict(role='coder', number=9, pr=10, grant=1, status='done', started_at='1')
         review = dict(role='reviewer', number=10, source_key='source', status='blocked', reason='review',
-                      verdict='changes_requested', report='finding', started_at='2')
+                      verdict='changes_requested', report='finding', started_at='2',
+                      review_completed=True, coverage='preserved', coverage_evidence='evidence')
         fix = dict(role='coder', number=9, pr=10, grant=1, source_key='source', review_key='review',
                    rework=True, rework_attempt=2, queued_at='3', review_report='finding',
                    review_coverage_evidence='evidence')

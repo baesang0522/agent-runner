@@ -55,6 +55,40 @@ def trusted_pr(pr):
             and pr['base']['ref'] == context.BASE)
 
 
+def review_time(record):
+    # A merge retry replaces started_at even though the independent verdict is unchanged.
+    return record.get('review_started_at', record.get('started_at') or record.get('finished_at') or '')
+
+
+def revision_reviews(state, number, head, base):
+    return ((key, review) for key, review in state.items()
+            if review.get('role') == 'reviewer' and review.get('number') == number
+            and (review.get('head'), review.get('base')) == (head, base))
+
+
+def latest_review(state, number, head, base):
+    return max(revision_reviews(state, number, head, base),
+               key=lambda item: review_time(item[1]), default=(None, {}))
+
+
+def superseded_review(key, state):
+    task = state[key]
+    return task.get('role') == 'reviewer' and any(
+        other_key != key and review_time(review) >= review_time(task)
+        for other_key, review in revision_reviews(state, task['number'], task.get('head'), task.get('base')))
+
+
+def new_review_allowed(task, state):
+    _, latest = latest_review(state, task['number'], task.get('head'), task.get('base'))
+    return not latest or bool(task.get('grant') and task['grant'] != latest.get('grant'))
+
+
+def obsolete_candidate(task, state):
+    if task.get('role') == 'reviewer':
+        return not new_review_allowed(task, state)
+    return stale_rework(task, state)
+
+
 def review_feedback(record):
     return (record.get('role') == 'reviewer' and record.get('review_completed')
             and record.get('verdict') == 'changes_requested'
@@ -65,6 +99,29 @@ def review_feedback(record):
 
 def blocked_feedback(record):
     return record.get('status') == 'blocked' and record.get('reason') == 'review' and review_feedback(record)
+
+
+def stale_rework(task, state):
+    if not task.get('rework'):
+        return False
+    _, latest = latest_review(state, task.get('pr'), task.get('head'), task.get('base'))
+    if latest.get('coverage') == 'approval_required':
+        return True
+    key = task.get('review_key')
+    if not key:
+        return False
+    review = state.get(key, {})
+    return (not review_feedback(review) or superseded_review(key, state)
+            or review.get('report') != task.get('review_report')
+            or review.get('coverage_evidence') != task.get('review_coverage_evidence'))
+
+
+def check_rework_review(task, state):
+    if stale_rework(task, state):
+        raise failures.Blocked('review', '최신 독립 검토와 일치하지 않는 수정 요청이다.')
+    review = state.get(task.get('review_key'), {})
+    if review.get('grant') and label_authorization(task['pr'], context.LABELS['reviewer']) != review['grant']:
+        raise failures.Blocked('permission')
 
 
 def old_limit(record):
@@ -123,12 +180,12 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
             head, base = latest['head']['sha'], current_base()
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
             review_base = latest['base']['sha']
-            review_key = f'pr-{n}-{head}-{review_base}-{grant or 0}'
-            review = state.get(review_key, {})
-            feedback = ((blocked_feedback(review) or (review.get('status') == 'done' and review_feedback(review)))
-                        and review.get('number') == n and review_base == base
-                        and (review.get('head'), review.get('base')) == (head, base))
-            if (review.get('status') == 'blocked' and not feedback
+            review_key, review = latest_review(state, n, head, base)
+            current_key = f'pr-{n}-{head}-{review_base}-{grant or 0}'
+            current = review_key == current_key and not superseded_review(review_key, state)
+            feedback = current and (blocked_feedback(review) or (
+                review.get('status') == 'done' and review_feedback(review)))
+            if (current and review.get('status') == 'blocked' and not feedback
                     and review.get('reason') in ('review', 'requirements', 'rework_limit')):
                 continue
             evidence = review.get('coverage_evidence')
@@ -137,7 +194,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                 reason = 'conflict'
             elif comparison['behind_by'] > 0:
                 reason = 'behind'
-            if reason:
+            if reason and review.get('coverage') != 'approval_required':
                 key = f'rework-{n}-{head}-{base}-{managed["grant"]}'
                 attempt = max((r['rework_attempt'] for r in reworks if r is not legacy), default=0) + 1
                 if ((not legacy and key not in state) or
@@ -170,7 +227,9 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                     timing['authorized_at'] = managed.get('authorized_at') or managed_timing.get('authorized_at')
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
-                yield key, dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
+                task = dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
+                if new_review_allowed(task, state):
+                    yield key, task
 
     if sync_external:
         external.refresh(state, issues, pulls, queued_entries)

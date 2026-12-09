@@ -54,7 +54,9 @@ def archive(root, key, record):
 
 def check_review_retry(key, state):
     record = state[key]
-    if not record.get('merge_commit') and lifecycle.superseded_review(key, state):
+    if record.get('rework'):
+        selection.check_rework_review(record, state)
+    if not record.get('merge_commit') and selection.superseded_review(key, state):
         if record.get('merge_attempted'):
             return verification.merged_pr(record)['merge_commit_sha']
         raise failures.Blocked('review', '같은 PR과 SHA의 최신 독립 검토에서 재개해야 한다.')
@@ -89,11 +91,23 @@ def unstarted_rework(record):
     return record.get('queued_at') and not record.get('report_dir') and not record.get('codex_pid')
 
 
+def retire_stale_reservations(root, state):
+    # An unused reservation shares its key with the next valid handoff for this SHA.
+    for key, record in list(state.items()):
+        if (record.get('status') in ('blocked', 'retry_pending') and not record.get('checkpoint')
+                and (unstarted_rework(record) or selection.old_limit(record))
+                and selection.stale_rework(record, state)):
+            archive(root, key, record)
+            del state[key]
+
+
 def discover(root, state, **options):
     """구버전 인계 기록과 아직 시작하지 않은 자동 수정을 프로젝트 잠금 안에서 확인한다."""
+    retire_stale_reservations(root, state)
     for key, record in state.items():
         if record.get('status') == 'retry_pending' and not record.get('checkpoint') and unstarted_rework(record):
             try:
+                selection.check_rework_review(record, state)
                 check_handoff(root, record)
             except failures.Blocked as exc:
                 record.update(status='blocked', reason=exc.code, error=str(exc))
@@ -134,7 +148,8 @@ def discover(root, state, **options):
             archive(root, task['review_key'], review)
         queue_rework(state, key, task)
     for key, record in state.items():
-        if selection.blocked_feedback(record) or selection.old_limit(record):
+        if ((selection.blocked_feedback(record) and not selection.superseded_review(key, state))
+                or selection.old_limit(record)):
             mail.notice(root, key, record)
     return found
 
@@ -220,6 +235,7 @@ def once(root, queue_id=None):
                 queued['status'] = 'pending'
             mail.flush_mail(root)
             state = storage.load_state(root)
+            retire_stale_reservations(root, state)
             active = interrupted = False
             for key, record in state.items():
                 if record.get('status') == 'running':
@@ -270,6 +286,10 @@ def once(root, queue_id=None):
                 else:
                     choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
+                    if key not in state and selection.obsolete_candidate(task, state):
+                        if queued is not None:
+                            queued.update(status='cancelled', reason='review')
+                        return
                     if queued is not None or task.get('re_review') or task.get('status') == 'retry_pending':
                         try:
                             if task.get('status') == 'retry_pending':
@@ -339,7 +359,7 @@ def once(root, queue_id=None):
             if record.get('rework'):
                 record['coder_started'] = False
             if resume:
-                record['review_started_at'] = lifecycle.review_time(task)
+                record['review_started_at'] = selection.review_time(task)
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
@@ -455,6 +475,7 @@ def retry(root, key, *, decision=None, scope='', request=None):
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         merged = check_review_retry(key, state)
+        retire_stale_reservations(root, state)
         data = queue.read(common)
         entry = None
         if record.get('role') in ('coder', 'reviewer') and record.get('number'):
@@ -463,7 +484,8 @@ def retry(root, key, *, decision=None, scope='', request=None):
             other = entry if entry and entry['key'] != key else None
             busy = other and other['status'] in ('starting', 'running')
             pending = identifier in queue.pending_reservations(context.REPO, state) or (
-                other and other['status'] == 'pending' and other['key'] not in state)
+                other and other['status'] == 'pending' and other['key'] not in state
+                and not selection.obsolete_candidate(other['task'], state))
             if busy or (pending and not merged):
                 raise failures.Blocked('active_process', '같은 작업의 다른 단계가 이미 예약되었거나 실행 중이다.')
         updates = {'merge_commit': merged} if merged else {}

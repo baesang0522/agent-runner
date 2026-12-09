@@ -220,6 +220,76 @@ class ReworkTests(unittest.TestCase):
                     self.pr['head']['sha'] = 'f' * 40
                 self.assertFalse(any(t['role'] == 'coder' for _, t in self.candidate()))
 
+    def test_label_removal_cannot_revive_old_feedback_or_bypass_latest_approval(self):
+        self.behind = 0
+        old = self.add_feedback(started_at='2026-01-01')
+        self.review_grant = 2
+        latest = self.add_feedback(grant=2, started_at='2026-01-02', finished_at='request',
+                                   reason='requirements', verdict='incomplete', coverage='approval_required')
+        self.review_grant = None
+        self.assertEqual(self.candidate(), [])
+        with self.mocked_github():
+            self.assertEqual(worker.discover(self.root, self.state), [])
+        self.assertFalse(any(r.get('rework') for r in self.state.values()))
+        del self.state[old]
+        self.assertEqual(self.candidate(), [])
+        storage.save(self.root / 'state.json', self.state)
+        with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
+            worker.retry(self.root, latest, decision='approve', scope='policy', request='request')
+        self.assertEqual(error.exception.code, 'permission')
+        self.review_grant = 1
+        _, fresh = self.candidate()[0]
+        self.assertEqual((fresh['role'], fresh['grant']), ('reviewer', 1))
+        self.assertNotIn('review_decision', fresh)
+        self.assertNotIn('review_report', fresh)
+        self.review_grant = None
+        self.pr['head']['sha'] = 'f' * 40
+        self.assertEqual(self.candidate()[0][1]['head'], self.pr['head']['sha'])
+
+    def test_queued_unlabelled_review_cannot_replace_later_approval_request(self):
+        self.behind = 0
+        data = dict(mail_root=str(self.root), projects={'test': dict(context.PROJECT, state_dir=str(self.root))})
+        storage.save(self.root / 'state.json', self.state)
+        entry, = queue.synchronize(data, {'test': self.candidate()})['entries']
+        self.review_grant = 2
+        latest = self.add_feedback(grant=2, source_key='coder', started_at='2026-01-02',
+                                   reason='requirements', verdict='incomplete', coverage='approval_required')
+        storage.save(self.root / 'state.json', self.state)
+        self.run_worker(lambda *args, **kwargs: self.fail('stale review ran'), entry['id'])
+        self.assertNotIn(entry['key'], self.state)
+        restored, = queue.synchronize(data)['entries']
+        self.assertEqual((restored['key'], restored['status']), (latest, 'blocked'))
+
+    def test_stale_coder_reservation_is_retired_and_rejection_reuses_its_slot(self):
+        self.make_repo()
+        self.behind = 0
+        self.add_feedback(started_at='2026-01-01')
+        stale_key, fix = self.candidate()[0]
+        worker.queue_rework(self.state, stale_key, fix)
+        data = dict(mail_root=str(self.root), projects={'test': dict(context.PROJECT, state_dir=str(self.root))})
+        storage.save(self.root / 'state.json', self.state)
+        entry, = queue.synchronize(data)['entries']
+        self.review_grant = 2
+        latest = self.add_feedback(grant=2, source_key='coder', started_at='2026-01-02', finished_at='request',
+                                   reason='requirements', verdict='incomplete', coverage='approval_required')
+        storage.save(self.root / 'state.json', self.state)
+        self.run_worker(lambda *args, **kwargs: self.fail('stale reservation ran'), entry['id'])
+        self.assertNotIn(stale_key, self.state)
+        restored, = queue.synchronize(data)['entries']
+        self.assertEqual((restored['key'], restored['status']), (latest, 'blocked'))
+        with self.mocked_github():
+            worker.retry(self.root, latest, decision='reject', scope='restore checks', request='request')
+        def review(root, key, task, *args, **kwargs):
+            self.assertEqual(task['review_decision']['action'], 'reject')
+            return dict(outcome='done', verdict='changes_requested', coverage='weakened',
+                        coverage_evidence='new evidence', report='restore checks'), 'logs'
+        with self.local_transport():
+            self.run_worker(review, entry['id'])
+        current = self.state[stale_key]
+        self.assertEqual((current['review_key'], current['review_report'], current['rework_attempt']),
+                         (latest, 'restore checks', 1))
+        self.assertEqual(queue.synchronize(data)['entries'][0]['status'], 'pending')
+
     def test_behind_managed_pr_runs_coder_before_new_independent_review(self):
         key, task = self.candidate()[0]
         self.assertEqual(task['role'], 'coder')

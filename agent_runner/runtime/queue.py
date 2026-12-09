@@ -3,7 +3,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 
-from agent_runner.github import external, lifecycle
+from agent_runner.github import external, selection
 from agent_runner.runtime import errors as failures, state as storage, system
 
 
@@ -72,7 +72,7 @@ def pending_reservations(repo, state):
         if (task.get('status') != 'retry_pending' or task.get('role') not in ('coder', 'reviewer')
                 or not task.get('number')):
             continue
-        if not task.get('merge_commit') and lifecycle.superseded_review(key, state):
+        if selection.stale_rework(task, state) or (not task.get('merge_commit') and selection.superseded_review(key, state)):
             continue
         if record_status(task, repo)[0] != 'pending':
             continue
@@ -116,10 +116,12 @@ def reconcile(queue, data, discovered=None, observations=None):
         reservations = pending_reservations(project['repo'], state)
         for key, task in records + candidates:
             identifier, origin = identity(project['repo'], key, task, state)
+            if task.get('status') == 'retry_pending' and selection.stale_rework(task, state):
+                continue
             if key in state and task.get('status') == 'retry_pending':
                 if identifier in reservations and reservations[identifier][0] != key:
                     continue
-                if not (task.get('merge_attempted') or task.get('merge_commit')) and lifecycle.superseded_review(key, state):
+                if not (task.get('merge_attempted') or task.get('merge_commit')) and selection.superseded_review(key, state):
                     continue
             entry = by_id.get(identifier)
             if entry is None:
@@ -139,6 +141,12 @@ def reconcile(queue, data, discovered=None, observations=None):
                       or (task_status in external.CLOSED and current.get('status') in ('blocked', 'retry_pending')
                           and current_status not in external.CLOSED)):
                     continue
+                elif key in state and task.get('role') == 'reviewer':
+                    prior = entry['task']
+                    number = prior.get('pr') if prior.get('rework') else prior.get('number')
+                    if (selection.obsolete_candidate(prior, state)
+                            and selection.latest_review(state, number, prior.get('head'), prior.get('base'))[0] == key):
+                        entry['key'] = key
             retry_at = task.get('retry_requested_at')
             new_retry = (task.get('status') == 'retry_pending' and retry_at
                          and approval_time(retry_at) is not None
