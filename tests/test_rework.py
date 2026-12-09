@@ -329,6 +329,52 @@ class ReworkTests(unittest.TestCase):
                          (latest, 'restore checks', 2))
         self.assertEqual(queue.synchronize(data)['entries'][0]['status'], 'pending')
 
+    def test_review_regrant_replaces_unstarted_reservation_after_restart(self):
+        self.make_repo()
+        self.behind = 0
+        self.review_grant = 10
+        old_review = self.add_feedback(grant=10, source_key='coder', started_at='2026-01-01')
+        key, fix = self.candidate()[0]
+        fix['rework_attempt'] = 2
+        worker.queue_rework(self.state, key, fix)
+        data = dict(mail_root=str(self.root), projects={'test': dict(context.PROJECT, state_dir=str(self.root))})
+        storage.save(self.root / 'state.json', self.state)
+        stale_entry, = queue.synchronize(data)['entries']
+        self.review_grant = None
+        with self.mocked_github():
+            self.assertEqual(worker.discover(self.root, self.state), [])
+            storage.save(self.root / 'state.json', self.state)
+            with self.assertRaises(failures.Blocked) as error:
+                worker.retry(self.root, key)
+        self.assertEqual(error.exception.code, 'permission')
+        self.assertEqual(self.state[key]['status'], 'blocked')
+
+        self.review_grant = 11
+        self.run_worker(lambda *args, **kwargs: self.fail('stale reservation ran'), stale_entry['id'])
+        self.assertEqual(queue.read(self.root)['entries'][0]['status'], 'cancelled')
+        self.assertNotIn(key, self.state)
+        with self.mocked_github(), patch.object(repository, 'prerequisites'):
+            entry, = scheduler.scan(data)['entries']
+        self.state = storage.load_state(self.root)
+        self.assertNotIn(key, self.state)
+        self.assertEqual(self.state['coder']['used_rework_attempts'], 1)
+        self.assertEqual((entry['task']['role'], entry['task']['grant'], entry['status']),
+                         ('reviewer', 11, 'pending'))
+        self.assertEqual(self.state[old_review]['verdict'], 'changes_requested')
+        archived = [json.loads(p.read_text()) for p in (self.root / 'history').glob('*.json')]
+        self.assertTrue(any(r.get('review_key') == old_review and r.get('reason') == 'permission' for r in archived))
+
+        def review(root, review_key, task, *args, **kwargs):
+            self.assertEqual((task['role'], task['grant']), ('reviewer', 11))
+            return dict(outcome='done', verdict='changes_requested', findings=['new finding'],
+                        coverage='weakened', coverage_evidence='new evidence', report='new finding'), 'logs'
+
+        with self.local_transport():
+            self.run_worker(review, entry['id'])
+        followup = self.state[key]
+        self.assertEqual((followup['review_key'], followup['rework_attempt']), (entry['key'], 2))
+        self.assertEqual(followup['targets']['finding-1'], 'new finding')
+
     def test_behind_managed_pr_runs_coder_before_new_independent_review(self):
         key, task = self.candidate()[0]
         self.assertEqual(task['role'], 'coder')
@@ -1660,6 +1706,73 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(still_rejected)
         self.assertEqual(self.state[key]['reason'], 'rework_limit')
         self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 1)
+
+    def test_reopened_budget_notifies_again_without_repeating_legacy_delivery(self):
+        limit = selection.MAX_REWORK_ATTEMPTS
+        self.state['coder']['used_rework_attempts'] = limit
+        with self.mocked_github():
+            worker.discover(self.root, self.state)
+        key, = (k for k, r in self.state.items() if r.get('reason') == 'rework_limit')
+        box_path = self.root / 'notifications.json'
+        box = json.loads(box_path.read_text())
+        delivery, = box.values()
+        legacy = hashlib.sha256(f'{context.REPO}:pr-10:rework_limit:{limit}'.encode()).hexdigest()
+        delivery.update(status='sent', message_id=f'<kcs-{legacy}@local-agent.invalid>')
+        storage.save(box_path, {legacy: delivery})
+        storage.save(self.root / 'state.json', self.state)
+        mail.notice(self.root, key, self.state[key])
+        self.assertEqual(json.loads(box_path.read_text()), {legacy: delivery})
+
+        self.grant = 2
+        self.behind = 0
+        self.pr['head']['sha'] = 'd' * 40
+        self.state['new'] = dict(self.state['coder'], grant=2, head=self.pr['head']['sha'], used_rework_attempts=0)
+        review = self.add_feedback(source_key='new')
+        self.assertEqual(self.candidate()[0][1]['rework_attempt'], 1)
+        self.state['new']['used_rework_attempts'] = limit
+        storage.save(self.root / 'state.json', self.state)
+        with self.mocked_github():
+            worker.discover(self.root, self.state)
+        storage.save(self.root / 'state.json', self.state)
+        self.state = storage.load_state(self.root)
+        self.assertEqual(self.state[review]['reason'], 'rework_limit')
+        mail.notice(self.root, review, self.state[review])
+        box = json.loads(box_path.read_text())
+        self.assertEqual(len(box), 2)
+        self.assertEqual(box[legacy], delivery)
+
+    def test_handoff_failure_keeps_findings_after_base_advances(self):
+        self.make_repo()
+        self.behind = 0
+        dirty = self.path / 'untracked.txt'
+        dirty.write_text('pending')
+        storage.save(self.root / 'state.json', self.state)
+
+        def review(*args, **kwargs):
+            return dict(outcome='done', verdict='changes_requested', findings=['restore coverage'],
+                        coverage='weakened', coverage_evidence='verified', report='restore coverage'), 'logs'
+
+        with self.local_transport():
+            self.run_worker(review)
+        key, = (k for k, r in self.state.items() if r.get('role') == 'reviewer')
+        failed = self.state[key]
+        self.assertEqual((failed['status'], failed['reason']), ('blocked', 'operation'))
+        self.assertTrue(failed['review_completed'])
+        self.assertEqual(dirty.read_text(), 'pending')
+        with self.mocked_github():
+            worker.discover(self.root, self.state)
+        self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 1)
+
+        dirty.unlink()
+        self.behind = 1
+        self.pr['base']['sha'] = 'f' * 40
+        self.state = storage.load_state(self.root)
+        next_key, task = self.candidate()[0]
+        self.assertEqual((task['rework_reason'], task['review_key'], task['targets']['finding-1']),
+                         ('behind', key, 'restore coverage'))
+        with self.mocked_github():
+            worker.discover(self.root, self.state)
+        self.assertEqual(self.state[next_key]['targets'], task['targets'])
 
     def test_old_limit_resumes_unstarted_fourth_attempt_through_queue(self):
         self.run_feedback_pipeline(rejects=3, auto_merge=False)

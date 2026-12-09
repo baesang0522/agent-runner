@@ -43,7 +43,9 @@ def feedback(state, pr, head):
         return {}
     key = max(valid)[1]
     review = state[key]
-    eligible = review.get('status') == 'done' or (review.get('status'), review.get('reason')) == ('blocked', 'review')
+    # A verified review remains evidence even if its Coder handoff was blocked.
+    eligible = review.get('status') == 'done' or (
+        review.get('status') == 'blocked' and (review.get('reviewed_at') or review.get('reason') == 'review'))
     if not eligible or not review_feedback(review):
         return {}
     return dict(review_key=key, review_report=review['report'],
@@ -123,8 +125,6 @@ def verify(task, required, head):
 
 
 def handoff(source, state, head):
-    if source and feedback(state, source.get('pr'), head):
-        raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
     if not source or not source.get('rework'):
         return {}
     required = targets(source, state)

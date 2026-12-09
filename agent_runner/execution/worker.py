@@ -92,13 +92,22 @@ def unstarted_rework(record):
     return record.get('queued_at') and not record.get('report_dir') and not record.get('codex_pid')
 
 
-def retire_stale_reservations(root, state):
+def retire_stale_reservations(root, state, *, check_grants=False):
     # An unused reservation shares its key with the next valid handoff for this SHA.
+    grants = {}
     for key, record in list(state.items()):
-        if (record.get('status') in ('blocked', 'retry_pending')
-                and not record.get('checkpoint') and not record.get('transaction')
-                and (unstarted_rework(record) or selection.old_limit(record))
-                and selection.stale_rework(record, state)):
+        if (record.get('status') not in ('blocked', 'retry_pending')
+                or any(record.get(field) for field in ('checkpoint', 'transaction', 'push_head'))
+                or not (unstarted_rework(record) or selection.old_limit(record))):
+            continue
+        stale = selection.stale_rework(record, state)
+        review = state.get(record.get('review_key'), {})
+        if check_grants and not stale and review.get('grant'):
+            pr = record['pr']
+            if pr not in grants:
+                grants[pr] = selection.label_authorization(pr, context.LABELS['reviewer'])
+            stale = selection.replaced_review_grant(grants[pr], review)
+        if stale:
             archive(root, key, record)
             source = state.get(record.get('source_key'))
             if source is not None:
@@ -108,7 +117,7 @@ def retire_stale_reservations(root, state):
 
 def discover(root, state, **options):
     """구버전 인계 기록과 아직 시작하지 않은 자동 수정을 프로젝트 잠금 안에서 확인한다."""
-    retire_stale_reservations(root, state)
+    retire_stale_reservations(root, state, check_grants=True)
     for key, record in state.items():
         if (record.get('status') == 'retry_pending' and not record.get('checkpoint')
                 and not record.get('transaction') and unstarted_rework(record)):
@@ -143,8 +152,9 @@ def discover(root, state, **options):
                 # Keep the unstarted attempt eligible for its original slot once the tree is usable.
                 old['error'] = str(exc)
                 continue
-            archive(root, task['review_key'], review)
-            review.update(status='blocked', reason=exc.code, error=str(exc))
+            if (review.get('status'), review.get('reason'), review.get('error')) != ('blocked', exc.code, str(exc)):
+                archive(root, task['review_key'], review)
+                review.update(status='blocked', reason=exc.code, error=str(exc))
             mail.notice(root, task['review_key'], review)
             continue
         if old:
@@ -355,10 +365,18 @@ def once(root, queue_id=None):
                     found = discover(root, state)
                     storage.save(root / 'state.json', state)
                     mail.flush_mail(root)
+                else:
+                    count = len(state)
+                    retire_stale_reservations(root, state, check_grants=True)
+                    if len(state) != count:
+                        storage.save(root / 'state.json', state)
                 retries = ((k, r) for k, r in state.items() if r.get('status') == 'retry_pending')
                 if queued is not None:
                     key = queued['key']
                     task = dict(state.get(key, queued['task']))
+                    if key not in state and task.get('status') == 'retry_pending':
+                        queued.update(status='cancelled', reason='review')
+                        return
                     source = queue.source_key(task, state)
                     if source:
                         task.setdefault('source_key', source)
@@ -464,7 +482,7 @@ def once(root, queue_id=None):
                 if task['role'] == 'reviewer':
                     record['review_started_at'] = record['started_at']
                     try:
-                        record.update(evidence.handoff(state.get(record.get('source_key')), state, record['head']))
+                        record.update(selection.reviewer_handoff(record, state.get(record.get('source_key')), state))
                     finally:
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)
