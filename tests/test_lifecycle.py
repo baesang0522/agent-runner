@@ -274,7 +274,7 @@ class LifecycleTests(unittest.TestCase):
                 patch.object(selection, 'candidates', return_value=iter([('review', record)])), \
                 patch.object(repository, 'prepare', return_value=self.root), patch.object(verification, 'verify_result', return_value={}), \
                 patch.object(codex, 'execute', return_value=({'outcome':'done', 'verdict':'changes_requested',
-                     'merge_title':'', 'report':'private finding'}, 'logs')), patch.object(lifecycle, 'finalize') as finalize:
+                     'merge_title':'', 'report':'private finding', 'findings':['private finding']}, 'logs')), patch.object(lifecycle, 'finalize') as finalize:
             worker.once(self.root)
         finalize.assert_not_called()
         self.assertEqual(storage.load_state(self.root)['review']['reason'], 'review')
