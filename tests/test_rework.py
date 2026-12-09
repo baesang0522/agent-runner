@@ -2223,6 +2223,29 @@ class ReworkTests(unittest.TestCase):
             worker.agent_result(self.root, 'task', state, self.path, None)
         llm.assert_called_once()
 
+    def test_initial_coder_refuses_unfinished_merge_with_unchanged_tree(self):
+        self.make_repo()
+        tracked = self.path / 'coder.txt'
+        tracked.write_text('finished edits')
+        task = dict(role='coder', number=9)
+        state = {'task': task}
+        result = dict(outcome='blocked', reason='environment', report='pending tests', environment_failure=dict(
+            probe='manual', command='test', diagnostic='denied', comparison='independent control denied', action='fix'))
+        with patch.object(codex, 'execute', return_value=(result, 'logs')), self.assertRaises(failures.Blocked) as error:
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        self.assertEqual(error.exception.code, 'environment')
+
+        tree = self.git('rev-parse', 'HEAD^{tree}', cwd=self.path)
+        other = self.git('commit-tree', tree, '-p', 'HEAD^', '-m', 'Independent change', cwd=self.path)
+        self.git('merge', '--no-commit', '--no-ff', other, cwd=self.path)
+        completed = dict(outcome='done', report='verified'), 'logs'
+        with patch.object(codex, 'execute', return_value=completed) as llm, \
+                self.assertRaisesRegex(failures.Blocked, '끝나지 않은 Git 작업'):
+            worker.agent_result(self.root, 'task', state, self.path, None)
+        llm.assert_not_called()
+        self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=self.path), other)
+        self.assertEqual(tracked.read_text(), 'finished edits')
+
     def test_initial_coder_refuses_hidden_index_before_snapshot_or_resume(self):
         self.make_repo()
         task = dict(role='coder', number=9)

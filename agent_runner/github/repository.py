@@ -91,17 +91,21 @@ def rework_location(root, task, expected, *, merging=False):
     if system.run('git', 'rev-parse', 'HEAD', cwd=path) != expected:
         raise failures.Blocked('sha', '로컬 HEAD가 실행 기록과 다르다.')
     git_dir = Path(system.run('git', 'rev-parse', '--absolute-git-dir', cwd=path))
-    other_ops = ('MERGE_AUTOSTASH', 'BISECT_START', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
-                 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock')
     if (git_dir.parent != root.resolve() / 'repository' / '.git' / 'worktrees'
             or git_dir.resolve() != git_dir
-            or (git_dir / (git_dir / 'gitdir').read_text().strip()).resolve() != path.resolve() / '.git'
-            or (git_dir / 'MERGE_HEAD').exists() != merging
-            or any((git_dir / name).exists() for name in other_ops)):
+            or (git_dir / (git_dir / 'gitdir').read_text().strip()).resolve() != path.resolve() / '.git'):
         raise failures.Blocked('operation', 'Worktree에 끝나지 않은 Git 작업이 있다.')
+    check_git_operation(git_dir, merging=merging)
     guard_config(path)
     check_visible_index(path)
     return path, git_dir
+
+
+def check_git_operation(git_dir, *, merging=False):
+    other_ops = ('MERGE_AUTOSTASH', 'BISECT_START', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
+                 'rebase-merge', 'rebase-apply', 'sequencer', 'index.lock')
+    if (git_dir / 'MERGE_HEAD').exists() != merging or any((git_dir / name).exists() for name in other_ops):
+        raise failures.Blocked('operation', 'Worktree에 끝나지 않은 Git 작업이 있다.')
 
 
 def check_visible_index(path):

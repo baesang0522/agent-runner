@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from itertools import chain
 import json
 import os
+from pathlib import Path
 import time
 
 from agent_runner.execution import codex, evidence
@@ -210,6 +211,8 @@ def publish_rework(root, key, record):
 
 
 def coder_file_state(path):
+    git_dir = Path(system.run('git', 'rev-parse', '--absolute-git-dir', cwd=path))
+    repository.check_git_operation(git_dir)
     repository.check_visible_index(path)
     names = repository.entries(path, 'ls-files', '--modified', '--others', '--exclude-standard')
     return dict(head=system.run('git', 'rev-parse', 'HEAD', cwd=path), index=rework.index_hash(path),
