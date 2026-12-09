@@ -2,6 +2,7 @@
 import re
 from urllib.parse import quote
 
+from agent_runner.execution import evidence
 from agent_runner.github import client as github, external
 from agent_runner.projects import context
 from agent_runner.runtime import errors as failures
@@ -102,30 +103,41 @@ def candidates(state, *, sync_external=False, queued_entries=()):
             review_base = latest['base']['sha']
             review_key = f'pr-{n}-{head}-{review_base}-{grant or 0}'
             review = state.get(review_key, {})
+            latest_key = evidence.latest_review(state, n, head, review_base)
+            if review and latest_key and latest_key != review_key:
+                continue
             feedback = (review.get('role') == 'reviewer' and review.get('number') == n
                         and (review.get('head'), review.get('base')) == (head, review_base)
                         and review.get('status') == 'blocked' and review.get('reason') == 'review'
                         and review.get('review_completed') and review.get('verdict') == 'changes_requested'
                         and review.get('coverage') not in ('incomplete', 'approval_required')
                         and isinstance(review.get('report'), str) and review['report'].strip())
-            evidence = review.get('coverage_evidence')
             reason = 'review' if feedback else None
             if latest.get('mergeable') is False:
                 reason = 'conflict'
             elif comparison['behind_by'] > 0:
                 reason = 'behind'
+            # An older runner may already have published this commit without itemized checks.
+            if not reason and not review and managed.get('rework') and not managed.get('targets'):
+                reason = 'verify_history'
             if reason:
                 key = f'rework-{n}-{head}-{base}-{managed["grant"]}'
+                if reason == 'verify_history':
+                    key += '-history'
                 if key not in state:
-                    yield key, dict(role='coder', number=issue_number, pr=n, grant=managed['grant'],
+                    task = dict(role='coder', number=issue_number, pr=n, grant=managed['grant'],
                                     head=head, base=base, previous_head=head, rework=True,
                                     rework_reason=reason, source_key=managed_key,
                                     rework_attempt=max((r['rework_attempt'] for r in reworks), default=0) + 1,
                                     authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
                                     worktree=managed['worktree'],
                                     **({'review_key': review_key, 'review_report': review['report'],
-                                        'review_coverage_evidence': evidence}
+                                        'review_coverage_evidence': review.get('coverage_evidence')}
                                        if feedback else {}))
+                    if reason == 'verify_history':
+                        task['previous_head'] = managed.get('previous_head', head)
+                    task['targets'] = evidence.targets(task, state)
+                    yield key, task
                 continue
             if review_base != base:
                 continue
@@ -136,6 +148,10 @@ def candidates(state, *, sync_external=False, queued_entries=()):
                 if issue_number:
                     timing['issue'] = issue_number
                 if managed:
+                    try:
+                        timing.update(evidence.handoff(managed, state, head))
+                    except failures.Blocked:
+                        continue
                     timing['source_key'] = managed_key
                     timing['issue'] = managed.get('number')
                     timing['authorized_at'] = managed.get('authorized_at') or managed_timing.get('authorized_at')
@@ -171,6 +187,7 @@ def validate(task, state):
         raise failures.Blocked('sha')
     source = state.get(task.get('source_key'))
     if source:
+        task.update(evidence.handoff(source, state, task['head']))
         issue = github.api(f'repos/{context.REPO}/issues/{source["number"]}')
         if (issue['state'] != 'open' or not source.get('grant')
                 or label_authorization(source['number'], context.LABELS['coder']) != source['grant']):

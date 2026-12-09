@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_runner.execution import codex, prompts, worker
+from agent_runner.execution import codex, evidence, prompts, worker
 from agent_runner.github import client as github, lifecycle, repository, selection, verification
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -17,6 +17,11 @@ from agent_runner.runtime import errors as failures, queue, state as storage, sy
 
 
 class ReworkTests(unittest.TestCase):
+    def passed(self, task, head):
+        return [dict(id=name, head=head, status='passed', reproduction='failed before fix',
+                     fix='fixed and covered by test_panel', command='python -m unittest', result='passed')
+                for name in task['targets']]
+
     def setUp(self):
         context.set_project(dict(repo='example/project', actor='example', base_branch='release',
                                  required_checks=[], auto_merge=True))
@@ -120,7 +125,7 @@ class ReworkTests(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 self.state = {'coder': self.state['coder']}
                 storage.save(self.root / 'state.json', self.state)
-                result = dict(outcome=outcome, reason='review', verdict='changes_requested', report='finding')
+                result = dict(outcome=outcome, reason='review', verdict='changes_requested', findings=['finding'], report='finding')
                 with patch.object(repository, 'prepare', return_value=self.path), \
                         patch.object(verification, 'verify_result', return_value={}, side_effect=error):
                     self.run_worker(lambda *args, **kwargs: (result, 'mock-logs'))
@@ -131,7 +136,7 @@ class ReworkTests(unittest.TestCase):
     def test_incomplete_coverage_cannot_trigger_automatic_rework(self):
         self.behind = 0
         storage.save(self.root / 'state.json', self.state)
-        result = dict(outcome='done', verdict='changes_requested', report='finding',
+        result = dict(outcome='done', verdict='changes_requested', findings=['finding'], report='finding',
                       coverage='incomplete', coverage_evidence='필수 테스트를 실행하지 못함')
         with patch.object(repository, 'prepare', return_value=self.path), \
                 patch.object(verification, 'verify_result', return_value={}):
@@ -192,7 +197,7 @@ class ReworkTests(unittest.TestCase):
     def test_base_update_and_feedback_share_one_attempt_budget(self):
         key, task = self.candidate()[0]
         self.state['coder']['superseded_by'] = key
-        self.state[key] = dict(task, status='done', head='d' * 40)
+        self.state[key] = dict(task, status='done', head='d' * 40, checks=self.passed(task, 'd' * 40))
         self.pr['head']['sha'] = 'd' * 40
         self.behind = 0
         self.add_feedback()
@@ -224,7 +229,7 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(task['rework_attempt'], 1)
         self.assertEqual(task['source_key'], 'coder')
         self.assertEqual(task['worktree'], str(self.path))
-        self.state[key] = dict(task, status='done', head='d' * 40)
+        self.state[key] = dict(task, status='done', head='d' * 40, checks=self.passed(task, 'd' * 40))
         self.state['coder']['superseded_by'] = key
         self.pr['head']['sha'] = 'd' * 40
         self.behind = 0
@@ -498,8 +503,9 @@ class ReworkTests(unittest.TestCase):
         self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
         self.git('merge-base', '--is-ancestor', task['previous_head'], 'HEAD', cwd=path)
         self.assertIn('coder change', (path / 'coder.txt').read_text())
+        head = self.git('rev-parse', 'HEAD', cwd=path)
         return dict(outcome='done', report='verified local commit',
-                    tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'mock-logs'
+                    tested_head=head, checks=self.passed(task, head)), 'mock-logs'
 
     def check_drift(self, conflict):
         key = self.start_third_rework()
@@ -734,7 +740,8 @@ class ReworkTests(unittest.TestCase):
                 with self.mocked_github():
                     selection.rework_pr(task)
                 self.pr['mergeable'] = True
-                return dict(outcome='done', report='mock tested', tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'logs'
+                head = self.git('rev-parse', 'HEAD', cwd=path)
+                return dict(outcome='done', report='mock tested', tested_head=head, checks=self.passed(task, head)), 'logs'
             else:
                 self.assertNotEqual(path, self.path)
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
@@ -759,7 +766,7 @@ class ReworkTests(unittest.TestCase):
         with self.mocked_github(), self.assertRaisesRegex(RuntimeError, '최신 결과'):
             verification.verify_result(dict(role='reviewer', number=10, head=task['head'], base=task['base']), self.path)
 
-    def run_feedback_pipeline(self, *, rejects, auto_merge):
+    def run_feedback_pipeline(self, *, rejects, auto_merge, invalidate=None):
         self.make_repo()
         self.git('merge', '--no-edit', self.pr['base']['sha'], cwd=self.path)
         self.pr['head']['sha'] = self.git('rev-parse', 'HEAD', cwd=self.path)
@@ -781,6 +788,7 @@ class ReworkTests(unittest.TestCase):
                 self.assertEqual(self.git('branch', '--show-current', cwd=path), '')
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
                 return dict(outcome='done', verdict='changes_requested' if reviews <= rejects else 'clear',
+                            findings=['first', 'second'] if reviews <= rejects else [],
                             report=f'finding {reviews}', coverage='preserved', coverage_evidence='mock evidence',
                             merge_title='fix: 검토 지적 수정'), 'mock-logs'
             self.assertEqual(task['review_report'], f'finding {reviews}')
@@ -789,8 +797,14 @@ class ReworkTests(unittest.TestCase):
             (path / 'coder.txt').write_text(f'fix for finding {reviews}\n')
             self.git('add', 'coder.txt', cwd=path)
             self.git('commit', '-qm', 'fix feedback', cwd=path)
+            head = self.git('rev-parse', 'HEAD', cwd=path)
+            self.assertEqual(task['targets']['finding-2'], 'second')
+            self.assertEqual(sum(k.startswith('prior-') for k in task['targets']), 2 * (reviews - 1))
+            checks = self.passed(task, head)
+            if invalidate and reviews == rejects:
+                invalidate(checks)
             return dict(outcome='done', verdict='not_applicable', report='fixed',
-                        tested_head=self.git('rev-parse', 'HEAD', cwd=path)), 'mock-logs'
+                        tested_head=head, checks=checks), 'mock-logs'
 
         def finalize(root, key, state):
             record = state[key]
@@ -806,6 +820,33 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(merge.call_count, int(auto_merge and rejects <= 3))
         self.assertEqual(len(review_paths), len(set(review_paths)))
         return executed
+
+    def assert_handoff_stopped(self, invalidate, message):
+        self.assertEqual(self.run_feedback_pipeline(rejects=2, auto_merge=False, invalidate=invalidate),
+                         ['reviewer', 'coder', 'reviewer', 'coder'])
+        last = list(self.state.values())[-1]
+        self.assertEqual((last['status'], last['reason'], self.pushes), ('blocked', 'tests', 1))
+        self.assertIn(message, last['error'])
+        self.assertEqual(self.candidate(), [])
+
+    def test_missing_finding_stops_before_push(self):
+        self.assert_handoff_stopped(lambda rows: rows.pop(), 'finding-2 결과 누락')
+
+    def test_old_regression_failure_stops_before_push(self):
+        self.assert_handoff_stopped(lambda rows: rows[1].update(status='failed', result='regression'), '미해결 regression')
+
+    def test_other_commit_evidence_stops_before_push(self):
+        self.assert_handoff_stopped(lambda rows: rows[-1].update(head='f' * 40), 'SHA 불일치')
+
+    def test_legacy_findings_and_required_commands_are_individually_checked(self):
+        context.PROJECT['test_commands'] = ['make test']
+        self.state['old'] = dict(rework=True, pr=10, status='done', review_report='1. one\n2. two')
+        required = evidence.targets(dict(pr=10), self.state)
+        self.assertEqual(set(required), {'project', 'command-1', 'legacy-old-1', 'legacy-old-2'})
+        rows = self.passed(dict(targets=required), 'head')
+        self.assertEqual(evidence.problems(required, rows, 'head'), ['command-1 필수 명령 불일치'])
+        rows[1]['command'] = 'make test'
+        self.assertEqual(evidence.problems(required, rows, 'head'), [])
 
     def test_findings_are_fixed_then_reviewed_at_new_sha_before_merge(self):
         self.assertEqual(self.run_feedback_pipeline(rejects=1, auto_merge=True),
