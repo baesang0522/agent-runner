@@ -52,6 +52,74 @@ def archive(root, key, record):
     storage.save(history / f'{key}-{time.time_ns()}.json', record)
 
 
+def check_handoff(root, task):
+    selection.rework_pr(task)
+    if queue.approval_time(task.get('authorized_at')) is None:
+        raise failures.Blocked('permission', '구현 승인 시각을 확인하지 못했다.')
+    if task['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
+        raise failures.Blocked('rework_limit')
+    repository.check_rework_tree(root, task, task['head'])
+
+
+def queue_rework(state, key, task):
+    state[key] = dict(task, status='retry_pending', queued_at=storage.stamp())
+    if task.get('review_key'):
+        review = state[task['review_key']]
+        review['status'] = 'done'
+        review.pop('reason', None)
+        review.pop('error', None)
+
+
+def discover(root, state, **options):
+    """구버전 인계 기록과 아직 시작하지 않은 자동 수정을 프로젝트 잠금 안에서 확인한다."""
+    for key, record in state.items():
+        if record.get('status') == 'retry_pending' and record.get('queued_at') and not record.get('started_at'):
+            try:
+                check_handoff(root, record)
+            except failures.Blocked as exc:
+                record.update(status='blocked', reason=exc.code, error=str(exc))
+                mail.notice(root, key, record)
+        review = state.get(record.get('review_key'), {})
+        if (record.get('rework') and not selection.old_limit(record)
+                and selection.blocked_feedback(review)):
+            archive(root, record['review_key'], review)
+            review['status'] = 'done'
+            review.pop('reason')
+            review.pop('error', None)
+    found = []
+    for key, task in selection.candidates(state, **options):
+        old = state.get(key)
+        review = state.get(task.get('review_key'))
+        if not review and task.get('rework_attempt', 0) > selection.MAX_REWORK_ATTEMPTS:
+            record = state[key] = dict(task, status='blocked', stage='prepare', reason='rework_limit',
+                                       finished_at=storage.stamp())
+            mail.notice(root, key, record)
+            continue
+        if not selection.old_limit(old or {}) and not review:
+            found.append((key, task))
+            continue
+        try:
+            check_handoff(root, task)
+        except failures.Blocked as exc:
+            if old:
+                # Keep the unstarted attempt eligible for its original slot once the tree is usable.
+                old['error'] = str(exc)
+                continue
+            archive(root, task['review_key'], review)
+            review.update(status='blocked', reason=exc.code, error=str(exc))
+            mail.notice(root, task['review_key'], review)
+            continue
+        if old:
+            archive(root, key, old)
+        if review:
+            archive(root, task['review_key'], review)
+        queue_rework(state, key, task)
+    for key, record in state.items():
+        if selection.blocked_feedback(record) or selection.old_limit(record):
+            mail.notice(root, key, record)
+    return found
+
+
 def recovery_target(root, record, *, base_changed=False):
     checkpoint = record['checkpoint']
     repository.check_rework_tree(root, record, checkpoint['head'])
@@ -105,7 +173,8 @@ def execute_verified(root, key, state, slot):
                           verdict=result.get('verdict'), merge_title=result.get('merge_title', ''))
             if record['role'] == 'reviewer':
                 record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
-            if result['outcome'] != 'done':
+            if result['outcome'] != 'done' or (record['role'] == 'reviewer' and result.get('reason')
+                                               not in (None, 'none', 'review')):
                 code = result.get('reason')
                 raise failures.Blocked(code if code in failures.REASONS else 'agent')
             if record.get('rework'):
@@ -145,7 +214,8 @@ def once(root, queue_id=None):
                         timings.interrupt_timing(root, record)
                     active |= alive
                     mail.notice(root, key, record)
-                elif record.get('status') == 'blocked':
+                elif (record.get('status') == 'blocked' and not selection.blocked_feedback(record)
+                      and not selection.old_limit(record)):
                     mail.notice(root, key, record)
             if state:
                 storage.save(root / 'state.json', state)
@@ -162,6 +232,11 @@ def once(root, queue_id=None):
                     print('전원 미연결: 대기', flush=True)
                     return
                 repository.prerequisites()
+                legacy = any(selection.old_limit(r) or selection.blocked_feedback(r) for r in state.values())
+                if legacy:
+                    found = discover(root, state)
+                    storage.save(root / 'state.json', state)
+                    mail.flush_mail(root)
                 retries = ((k, r) for k, r in state.items() if r.get('status') == 'retry_pending')
                 if queued is not None:
                     key = queued['key']
@@ -175,14 +250,16 @@ def once(root, queue_id=None):
                     try:
                         selection.validate(task, state)
                     except failures.Blocked as exc:
-                        queued.update(status='cancelled', reason=exc.code)
+                        queued.update(status='blocked' if key in state else 'cancelled', reason=exc.code)
                         if key in state:
                             state[key].update(status='blocked', reason=exc.code)
+                            mail.notice(root, key, state[key])
                             storage.save(root / 'state.json', state)
+                            mail.flush_mail(root)
                         return
                     choices = [(key, task)]
                 else:
-                    choices = chain(retries, selection.candidates(state))
+                    choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
                     resources = storage.task_resources(task, state)
                     if any(
@@ -272,6 +349,20 @@ def once(root, queue_id=None):
                         record['verdict'] = 'incomplete'
                         raise failures.Blocked('review')
                     record['review_completed'] = True
+                    if selection.review_feedback(record):
+                        with storage.locked(root, wait=True):
+                            latest = storage.load_state(root)
+                            latest[key] = dict(record, status='done')
+                            followup = next(((k, t) for k, t in selection.candidates(latest, only_pr=record['number'])
+                                             if t.get('review_key') == key), None)
+                            if not followup:
+                                raise failures.Blocked('review')
+                            next_key, rework = followup
+                            check_handoff(root, rework)
+                            queue_rework(latest, next_key, rework)
+                            record['status'] = 'done'
+                            storage.save(root / 'state.json', latest)
+                        return
                     if not verification.review_has_coverage(record):
                         if record['verdict'] == 'clear':
                             record['verdict'] = 'incomplete'
@@ -326,7 +417,13 @@ def retry(root, key):
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         updates = {}
-        if record.get('checkpoint'):
+        if selection.old_limit(record):
+            followup = next((t for k, t in selection.candidates(state, only_pr=record['pr']) if k == key), None)
+            if not followup:
+                raise failures.Blocked('review')
+            check_handoff(root, followup)
+            updates = followup
+        elif record.get('checkpoint'):
             updates = recovery_target(root, record)
         elif record.get('rework'):
             if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:

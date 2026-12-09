@@ -2,13 +2,14 @@ import Foundation
 
 @main struct JobStatusChecks {
     static func main() throws {
-        func job(role: String, status: String) throws -> Job {
-            let data = try JSONSerialization.data(withJSONObject: [
+        func job(role: String, status: String, progress: String? = nil) throws -> Job {
+            var fields: [String: Any] = [
                 "id": "test", "project": "demo", "repo": "example/project", "role": role,
                 "status": status, "stage": "scan", "reason": "", "error": "", "report": "",
                 "timingWarning": false, "stages": []
-            ])
-            return try JSONDecoder().decode(Job.self, from: data)
+            ]
+            fields["progress"] = progress
+            return try JSONDecoder().decode(Job.self, from: JSONSerialization.data(withJSONObject: fields))
         }
         let waiting = try job(role: "service", status: "network_wait")
         assert(waiting.isServiceNotice && !waiting.needsAttention)
@@ -16,6 +17,10 @@ import Foundation
         let auth = try job(role: "service", status: "blocked")
         assert(auth.isServiceNotice && !auth.needsAttention)
         assert(statusName(auth) == "실행기 안내")
+        for state in ["retry_pending", "running", "done"] {
+            let normal = try job(role: "coder", status: state, progress: "진행 표시")
+            assert(!normal.needsAttention && statusName(normal) == "진행 표시")
+        }
         let queuedData = try JSONSerialization.data(withJSONObject: [
             "id": "example/project:issue-1:2", "project": "demo", "repo": "example/project",
             "number": 1, "role": "coder", "status": "pending", "stage": "coder", "position": 1, "reason": ""

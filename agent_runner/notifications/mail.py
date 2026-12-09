@@ -68,9 +68,18 @@ def notice(root, key, record):
     box = json.loads(box_path.read_text()) if box_path.exists() else {}
     code = record.get('reason', 'operation')
     code = code if code in failures.REASONS else 'operation'
-    event = hashlib.sha256(f'{context.REPO}:{key}:{record.get("started_at")}:{record.get("stage")}:{code}'.encode()).hexdigest()
+    identity = f'{context.REPO}:{key}:{record.get("started_at")}:{record.get("stage")}:{code}'
+    event = hashlib.sha256(identity.encode()).hexdigest()
     if event in box:
         return
+    if code == 'rework_limit':
+        pr = record.get('pr') if record.get('role') == 'coder' else record.get('number')
+        if pr:
+            limit = record['rework_attempt'] - 1 if record.get('rework') else failures.MAX_REWORK_ATTEMPTS
+            identity = f'{context.REPO}:pr-{pr}:rework_limit:{limit}'
+            event = hashlib.sha256(identity.encode()).hexdigest()
+            if event in box:
+                return
     number = record.get('number')
     link = (f'https://github.com/{context.REPO}/'
             f'{"pull" if record.get("role") == "reviewer" else "issues"}/{number}') if number else ''

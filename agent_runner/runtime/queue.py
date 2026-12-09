@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from agent_runner.github import external
-from agent_runner.runtime import state as storage, system
+from agent_runner.runtime import errors as failures, state as storage, system
 
 
 def folder(common):
@@ -64,6 +64,19 @@ def record_status(record, repo):
     if status == 'done' and record['role'] == 'coder' and record.get('pr'):
         return 'awaiting', ''
     return status, record.get('reason', '')
+
+
+def progress(task, status):
+    if task.get('rework') and task.get('rework_attempt'):
+        attempt = task['rework_attempt']
+        if status in ('retry_pending', 'pending', 'starting', 'running'):
+            label = '수정 중' if status == 'running' else '수정 대기'
+            return f'{label} {attempt}/{failures.MAX_REWORK_ATTEMPTS}'
+        if status in ('done', 'awaiting'):
+            return '재검토 대기'
+    if task.get('re_review') and status in ('pending', 'starting'):
+        return '재검토 대기'
+    return None
 
 
 def reconcile(queue, data, discovered=None, observations=None):
@@ -237,6 +250,7 @@ def snapshot(data):
         result.append(dict(id=entry['id'], project=entry['project'], repo=entry['repo'],
                            number=task['number'], role=task['role'], status=entry['status'],
                            stage=task.get('stage') or ('rework' if task.get('rework') else task['role']),
+                           progress=progress(task, entry['status']),
                            position=position if entry['status'] == 'pending' else None,
                            reason=entry['reason']))
     return result

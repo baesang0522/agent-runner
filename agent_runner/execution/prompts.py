@@ -2,6 +2,7 @@
 
 
 from agent_runner.projects import context
+from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
 
 
 SCHEMA = {'type': 'object', 'properties': {
@@ -42,7 +43,7 @@ GitHub Approve·병합·보호 규칙 변경·강제 push·Worktree 삭제는 Ag
 '''
     if task['role'] == 'coder':
         if task.get('rework'):
-            common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 시도: {task['rework_attempt']}/3.
+            common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 시도: {task['rework_attempt']}/{MAX_REWORK_ATTEMPTS}.
 기존 Issue #{task['number']}·PR·브랜치·Worktree를 재사용한다. 새 PR을 만들지 않는다.
 시작 head: {task['head']}, 반영할 {context.BASE} base: {task['base']}, 승인 이벤트: {task['grant']}.
 작업 시작에 Issue·PR·승인과 원격 시작 head를 확인한다. push 직전의 재확인과 일반 push는 실행기가 담당한다.

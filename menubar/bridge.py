@@ -60,6 +60,8 @@ def snapshot(path):
             latest = {}
             repo = project['repo'].lower()
             completed = external.completed_pulls(state, repo)
+            handed_off = {r.get('review_key') for r in state.values() if r.get('rework')}
+            reviewed = {r.get('source_key') for r in state.values() if r.get('role') == 'reviewer'}
             for key, record in state.items():
                 identity = (record.get('role'), record.get('number', key))
                 # A closed PR and an outstanding local failure may belong to the same job.
@@ -72,9 +74,14 @@ def snapshot(path):
                     fact = record['external']
                     identity += (fact['kind'], fact['number'])
                 previous = latest.get(identity)
-                if previous is None or record.get('started_at', '') >= previous[1].get('started_at', ''):
+                if previous is None or (record.get('started_at') or record.get('queued_at', '')) >= (
+                        previous[1].get('started_at') or previous[1].get('queued_at', '')):
                     latest[identity] = (key, record)
             for key, record in latest.values():
+                if key in handed_off and record.get('verdict') == 'changes_requested' and (
+                        record.get('status') == 'done' or
+                        (record.get('status') == 'blocked' and record.get('reason') == 'review')):
+                    continue
                 metric = record.get('timing')
                 metric = timings.read_timing(root, metric) if metric else {}
                 status = record.get('status', 'unknown')
@@ -86,7 +93,7 @@ def snapshot(path):
                 if status == 'running' and not live:
                     status = 'interrupted'
                 stages = metric.get('stages', [])
-                stage = stages[-1]['name'] if stages else record.get('stage', '')
+                stage = stages[-1]['name'] if stages else record.get('stage') or ('rework' if record.get('rework') else '')
                 number, role = record.get('number'), record.get('role', 'service')
                 observed = external.observation(record, project['repo'])
                 pr = number if role == 'reviewer' else record.get('pr')
@@ -96,13 +103,17 @@ def snapshot(path):
                 report_dir = record.get('report_dir')
                 if report_dir and not Path(report_dir).resolve().is_relative_to((root / 'reports').resolve()):
                     report_dir = None
+                displayed = external.display_status(record, project['repo']) or status
                 tasks.append({
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
                     'requested_model': record.get('requested_model'),
-                    'role': role, 'status': external.display_status(record, project['repo']) or status,
+                    'role': role, 'status': displayed,
+                    'progress': None if key in reviewed else queue.progress(record, displayed),
+                    'review_report': record.get('review_report'),
+                    'coverage_evidence': record.get('review_coverage_evidence') or record.get('coverage_evidence'),
                     'external': observed or None,
                     'execution_status': status, 'stage': stage,
-                    'started_at': record.get('started_at', ''),
+                    'started_at': record.get('started_at') or record.get('queued_at', ''),
                     'elapsed_seconds': elapsed(metric or record, live, now),
                     'reason': failures.REASONS.get(record.get('reason'), record.get('reason', '')),
                     'error': record.get('error', ''), 'report': record.get('report', ''),

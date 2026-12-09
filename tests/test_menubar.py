@@ -2,6 +2,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_runner.execution import worker
-from agent_runner.github import client as github
+from agent_runner.github import client as github, selection
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration
 from agent_runner.runtime import queue, state as storage, system
@@ -43,6 +44,27 @@ class MenuBarTests(unittest.TestCase):
         subprocess.run(['git', 'init', '-q', str(folder)], check=True, capture_output=True)
         subprocess.run(['git', '-C', str(folder), 'remote', 'add', 'origin', remote], check=True)
         return folder
+
+    def test_rework_progress_and_findings_match_queue_through_handoff(self):
+        source = dict(role='coder', number=9, pr=10, grant=1, status='done', started_at='1')
+        review = dict(role='reviewer', number=10, source_key='source', status='blocked', reason='review',
+                      verdict='changes_requested', report='finding', started_at='2')
+        fix = dict(role='coder', number=9, pr=10, grant=1, source_key='source', review_key='review',
+                   rework=True, rework_attempt=2, queued_at='3', review_report='finding',
+                   review_coverage_evidence='evidence')
+        limit = selection.MAX_REWORK_ATTEMPTS
+        for status, label in [('retry_pending', f'수정 대기 2/{limit}'), ('running', f'수정 중 2/{limit}'),
+                              ('done', '재검토 대기'), ('blocked', None)]:
+            with self.subTest(status=status):
+                fix.update(status=status, worker_pid=os.getpid() if status == 'running' else None)
+                storage.save(self.state / 'state.json', dict(source=source, old=dict(review, started_at='0'),
+                                                           review=review, fix=fix))
+                result = self.snapshot()
+                self.assertEqual(len(result['tasks']), 1)
+                job, = result['tasks']
+                self.assertEqual((job['status'], job['progress'], result['queue'][0]['progress']),
+                                 (status, label, label))
+                self.assertEqual((job['review_report'], job['coverage_evidence']), ('finding', 'evidence'))
 
     def test_live_stage_uses_latest_metric_and_snapshot_does_not_write_or_call_github(self):
         record = dict(role='coder', number=12, status='running', stage='coder', started_at=storage.stamp())

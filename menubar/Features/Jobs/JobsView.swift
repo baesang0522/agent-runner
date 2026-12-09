@@ -21,7 +21,7 @@ struct JobsView: View {
                 HStack {
                     VStack(alignment: .leading) {
                         Text("\(item.position.map { "\($0). " } ?? "")\(item.project) · \(item.role == "coder" ? "Issue" : "PR") #\(item.number)")
-                        Text("\(stageName(item.stage)) · \(statusName(item.status))\(item.reason.isEmpty ? "" : " · \(queueReason(item.reason))")")
+                        Text("\(stageName(item.stage)) · \(item.progress ?? statusName(item.status))\(item.reason.isEmpty ? "" : " · \(queueReason(item.reason))")")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()

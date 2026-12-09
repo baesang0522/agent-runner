@@ -38,6 +38,14 @@ struct DetailView: View {
                         HStack { Text(stageName(stage.name)); Spacer(); Text(duration(stage.elapsedSeconds)).monospacedDigit(); Text(statusName(stage.status)).foregroundStyle(.secondary) }
                     }
                 }
+                if let review = job.reviewReport {
+                    Text("리뷰 지적").font(.headline)
+                    Text(review).textSelection(.enabled)
+                }
+                if let evidence = job.coverageEvidence {
+                    Text("검증 근거").font(.headline)
+                    Text(evidence).textSelection(.enabled)
+                }
                 if !job.report.isEmpty {
                     Divider()
                     Text("수행 결과").font(.headline)

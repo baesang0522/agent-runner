@@ -24,8 +24,11 @@ struct Job: Decodable, Identifiable, Sendable {
     let role: String
     let requestedModel: String?
     let external: ExternalStatus?
+    let reviewReport: String?
+    let coverageEvidence: String?
     let executionStatus: String?
     let status: String
+    let progress: String?
     let stage: String
     let elapsedSeconds: Double?
     let reason: String
@@ -64,6 +67,7 @@ struct QueuedJob: Decodable, Identifiable, Sendable {
     let number: Int
     let role: String
     let status: String
+    let progress: String?
     let stage: String
     let position: Int?
     let reason: String
