@@ -43,9 +43,12 @@ class MenuBarTests(unittest.TestCase):
         record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
                       coverage='approval_required', finished_at=request, head='head', base='base',
                       coverage_evidence='검사 변경 범위', verdict='incomplete')
+        old_merge_retry = dict(role='reviewer', number=7, status='blocked', reason='review',
+                               head='head', base='base', verdict='clear', review_verified=True,
+                               review_started_at='2026-12-08', started_at='2026-12-10')
         for action, label in [('approve', '지정 범위 승인'), ('reject', '완화 거부 및 수정 요청')]:
             with self.subTest(action=action):
-                storage.save(self.state / 'state.json', {'review': record})
+                storage.save(self.state / 'state.json', {'review': record, 'old': old_merge_retry})
                 job = self.snapshot()['tasks'][0]
                 self.assertEqual(job['approval_request'], request)
                 args = ['bridge', '--config', str(self.config), 'decide', '--id', job['id'],

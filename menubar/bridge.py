@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 from agent_runner.execution import codex, worker as execution
-from agent_runner.github import external
+from agent_runner.github import external, lifecycle
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration, settings
 from agent_runner.runtime import errors as failures, queue, state as storage, system
@@ -78,7 +78,8 @@ def snapshot(path):
                     fact = record['external']
                     identity += (fact['kind'], fact['number'])
                 previous = latest.get(identity)
-                if previous is None or task_time(record) >= task_time(previous[1]):
+                order_time = lifecycle.review_time if record.get('role') == 'reviewer' else task_time
+                if previous is None or order_time(record) >= order_time(previous[1]):
                     latest[identity] = (key, record)
             for key, record in latest.values():
                 if key in handed_off and record.get('verdict') == 'changes_requested' and (

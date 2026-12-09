@@ -979,6 +979,26 @@ class ReworkTests(unittest.TestCase):
         saved = storage.load_state(self.root)[key]
         self.assertEqual((saved['status'], saved['rework_attempt']), ('retry_pending', task['rework_attempt']))
 
+    def test_grant_revoked_during_re_review_blocks_merge(self):
+        self.behind = 0
+        self.state['coder'].update(rework=True, rework_attempt=1)
+        storage.save(self.root / 'state.json', self.state)
+        key, _ = self.candidate()[0]
+
+        def review(*args, **kwargs):
+            self.grant = None
+            return dict(outcome='done', verdict='clear', coverage='preserved', coverage_evidence='checks passed',
+                        report='clear', merge_title='fix: 수정 반영'), 'mock-logs'
+
+        with patch.object(repository, 'prepare', return_value=self.path), \
+                patch.object(verification, 'verify_result', return_value={}), \
+                patch.object(verification, 'ci_gate'), patch.object(verification, 'review_gate'), \
+                patch.object(system, 'run') as run:
+            self.run_worker(review)
+        run.assert_not_called()
+        self.assertTrue(self.state[key]['review_verified'])
+        self.assertEqual((self.state[key]['status'], self.state[key]['reason']), ('blocked', 'permission'))
+
     def test_revoked_re_review_is_blocked_in_queue_and_menu_and_notified_once(self):
         self.behind = 0
         self.state['coder'].update(rework=True, rework_attempt=1)

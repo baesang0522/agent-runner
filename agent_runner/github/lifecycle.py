@@ -47,7 +47,7 @@ def finalize(root, key, state):
         storage.save(root / 'state.json', state)
         with timings.timed_stage(root, task, 'merge'):
             verification.review_gate(task)
-            if task.get('review_decision'):
+            if task.get('source_key') or task.get('review_decision'):
                 selection.validate(task, state)
             elif task.get('grant') and selection.label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
                 raise failures.Blocked('policy')
