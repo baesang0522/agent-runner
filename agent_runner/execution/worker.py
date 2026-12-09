@@ -150,10 +150,22 @@ def execute_rework(root, key, state, path, slot):
     storage.save_task(root, key, record)
 
 
+def rework_feedback(state, record):
+    pr, head = record['pr'], record['head']
+    current = evidence.feedback(state, pr, head)
+    if (record.get('review_key') and record.get('checkpoint') and record.get('base_recoveries')
+            and head != record['previous_head']):
+        # Recovery may have observed our own previously verified push at the remote.
+        if current:
+            raise failures.Blocked('review', '복구 중 이미 전송된 커밋에 새 수정 지적이 생겼다.')
+        return evidence.feedback(state, pr, record['previous_head'])
+    return current
+
+
 def execute_verified(root, key, state, slot):
     record = state[key]
     if record.get('rework'):
-        feedback = evidence.feedback(state, record['pr'], record['head'])
+        feedback = rework_feedback(state, record)
         if record.get('review_key') and not feedback:
             raise failures.Blocked('review', '재작업을 요청한 리뷰가 더 이상 유효하지 않다.')
         record.update(feedback)
@@ -178,7 +190,7 @@ def execute_verified(root, key, state, slot):
     with timings.timed_stage(root, record, 'verify'):
         if record.get('rework'):
             latest = storage.load_state(root)
-            if evidence.feedback(latest, record['pr'], record['head']).get('review_key') != record.get('review_key'):
+            if rework_feedback(latest, record).get('review_key') != record.get('review_key'):
                 raise failures.Blocked('review', '검증 중 최신 리뷰가 변경됐다.')
             evidence.verify(record, evidence.targets(record, latest), record['checkpoint']['head'])
             publish_rework(root, key, record)

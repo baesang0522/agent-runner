@@ -1030,6 +1030,54 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.pushes, 1)
 
+    def check_lost_feedback_push_response_and_base_drift(self, *, new_feedback=False):
+        self.make_repo()
+        review_key = self.add_feedback()
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        verified_bases = []
+
+        def execute(root, key, task, path, state, slot=None):
+            self.assertEqual(task['review_key'], review_key)
+            if task['rework_phase'] == 'edit':
+                (path / 'coder.txt').write_text('coder change with review fix\n')
+                return self.edit_result('coder.txt')
+            self.assertIn('finding-1', task['targets'])
+            self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
+            verified_bases.append(task['base'])
+            return self.verified(path, task)
+
+        self.lose_response = True
+        with self.local_transport():
+            self.run_worker(execute)
+            record = self.state[key]
+            self.assertEqual(record['status'], 'blocked')
+            self.assertEqual(self.pr['head']['sha'], record['checkpoint']['head'])
+            self.advance_base('concurrent.txt')
+            with self.mocked_github():
+                worker.retry(self.root, key)
+            if new_feedback:
+                self.state = storage.load_state(self.root)
+                self.add_feedback(report='New finding on recovered remote SHA')
+                storage.save(self.root / 'state.json', self.state)
+            self.lose_response = False
+            self.run_worker(execute)
+        record = self.state[key]
+        if new_feedback:
+            self.assertEqual((record['status'], record['reason'], self.pushes), ('blocked', 'review', 1))
+            self.assertEqual(len(verified_bases), 1)
+            return
+        self.assertEqual((record['status'], record['base_recoveries'], self.pushes), ('done', 1, 2))
+        self.assertEqual(len(set(verified_bases)), 2)
+        self.assertEqual(record['review_key'], review_key)
+        self.assertEqual(record['checks'][-1]['head'], self.pr['head']['sha'])
+
+    def test_lost_feedback_push_response_and_base_drift_rechecks_original_finding(self):
+        self.check_lost_feedback_push_response_and_base_drift()
+
+    def test_new_feedback_blocks_base_recovery_after_lost_push_response(self):
+        self.check_lost_feedback_push_response_and_base_drift(new_feedback=True)
+
     def test_verified_push_retry_preserves_rework_and_base_budgets(self):
         key = self.start_third_rework()
 
