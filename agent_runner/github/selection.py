@@ -57,6 +57,25 @@ def trusted_pr(pr):
             and pr['base']['ref'] == context.BASE)
 
 
+def check_review_revision(task, pr, *, live=False):
+    if not trusted_pr(pr) or pr['head']['sha'] != task['head']:
+        raise failures.Blocked('sha', '검토 중 PR 상태·head가 변경됐다. 이 보고는 최신 결과가 아니다.')
+    if live or pr['base']['sha'] != task['base']:
+        if current_base() != task['base']:
+            raise failures.Blocked('base_changed')
+        if pr['base']['sha'] != task['base']:
+            raise failures.Blocked('sha')
+
+
+def check_rework_budget(task):
+    if task.get('base_recoveries', 0) > MAX_BASE_RECOVERIES:
+        raise failures.Blocked('base_limit')
+    if (task['rework_attempt'] > MAX_REWORK_ATTEMPTS
+            and (task.get('review_key') or task.get('rework_reason') == 'conflict'
+                 or 'used_rework_attempts' not in task)):
+        raise failures.Blocked('rework_limit')
+
+
 def revision_reviews(state, number, head, base):
     return ((key, review) for key, review in state.items()
             if review.get('role') == 'reviewer' and review.get('number') == number
@@ -77,7 +96,9 @@ def superseded_review(key, state):
 
 def new_review_allowed(task, state):
     _, latest = latest_review(state, task['number'], task.get('head'), task.get('base'))
-    return not latest or bool(task.get('grant') and task['grant'] != latest.get('grant'))
+    return (not latest or (latest.get('obsolete_base') and not task.get('obsolete_base')
+                           and latest.get('reason') != 'base_limit')
+            or bool(task.get('grant') and task['grant'] != latest.get('grant')))
 
 
 def replaced_review_grant(grant, review):
@@ -188,6 +209,15 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                               and managed.get('worktree') and managed.get('head') == head
                               and label_authorization(issue_number, context.LABELS['coder'],
                                                       timing=managed_timing) == managed['grant'])
+        # Carry recovery across the old review, the base update and the next independent review.
+        recovering = [r for r in state.values() if r.get('role') == 'reviewer' and r.get('number') == n
+                      and r.get('head') == head and r.get('grant') == grant
+                      and r.get('source_key') == managed_key and r.get('obsolete_base')]
+        if any(r.get('reason') == 'base_limit' for r in recovering):
+            continue
+        recoveries = max((r['base_recoveries'] for r in recovering), default=0)
+        if managed_authorized:
+            recoveries = max(recoveries, managed.get('base_recoveries', 0))
         if managed_authorized and not reapproved:
             if pending_feedback and not feedback:
                 continue
@@ -202,7 +232,8 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
             review_base = latest['base']['sha']
             _, review = latest_review(state, n, head, base)
-            if feedback_review.get('reason') == 'rework_limit' or (feedback_review.get('grant') and not grant):
+            if (feedback_review.get('reason') in ('rework_limit', 'base_limit')
+                    or (feedback_review.get('grant') and not grant)):
                 continue
             if (review.get('status') == 'blocked' and not feedback
                     and review.get('reason') in ('review', 'requirements', 'rework_limit')
@@ -220,17 +251,24 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                 key = f'rework-{n}-{head}-{base}-{managed["grant"]}'
                 if reason == 'verify_history':
                     key += '-history'
-                used = max((r['rework_attempt'] for r in reworks if r is not legacy), default=0)
-                attempt = max(used, managed.get('used_rework_attempts', 0)) + 1
+                # Old records without a measured count keep their reserved attempt.
+                used = max((r.get('used_rework_attempts', r['rework_attempt'])
+                            for r in reworks if r is not legacy), default=0)
+                used = max(used, managed.get('used_rework_attempts', 0))
+                attempt = used + 1
                 if ((not legacy and key not in state) or
                         (legacy and state.get(key) is legacy and attempt == legacy['rework_attempt']
                          and legacy.get('source_key') == managed_key and legacy.get('worktree') == managed['worktree']
                          and legacy.get('review_key') == feedback.get('review_key'))):
                     task = dict(role='coder', number=issue_number, pr=n, grant=managed['grant'],
                                 head=head, base=base, previous_head=head, rework=True,
-                                rework_reason=reason, source_key=managed_key, rework_attempt=attempt,
+                                rework_reason=reason, source_key=managed_key,
+                                rework_attempt=attempt, used_rework_attempts=used,
                                 authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
                                 worktree=managed['worktree'], **feedback)
+                    if managed.get('rework') and managed['base'] != base and not recovering:
+                        recoveries += 1
+                    task['base_recoveries'] = recoveries
                     if reason == 'verify_history':
                         task['previous_head'] = managed.get('previous_head', head)
                     task['targets'] = evidence.targets(task, history)
@@ -241,10 +279,14 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
         if not legacy and (grant or managed):
             head, base = pr['head']['sha'], pr['base']['sha']
             key = f'pr-{n}-{head}-{base}-{grant or 0}'
+            if state.get(key, {}).get('obsolete_base') and recoveries:
+                if current_base() != base:
+                    continue
+                key += f'-base-retry-{recoveries}'
             if key not in state:
                 if issue_number:
                     timing['issue'] = issue_number
-                if reapproved or (managed and managed.get('rework')):
+                if recoveries or reapproved or (managed and managed.get('rework')):
                     timing['re_review'] = True
                 if managed:
                     timing['source_key'] = managed_key
@@ -252,7 +294,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                     timing['authorized_at'] = managed.get('authorized_at') or managed_timing.get('authorized_at')
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
-                task = dict(timing, role='reviewer', number=n, grant=grant, head=head, base=base)
+                task = dict(timing, base_recoveries=recoveries, role='reviewer', number=n, grant=grant, head=head, base=base)
                 if new_review_allowed(task, state):
                     try:
                         task.update(reviewer_handoff(task, managed, history))
@@ -284,8 +326,6 @@ def validate(task, state):
         return
     if not trusted_pr(pr):
         raise failures.Blocked('permission')
-    if (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base']):
-        raise failures.Blocked('sha')
     if task.get('source_key') in storage.retired_coders(state):
         raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
     source = state.get(task.get('source_key'))
@@ -299,3 +339,4 @@ def validate(task, state):
         raise failures.Blocked('permission')
     if task.get('grant') and label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
         raise failures.Blocked('permission')
+    check_review_revision(task, pr)

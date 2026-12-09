@@ -62,7 +62,7 @@ def record_status(record, repo):
         return 'blocked', 'interrupted'
     if status == 'retry_pending':
         return 'pending', ''
-    if status == 'done' and record['role'] == 'coder' and record.get('pr'):
+    if status == 'done' and (record.get('obsolete_base') or (record['role'] == 'coder' and record.get('pr'))):
         return 'awaiting', ''
     return status, record.get('reason', '')
 
@@ -87,6 +87,10 @@ def progress(task, status):
     if task.get('rework') and task.get('rework_attempt'):
         attempt = task['rework_attempt']
         if status in ('retry_pending', 'pending', 'starting', 'running'):
+            if ('used_rework_attempts' in task and not task.get('review_key')
+                    and task.get('rework_reason') in ('behind', 'verify_history')
+                    and not task.get('transaction', {}).get('conflicts')):
+                return '기준 갱신 중' if status == 'running' else '기준 갱신 대기'
             label = '수정 중' if status == 'running' else '수정 대기'
             return f'{label} {attempt}/{failures.MAX_REWORK_ATTEMPTS}'
         if status in ('done', 'awaiting'):

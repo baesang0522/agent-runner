@@ -198,8 +198,9 @@ class ReworkTests(unittest.TestCase):
         self.assertFalse(review.get('review_completed'))
         self.assertEqual(self.candidate(), [])
 
-    def test_retry_refreshes_only_base_and_preserves_history_and_budget(self):
+    def test_legacy_retry_refreshes_only_base_and_preserves_history_and_budget(self):
         key, task = self.candidate()[0]
+        del task['used_rework_attempts']  # Pre-accounting record with unknown edit history.
         self.state[key] = dict(task, status='blocked', reason='sha')
         storage.save(self.root / 'state.json', self.state)
         data = dict(mail_root=str(self.root), projects={'test': dict(repo=context.REPO, state_dir=str(self.root))})
@@ -245,8 +246,59 @@ class ReworkTests(unittest.TestCase):
         with self.mocked_github(), self.assertRaises(failures.Blocked):
             selection.rework_pr(dict(task, head=self.pr['head']['sha']))
 
-    def test_base_update_and_feedback_share_one_attempt_budget(self):
+    def test_clean_update_after_fifth_fix_preserves_used_attempts(self):
+        self.make_repo()
+        self.state['coder']['used_rework_attempts'] = selection.MAX_REWORK_ATTEMPTS
         key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(self.merge_and_test)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'done', record.get('error'))
+        self.assertEqual(queue.progress(task, 'running'), '기준 갱신 중')
+        self.assertEqual(record['used_rework_attempts'], 5)
+        self.assertEqual(record['checkpoint']['changes'], {})
+        self.assertFalse((self.root / 'notifications.json').exists())
+
+    def test_unexpected_conflict_after_fifth_fix_never_launches_editor(self):
+        self.make_repo(conflict=True)
+        self.pr['mergeable'] = None
+        self.state['coder']['used_rework_attempts'] = 5
+        key, task = self.candidate()[0]
+        self.assertEqual(task['rework_reason'], 'behind')
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(lambda *a, **kw: self.fail('no remaining code edits'))
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason'], record['used_rework_attempts']),
+                         ('blocked', 'rework_limit', 5))
+        self.assertEqual(record['transaction']['conflicts'], ['shared.txt'])
+        self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_conflict_with_feedback_and_integration_edit_counts_once(self):
+        self.make_repo(conflict=True)
+        self.add_feedback()
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+
+        def execute(root, key, task, path, state, slot=None):
+            if task['rework_phase'] == 'edit':
+                (path / 'shared.txt').write_text('both changes')
+                (path / 'adapter.txt').write_text('integration fix')
+                return self.edit_result('shared.txt', 'adapter.txt')
+            return self.verified(path, task)
+
+        with self.local_transport():
+            self.run_worker(execute)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'done', record.get('error'))
+        self.assertEqual(record['used_rework_attempts'], 1)
+        self.assertEqual(record['checkpoint']['conflicts'], ['shared.txt'])
+        self.assertEqual(set(record['checkpoint']['changes']), {'shared.txt', 'adapter.txt'})
+
+    def test_legacy_update_with_unknown_edits_keeps_reserved_attempt(self):
+        key, task = self.candidate()[0]
+        del task['used_rework_attempts']
         self.state['coder']['superseded_by'] = key
         self.state[key] = dict(task, status='done', head='d' * 40, checks=self.passed(task, 'd' * 40))
         self.pr['head']['sha'] = 'd' * 40
@@ -808,11 +860,13 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(edit)
         self.assertEqual(self.state[key]['status'], 'blocked')
         self.assertIn('connection interrupted', self.state[key]['error'])
+        self.assertEqual(self.state[key]['used_rework_attempts'], 1)
         with self.mocked_github():
             worker.retry(self.root, key)
         with self.local_transport():
             self.run_worker(lambda root, key, task, path, state, **kw: self.verified(path, task))
         self.assertEqual(self.state[key]['status'], 'done')
+        self.assertEqual(self.state[key]['used_rework_attempts'], 1)
         self.assertEqual((self.path / 'shared.txt').read_text(), 'kept both changes\n')
         self.assertNotEqual(self.pr['head']['sha'], task['head'])
 
@@ -930,6 +984,7 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(finish)
         self.assertEqual(self.state[key]['status'], 'done', self.state[key])
         self.assertEqual((file.read_text(), self.state[key]['base_recoveries']), ('both changes\n', 1))
+        self.assertEqual(self.state[key]['used_rework_attempts'], 2)
 
     def test_unreported_file_wrong_digest_or_modified_index_cannot_be_staged(self):
         self.make_repo(conflict=True)
@@ -1211,7 +1266,7 @@ class ReworkTests(unittest.TestCase):
             worker.once(self.root, queue_id)
         self.state = storage.load_state(self.root)
 
-    def test_failure_retry_and_limit_survive_restart_with_reports_and_notifications(self):
+    def test_failed_verification_retries_same_commit_without_using_edit_budget(self):
         self.make_repo()
         key, task = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
@@ -1229,28 +1284,26 @@ class ReworkTests(unittest.TestCase):
                 self.run_worker(failed)
                 record = self.state[key]
                 self.assertEqual((record['status'], record['reason'], record['rework_attempt']),
-                                 ('blocked', 'tests', attempt))
+                                 ('blocked', 'tests', 1))
+                self.assertEqual(record['used_rework_attempts'], 0)
                 self.assertEqual(record['report_dir'], 'mock-logs')
                 self.assertEqual(self.candidate(), [])
-        self.assertEqual(calls, list(range(1, selection.MAX_REWORK_ATTEMPTS + 1)))
-        with patch.object(github, 'api') as api, self.assertRaises(failures.Blocked) as error:
-            worker.retry(self.root, key)
-        api.assert_not_called()
-        self.assertEqual(error.exception.code, 'rework_limit')
-        self.assertEqual(storage.load_state(self.root)[key], record)
-        self.assertEqual(len(list((self.root / 'history').glob('*.json'))), selection.MAX_REWORK_ATTEMPTS - 1)
+        self.assertEqual(calls, [1] * selection.MAX_REWORK_ATTEMPTS)
+        history = [json.loads(f.read_text()) for f in (self.root / 'history').glob('*.json')]
+        self.assertEqual(len(history), selection.MAX_REWORK_ATTEMPTS - 1)
+        self.assertTrue(all(old['transaction']['commit'] == record['transaction']['commit'] for old in history))
         self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), selection.MAX_REWORK_ATTEMPTS)
         self.assertNotIn('superseded_by', self.state['coder'])
 
-    def test_successful_updates_cannot_reset_per_pr_limit(self):
+    def test_successful_fixes_cannot_reset_per_pr_limit(self):
+        self.pr['mergeable'] = False
         for attempt in range(1, selection.MAX_REWORK_ATTEMPTS + 1):
             key, task = self.candidate()[0]
             self.assertEqual(task['rework_attempt'], attempt)
             self.state[task['source_key']]['superseded_by'] = key
             head = str(attempt) * 40
-            self.state[key] = dict(task, status='done', head=head)
+            self.state[key] = dict(task, status='done', head=head, used_rework_attempts=attempt)
             self.pr['head']['sha'] = head
-            self.pr['base']['sha'] = str(attempt + 3) * 40
         storage.save(self.root / 'state.json', self.state)
         key, task = self.candidate()[0]
         self.assertEqual(task['rework_attempt'], selection.MAX_REWORK_ATTEMPTS + 1)
@@ -1572,7 +1625,7 @@ class ReworkTests(unittest.TestCase):
         with self.mocked_github():
             worker.retry(self.root, key)
         retry = storage.load_state(self.root)[key]
-        self.assertEqual((retry['rework_attempt'], retry['base_recoveries']), (3, 2))
+        self.assertEqual((retry['rework_attempt'], retry['base_recoveries']), (3, 1))
         with self.local_transport():
             self.run_worker(self.merge_and_test, self.queue_id)
         self.assertEqual(self.state[key]['status'], 'done')
@@ -1954,8 +2007,9 @@ class ReworkTests(unittest.TestCase):
 
             with self.local_transport():
                 self.run_worker(finish_stale_review)
-            self.assertEqual(self.state[old_key]['status'], 'blocked')
-            self.assertIn('최신 결과', self.state[old_key]['error'])
+            self.assertEqual(self.state[old_key]['status'], 'done')
+            self.assertEqual(self.state[old_key]['base_recoveries'], 1)
+            self.assertFalse((self.root / 'notifications.json').exists())
             self.assertFalse(self.state[old_key].get('review_verified'))
         key, task = self.candidate()[0]
         if base_moves_during_review:
@@ -2205,9 +2259,11 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(lambda *a, **kw: self.fail('hook failed'))
         self.assertEqual(self.state[key]['reason'], 'tests')
         self.assertIn('AssertionError', self.state[key]['error'])
-        with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
+        with self.mocked_github():
             worker.retry(self.root, key)
-        self.assertEqual(error.exception.code, 'rework_limit')
+        retry = storage.load_state(self.root)[key]
+        self.assertEqual(retry['transaction']['phase'], 'merge_hooks')
+        self.assertEqual(retry['used_rework_attempts'], 0)
         control.assert_not_called()
         self.assertEqual(self.pr['head']['sha'], task['head'])
 
@@ -2261,9 +2317,9 @@ class ReworkTests(unittest.TestCase):
             worker.retry(self.root, key)
             self.run_worker(execute)
         self.assertEqual((phases, self.state[key]['status']), (['edit', 'verify'], 'done'))
-        self.assertEqual(self.state[key]['rework_attempt'], 2)
+        self.assertEqual(self.state[key]['used_rework_attempts'], 1)
 
-    def test_timeout_after_environment_recovery_exhausts_last_attempt(self):
+    def test_timeout_after_environment_recovery_retries_same_verification(self):
         self.make_repo()
         key, task = self.candidate()[0]
         self.state[key] = dict(task, status='retry_pending', rework_attempt=selection.MAX_REWORK_ATTEMPTS)
@@ -2289,11 +2345,13 @@ class ReworkTests(unittest.TestCase):
             worker.retry(self.root, key)
             self.run_worker(timeout)
             self.assertEqual(self.state[key]['reason'], 'timeout')
-            with self.assertRaises(failures.Blocked) as error:
-                worker.retry(self.root, key)
-            self.assertEqual(error.exception.code, 'rework_limit')
+            commit = self.state[key]['transaction']['commit']
+            worker.retry(self.root, key)
             self.run_worker(timeout)
-        self.assertEqual(calls, ['verify'])
+            self.assertEqual(self.state[key]['reason'], 'timeout')
+            self.assertEqual(self.state[key]['transaction']['commit'], commit)
+            self.assertEqual(self.state[key]['used_rework_attempts'], 0)
+        self.assertEqual(calls, ['verify', 'verify'])
         self.assertTrue(any(json.loads(f.read_text()).get('environment_failure') == failure
                             for f in (self.root / 'history').glob('*.json')))
 
@@ -2626,6 +2684,7 @@ class ReworkTests(unittest.TestCase):
     def test_reopened_budget_notifies_again_without_repeating_legacy_delivery(self):
         limit = selection.MAX_REWORK_ATTEMPTS
         self.state['coder']['used_rework_attempts'] = limit
+        self.pr['mergeable'] = False
         with self.mocked_github():
             worker.discover(self.root, self.state)
         key, = (k for k, r in self.state.items() if r.get('reason') == 'rework_limit')
@@ -2827,6 +2886,78 @@ class ReworkTests(unittest.TestCase):
         self.assertFalse(any(job['progress'] for job in snapshot['tasks']))
         self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 1)
 
+    def test_repeated_review_only_base_changes_stop_without_editing(self):
+        self.state.clear()
+        self.review_grant = 2
+        storage.save(self.root / 'state.json', self.state)
+        checked = []
+
+        def drift(root, key, task, path, state, **kwargs):
+            checked.append((task['base'], task['base_recoveries']))
+            self.pr['base']['sha'] = ('1' if len(checked) % 2 else 'b') * 40
+            return dict(outcome='done', verdict='clear', coverage='preserved',
+                        coverage_evidence='old base only', report='review'), 'review-logs'
+
+        with patch.object(repository, 'prepare', return_value=self.path):
+            for i in range(selection.MAX_BASE_RECOVERIES + 1):
+                self.run_worker(drift)
+                self.assertEqual((self.root / 'notifications.json').exists(), i == 2)
+        self.assertEqual(checked, [('b' * 40, 0), ('1' * 40, 1), ('b' * 40, 2)])
+        self.assertEqual(self.candidate(), [])
+        self.assertEqual(list(self.state.values())[-1]['reason'], 'base_limit')
+        self.assertTrue(all(r['role'] == 'reviewer' and not r['review_verified'] for r in self.state.values()))
+
+    def test_ci_retry_on_same_revision_preserves_review_and_code_budget(self):
+        self.make_repo()
+        self.behind = 0
+        self.state['coder']['used_rework_attempts'] = 5
+        storage.save(self.root / 'state.json', self.state)
+        clear = dict(outcome='done', verdict='clear', coverage='preserved',
+                     coverage_evidence='tested current revision', report='clear')
+        key, _ = self.candidate()[0]
+        with self.local_transport(), patch.object(verification, 'ci_gate', side_effect=failures.Blocked('ci')) as ci:
+            self.run_worker(lambda *args, **kw: (clear, 'review-logs'))
+            self.assertEqual((self.state[key]['reason'], self.state[key]['review_verified']), ('ci', True))
+            worker.retry(self.root, key)
+            self.run_worker(lambda *args, **kw: self.fail('same revision was already reviewed'))
+        self.assertEqual(ci.call_count, 2)
+        self.assertEqual(self.state['coder']['used_rework_attempts'], 5)
+        self.assertFalse(self.state[key].get('merge_attempted'))
+
+    def test_base_changes_after_ci_requires_new_review_before_merge(self):
+        self.make_repo()
+        self.behind = 0
+        storage.save(self.root / 'state.json', self.state)
+        reviews = []
+
+        def clear(root, key, task, *args, **kwargs):
+            reviews.append((task['head'], task['base']))
+            return dict(outcome='done', verdict='clear', coverage='preserved',
+                        coverage_evidence='tested both SHAs', merge_title='fix: 테스트', report='clear'), 'review-logs'
+
+        def concurrent_merge(task):
+            self.advance_base('other.txt')
+            self.behind = 1
+
+        with self.local_transport(), patch.object(verification, 'ci_gate') as ci, \
+                patch.object(verification, 'review_gate', side_effect=concurrent_merge), \
+                patch.object(verification, 'merged_pr') as merged:
+            self.run_worker(clear)
+            ci.assert_called_once()
+            merged.assert_not_called()
+            old = list(self.state.values())[-1]
+            self.assertEqual((old['status'], old['review_verified'], old['base_recoveries']), ('done', False, 1))
+            self.assertFalse(old.get('merge_attempted'))
+            self.assertEqual(old['timing']['stages'][-1]['status'], 'awaiting')
+            self.run_worker(self.merge_and_test)
+            context.PROJECT['auto_merge'] = False
+            self.run_worker(clear)
+        latest = list(self.state.values())[-1]
+        self.assertTrue(latest['review_verified'])
+        self.assertEqual(reviews[-1], (self.pr['head']['sha'], self.pr['base']['sha']))
+        self.assertNotEqual(reviews[0], reviews[-1])
+        self.assertFalse((self.root / 'notifications.json').exists())
+
     def test_clean_base_update_then_fresh_detached_review_in_temporary_git(self):
         self.check_update_and_review(conflict=False, base_moves_during_review=True)
 
@@ -2874,6 +3005,7 @@ class ReworkTests(unittest.TestCase):
             self.run_worker(lambda root, key, task, path, state, **kw: self.verified(path, task))
         self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
         self.assertEqual(self.state[key]['head'], task['base'])
+        self.assertEqual(self.state[key]['used_rework_attempts'], 0)
         self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), task['base'])
 
     def test_base_cannot_overwrite_ignored_cache_contents(self):

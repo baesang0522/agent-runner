@@ -178,12 +178,12 @@ class LifecycleTests(unittest.TestCase):
                 patch.object(verification, 'review_gate'), patch.object(system, 'run') as run, \
                 self.assertRaises(failures.Blocked) as error:
             lifecycle.finalize(self.root, 'review', {'review': task()})
-        self.assertEqual(error.exception.code, 'sha')
+        self.assertEqual(error.exception.code, 'base_changed')
         run.assert_not_called()
 
     def test_failed_gate_never_merges_or_cleans(self):
         for gate, reason in [('ci_gate', 'ci'), ('review_gate', 'review')]:
-            with self.subTest(gate=gate), patch.object(github, 'api', return_value=pr()), \
+            with self.subTest(gate=gate), patch.object(selection, 'current_base', return_value=B), patch.object(github, 'api', return_value=pr()), \
                     patch.object(verification, 'ci_gate'), patch.object(verification, 'review_gate'), patch.object(verification, 'verify_result'), \
                     patch.object(verification, gate, side_effect=failures.Blocked(reason)), patch.object(system, 'run') as run, \
                     patch.object(worktrees, 'cleanup') as clean, self.assertRaises(failures.Blocked):

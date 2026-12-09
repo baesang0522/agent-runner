@@ -95,7 +95,8 @@ CI 통과를 위해 기존 테스트를 삭제·skip하거나 단언을 완화�
 기존 검증 대상, 변경 근거, 대체 검증 위치·결과 또는 제거가 정당한 이유를 보고한다.
 '''
         if task.get('rework'):
-            common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 시도: {task['rework_attempt']}/{MAX_REWORK_ATTEMPTS}.
+            used = task.get('used_rework_attempts', task['rework_attempt'] - 1)
+            common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 사용한 코드 수정 횟수: {used}/{MAX_REWORK_ATTEMPTS}.
 기존 Issue #{task['number']}·PR·브랜치·Worktree를 재사용한다. 새 PR을 만들지 않는다.
 시작 head: {task['head']}, 반영할 {context.BASE} base: {task['base']}, 승인 이벤트: {task['grant']}.
 작업 시작에 Issue·PR·승인과 원격 시작 head를 확인한다. push 직전의 재확인과 일반 push는 실행기가 담당한다.

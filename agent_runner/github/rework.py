@@ -264,7 +264,10 @@ def remember_progress(root, key, task):
         if changes is None:
             return
         checked_manifest(path, names, tx['conflicts'], changes)
-    tx['files'] = file_state(path, names)
+    files = file_state(path, names)
+    if files != tx['files'] and 'used_rework_attempts' in task:
+        task['used_rework_attempts'] = task['rework_attempt']
+    tx['files'] = files
     storage.save_task(root, key, task)
 
 
@@ -292,6 +295,8 @@ def commit(root, key, task, changes):
             # The separator alone is also a valid Setext heading underline.
             if b'\0' in data or re.search(marker, data, re.M):
                 raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
+    if 'used_rework_attempts' in task and manifest:
+        task['used_rework_attempts'] = task['rework_attempt']
     tx.update(files=file_state(path, names), edit_changes=changes)
     storage.save_task(root, key, task)
     selection.rework_pr(task, refresh_base=True)
