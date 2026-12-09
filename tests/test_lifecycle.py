@@ -287,6 +287,19 @@ class LifecycleTests(unittest.TestCase):
             self.assertFalse(system.recorded_pid_alive(record, 'codex_pid'))
         group.assert_called_once_with(123, 0)
 
+    def test_missing_captured_start_still_protects_a_leaderless_codex_group(self):
+        with patch.object(system, 'process_started_at', return_value=None):
+            codex_record = system.process_record(123, 'codex_pid')
+            worker_record = system.process_record(123, 'worker_pid')
+            with patch.object(os, 'killpg') as group:
+                self.assertTrue(system.recorded_pid_alive(codex_record, 'codex_pid'))
+                self.assertFalse(system.recorded_pid_alive(worker_record, 'worker_pid'))
+            group.assert_called_once_with(123, 0)
+        with (patch.object(system, 'process_started_at', return_value=1_800_000_000_000_000),
+              patch.object(os, 'killpg') as group):
+            self.assertFalse(system.recorded_pid_alive(codex_record, 'codex_pid'))
+            group.assert_not_called()
+
     def test_timeout_stops_child_and_sleep_prevention(self):
         mail.configure(self.root, 'a@example.com', 'b@example.com', 1)
         process, awake = MagicMock(pid=123), MagicMock()

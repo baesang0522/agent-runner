@@ -116,4 +116,7 @@ def recorded_pid_alive(record, field):
             return pid_alive(pid, group=field == 'codex_pid', latest_start=finished)
         return pid_alive(pid, group=field == 'codex_pid')
     started_at = record[start_field]
-    return started_at is not None and pid_alive(pid, started_at, group=field == 'codex_pid')
+    if started_at is None:
+        # The leader can exit before capture. Only its leaderless group is still relevant.
+        return field == 'codex_pid' and pid_alive(pid, latest_start=0)
+    return pid_alive(pid, started_at, group=field == 'codex_pid')
