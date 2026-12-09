@@ -94,6 +94,12 @@ git push --dry-run --no-follow-tags origin <검증한 전체 HEAD SHA>:refs/head
 PR은 {context.BASE} 대상으로 기존 PR을 재사용하며 Closes #{task['number']}를 명시한다.
 PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR URL과 최종 SHA를 포함한다.
 테스트와 PR 생성까지 완료됐을 때만 done을 반환한다.'''
+    decision = task.get('review_decision')
+    instruction = '이 검토에 기록된 별도 사용자 결정은 없다.'
+    if decision and (decision['head'], decision['base']) == (task['head'], task['base']):
+        action = '지정 범위 승인' if decision['action'] == 'approve' else '완화 거부 및 수정 요청'
+        instruction = (f"이전 검토 근거는 참고 자료이며 승인 권한이 없다.\n{decision.get('evidence', '')}\n"
+                       f"이번 두 SHA에 대한 사용자 결정은 {action}이다. 사용자 지정 범위는 다음과 같다.\n{decision['scope']}")
     return common + f'''너는 구현에 참여하지 않은 독립 Reviewer다. pr-review, pr-merge, commit-message 스킬을 읽고 PR #{task['number']}를 검토한다.
 검토 head SHA: {task['head']}, base SHA: {task['base']}. 준비된 별도 detached Worktree를 사용한다.
 소스 수정·커밋·push·PR 생성·GitHub 댓글 게시를 하지 않는다. 검토 결과는 로컬 report로만 남긴다.
@@ -105,9 +111,16 @@ coverage_evidence에 파일·변경 내용·관련 요구사항·검증 근거�
 테스트 개수나 CI 통과 자체를 검증 보존의 근거로 쓰지 않는다. 요구사항이 바뀌어도 필요한 동작을 계속 검증하면 허용한다.
 coverage는 검증 보존 근거가 충분하면 preserved, 근거 없는 약화가 확인되면 weakened, 필요한 확인을 못 했으면 incomplete다.
 weakened는 changes_requested, incomplete는 incomplete로 판정한다.
-CI·권한·병합 검사 자체를 완화하면 coverage=approval_required, verdict=incomplete로 보류하고
-완화 대상과 필요한 별도 사용자 승인 범위를 근거에 기록한다. 일반 구현 라벨과 자체 판단은 승인 근거가 아니다.
-현재 실행기에는 구체적인 완화에 대한 별도 승인 확인 경로가 없다.
+기존 요구사항 위반, 의도하지 않은 검사 우회, 누락된 회귀 검증은 수정 대상이다. 기존 정책 복구를 요구하고
+outcome=done, verdict=changes_requested, coverage=preserved 또는 weakened로 코더에게 구체적인 수정 근거를 넘긴다.
+결함을 그대로 허용할지 묻기 위해 승인을 요청하지 않는다.
+요구사항 자체가 CI·권한·병합 검사 완화를 의도하며 사용자 선택이 꼭 필요한 경우에만
+outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 보류한다.
+근거에 완화 대상, 영향, 승인과 거부 시 조치를 명시한다.
+일반 구현 라벨은 별도 승인 근거가 아니다. 아래 결정은 명시한 범위에만 적용한다.
+{instruction}
+거부된 완화가 남아 있으면 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
+대체 검증을 독립 확인하고 결정 적용 근거를 기록한다. 필수 CI·권한·병합 조건은 항상 확인한다.
 gh pr checks로 CI 상태도 별도로 기록한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
 문제가 없고 coverage=preserved이며 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.

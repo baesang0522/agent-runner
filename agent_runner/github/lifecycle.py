@@ -8,6 +8,11 @@ from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, state as storage, system
 
 
+def review_time(record):
+    # A merge retry replaces started_at even though the independent verdict is unchanged.
+    return record.get('review_started_at', record.get('started_at') or record.get('finished_at') or '')
+
+
 def finalize(root, key, state):
     task = state[key]
     # A timed-out merge response may have succeeded remotely. Never merge twice on retry.
@@ -23,6 +28,12 @@ def finalize(root, key, state):
             raise failures.Blocked('review')
         if not task.get('review_verified') or not verification.review_has_coverage(task):
             raise failures.Blocked('review')
+        if any(other_key != key and review.get('role') == 'reviewer'
+               and review.get('number') == task['number']
+               and (review.get('head'), review.get('base')) == (task['head'], task['base'])
+               and review_time(review) >= review_time(task)
+               for other_key, review in state.items()):
+            raise failures.Blocked('review', '같은 PR과 SHA에 더 최근의 독립 검토가 있어 이전 판정으로 병합할 수 없다.')
         if not context.PROJECT.get('auto_merge', False):
             task.update(status='done', stage='review', review_only=True)
             return

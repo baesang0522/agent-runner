@@ -52,13 +52,14 @@ def archive(root, key, record):
     storage.save(history / f'{key}-{time.time_ns()}.json', record)
 
 
-def check_handoff(root, task):
-    selection.rework_pr(task)
+def check_handoff(root, task, *, refresh_base=False):
+    pr = selection.rework_pr(task, refresh_base=refresh_base)
     if queue.approval_time(task.get('authorized_at')) is None:
         raise failures.Blocked('permission', '구현 승인 시각을 확인하지 못했다.')
     if task['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
         raise failures.Blocked('rework_limit')
     repository.check_rework_tree(root, task, task['head'])
+    return pr['base']['sha']
 
 
 def queue_rework(state, key, task):
@@ -310,6 +311,8 @@ def once(root, queue_id=None):
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
+            if resume:
+                record['review_started_at'] = lifecycle.review_time(task)
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
@@ -329,6 +332,7 @@ def once(root, queue_id=None):
             else:
                 record.pop('requested_model', None)
                 if task['role'] == 'reviewer':
+                    record['review_started_at'] = record['started_at']
                     for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                         record.pop(field, None)
                 try:
@@ -407,7 +411,13 @@ def once(root, queue_id=None):
                     queued['task'] = dict(record)
 
 
-def retry(root, key):
+def approval_request(record):
+    if (record.get('role') == 'reviewer' and record.get('status') == 'blocked'
+            and record.get('coverage') == 'approval_required' and record.get('reason') == 'requirements'):
+        return record.get('finished_at')
+
+
+def retry(root, key, *, decision=None, scope='', request=None):
     common = context.MAIL_ROOT or root
     with storage.locked(queue.folder(common), wait=True), storage.locked(root):
         state = storage.load_state(root)
@@ -417,7 +427,18 @@ def retry(root, key):
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         updates = {}
-        if selection.old_limit(record):
+        if decision is not None:
+            if not request or approval_request(record) != request:
+                raise ValueError('승인 요청이 바뀌었어. 최신 작업 상세를 확인해 줘.')
+            if decision not in ('approve', 'reject') or not scope.strip():
+                raise ValueError('승인 범위 또는 수정 요구를 입력해 줘.')
+            selection.validate(record, state)
+            if selection.current_base() != record['base']:
+                raise failures.Blocked('sha')
+            updates['review_decision'] = dict(action=decision, scope=scope.strip(), request=request,
+                                              evidence=record.get('coverage_evidence', ''),
+                                              head=record['head'], base=record['base'], at=storage.stamp())
+        elif selection.old_limit(record):
             followup = next((t for k, t in selection.candidates(state, only_pr=record['pr']) if k == key), None)
             if not followup:
                 raise failures.Blocked('review')
@@ -425,6 +446,8 @@ def retry(root, key):
             updates = followup
         elif record.get('checkpoint'):
             updates = recovery_target(root, record)
+        elif record.get('rework') and record.get('queued_at') and not record.get('started_at'):
+            updates = dict(base=check_handoff(root, record, refresh_base=True))
         elif record.get('rework'):
             if record['rework_attempt'] >= selection.MAX_REWORK_ATTEMPTS:
                 raise failures.Blocked('rework_limit')
@@ -432,6 +455,10 @@ def retry(root, key):
             updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1)
         timings.interrupt_timing(root, record)
         archive(root, key, record)
+        if approval_request(record):
+            record.pop('review_decision', None)
+            record.pop('review_verified', None)
+            record.pop('review_completed', None)
         record.pop('external', None)
         record.update(updates, retry_requested_at=storage.stamp(), status='retry_pending')
         storage.save(root / 'state.json', state)

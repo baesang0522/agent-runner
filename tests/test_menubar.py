@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_runner.execution import worker
+from agent_runner.execution import prompts, worker
 from agent_runner.github import client as github, selection
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration
@@ -38,6 +38,44 @@ class MenuBarTests(unittest.TestCase):
         with patch.object(bridge, 'service_status', return_value='ready'):
             return bridge.snapshot(self.config)
 
+    def test_review_decision_is_scoped_and_queues_fresh_review(self):
+        request = '2026-12-09T01:00:00+00:00'
+        record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
+                      coverage='approval_required', finished_at=request, head='head', base='base',
+                      coverage_evidence='검사 변경 범위', verdict='incomplete')
+        for action, label in [('approve', '지정 범위 승인'), ('reject', '완화 거부 및 수정 요청')]:
+            with self.subTest(action=action):
+                storage.save(self.state / 'state.json', {'review': record})
+                job = self.snapshot()['tasks'][0]
+                self.assertEqual(job['approval_request'], request)
+                args = ['bridge', '--config', str(self.config), 'decide', '--id', job['id'],
+                        '--decision', action, '--scope', '이번 검사 변경만', '--request', request]
+                with patch('sys.argv', args), patch.object(selection, 'validate') as validate, \
+                        patch.object(selection, 'current_base', return_value='base'), redirect_stdout(io.StringIO()):
+                    self.assertEqual(bridge.main(), 0)
+                    self.assertEqual(bridge.main(), 1)
+                validate.assert_called_once()
+                task = storage.load_state(self.state)['review']
+                self.assertEqual(task['status'], 'retry_pending')
+                self.assertFalse(task.get('review_verified'))
+                prompt = prompts.prompt(task, self.root)
+                self.assertIn(label, prompt)
+                self.assertIn('이번 검사 변경만', prompt)
+                self.assertNotIn('이번 검사 변경만', prompts.prompt(dict(task, head='new'), self.root))
+
+    def test_stale_or_empty_decision_cannot_resume_review(self):
+        record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
+                      coverage='approval_required', finished_at='latest', head='head', base='base')
+        storage.save(self.state / 'state.json', {'review': record})
+        with self.assertRaises(ValueError):
+            worker.retry(self.state, 'review', decision='approve', scope='조건', request='old')
+        with self.assertRaises(ValueError):
+            worker.retry(self.state, 'review', decision='approve', scope=' ', request='latest')
+        with patch.object(selection, 'validate'), patch.object(selection, 'current_base', return_value='changed'), \
+                self.assertRaises(RuntimeError):
+            worker.retry(self.state, 'review', decision='approve', scope='조건', request='latest')
+        self.assertEqual(storage.load_state(self.state)['review'], record)
+
     def repository(self, remote='git@github.com:example/new.git'):
         folder = self.root / 'source'
         folder.mkdir()
@@ -65,6 +103,17 @@ class MenuBarTests(unittest.TestCase):
                 self.assertEqual((job['status'], job['progress'], result['queue'][0]['progress']),
                                  (status, label, label))
                 self.assertEqual((job['review_report'], job['coverage_evidence']), ('finding', 'evidence'))
+
+    def test_limit_before_start_replaces_earlier_rework_progress(self):
+        source = dict(role='coder', number=9, pr=10, status='done', started_at='1')
+        stopped = dict(role='coder', number=9, pr=10, source_key='source', rework=True,
+                       rework_attempt=selection.MAX_REWORK_ATTEMPTS + 1, status='blocked',
+                       reason='rework_limit', finished_at='2')
+        storage.save(self.state / 'state.json', dict(source=source, stopped=stopped))
+        result = self.snapshot()
+        job, = result['tasks']
+        self.assertEqual((job['status'], job['started_at']), ('blocked', '2'))
+        self.assertEqual(job['status'], result['queue'][0]['status'])
 
     def test_live_stage_uses_latest_metric_and_snapshot_does_not_write_or_call_github(self):
         record = dict(role='coder', number=12, status='running', stage='coder', started_at=storage.stamp())

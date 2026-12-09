@@ -395,6 +395,25 @@ class ReworkTests(unittest.TestCase):
         self.assertTrue((self.root / 'notifications.json').exists())
         self.assertEqual(self.candidate(), [])
 
+    def test_merge_retry_preserves_review_order_after_newer_rejection(self):
+        self.behind = 0
+        rejected = self.add_feedback(reason='rework_limit', started_at='2026-12-02')
+        self.state['old'] = dict(self.state[rejected], started_at='2026-12-01', reason='ci',
+                                 stage='ci', verdict='clear', review_verified=True, worktree=str(self.path))
+        storage.save(self.root / 'state.json', self.state)
+        with patch.object(verification, 'verify_result', return_value={}), \
+                patch.object(verification, 'ci_gate', side_effect=failures.Blocked('ci')) as ci:
+            for _ in range(2):
+                worker.retry(self.root, 'old')
+                self.run_worker(lambda *args, **kwargs: self.fail('unexpected model call'))
+                self.assertEqual(self.state['old']['reason'], 'review')
+                ci.assert_not_called()
+            self.state[rejected]['head'] = 'f' * 40
+            storage.save(self.root / 'state.json', self.state)
+            worker.retry(self.root, 'old')
+            self.run_worker(lambda *args, **kwargs: self.fail('unexpected model call'))
+            ci.assert_called_once()
+
     def test_pending_or_failed_rework_blocks_old_merge_retry_but_not_merged_cleanup(self):
         key, rework = self.candidate()[0]
         old = dict(role='reviewer', number=10, head=rework['head'], base=rework['base'],
@@ -893,6 +912,29 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(calls, [4])
         self.assertEqual((self.state[key]['status'], self.state[key]['reason']), ('blocked', 'tests'))
         self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 2)
+
+    def test_unstarted_final_fix_rechecks_tree_and_keeps_its_attempt(self):
+        self.make_repo()
+        self.behind = 0
+        self.add_feedback()
+        key, task = self.candidate()[0]
+        task['rework_attempt'] = selection.MAX_REWORK_ATTEMPTS
+        worker.queue_rework(self.state, key, task)
+        dirty = self.path / 'untracked.txt'
+        dirty.write_text('pending')
+        with self.mocked_github():
+            worker.discover(self.root, self.state)
+            self.assertEqual(self.state[key]['reason'], 'operation')
+            storage.save(self.root / 'state.json', self.state)
+            with self.assertRaises(failures.Blocked) as error:
+                worker.retry(self.root, key)
+            self.assertEqual(error.exception.code, 'operation')
+            dirty.unlink()
+            self.live_base = 'f' * 40
+            worker.retry(self.root, key)
+        saved = storage.load_state(self.root)[key]
+        self.assertEqual((saved['status'], saved['rework_attempt']), ('retry_pending', task['rework_attempt']))
+        self.assertEqual(saved['base'], self.live_base)
 
     def test_scan_revocation_blocks_waiting_feedback_and_alerts_once(self):
         self.make_repo()

@@ -26,6 +26,7 @@ struct Job: Decodable, Identifiable, Sendable {
     let external: ExternalStatus?
     let reviewReport: String?
     let coverageEvidence: String?
+    let approvalRequest: String?
     let executionStatus: String?
     let status: String
     let progress: String?
