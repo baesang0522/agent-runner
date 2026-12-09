@@ -1631,7 +1631,7 @@ class ReworkTests(unittest.TestCase):
         for row in record['checks']:
             del row['root_cause'], row['related_paths']
         storage.save(self.root / 'state.json', self.state)
-        with self.mocked_github():
+        with self.mocked_github(), self.local_transport():
             worker.retry(self.root, key)
         self.fail_push = False
         return key, record['checks']
@@ -1658,13 +1658,14 @@ class ReworkTests(unittest.TestCase):
         def refresh(delay):
             self.pr['head']['sha'] = published
 
-        with (patch.object(verification.time, 'sleep', side_effect=refresh) as wait, self.local_transport()):
+        with patch.object(verification, 'time') as clock, self.local_transport():
+            clock.sleep.side_effect = refresh
             self.run_worker(lambda *a, **kw: self.fail('Coder ran twice'))
         self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
         self.assertEqual(self.pushes, 1)
         self.assertEqual(self.state[key]['checks'], checks)
         self.assertEqual(self.state[key]['push_retries'], selection.MAX_PUSH_RETRIES)
-        wait.assert_called_once_with(1)
+        clock.sleep.assert_called_once_with(1)
 
     def test_published_checkpoint_rejects_changed_git_ref_even_when_pr_reports_expected_sha(self):
         key, _ = self.legacy_finding_checkpoint(published=True)
@@ -1780,13 +1781,13 @@ class ReworkTests(unittest.TestCase):
             return self.merge_and_test(root, key, task, path, state, **kwargs)
 
         with patch.object(self, 'pages', side_effect=stale_list), patch.object(self, 'api', side_effect=stale_detail), \
-                patch.object(verification.time, 'sleep') as wait, self.local_transport():
+                patch.object(verification, 'time') as clock, self.local_transport():
             self.run_worker(execute, self.queue_id)
         record = self.state[key]
         self.assertEqual(record['status'], 'done', record)
         self.assertEqual(record['head'], self.pr['head']['sha'])
         self.assertEqual((record['rework_attempt'], self.pushes, phases), (3, 1, ['verify']))
-        self.assertEqual([call.args for call in wait.call_args_list], [(1,), (2,)])
+        self.assertEqual([call.args for call in clock.sleep.call_args_list], [(1,), (2,)])
 
     def test_post_push_head_lag_does_not_accept_a_changed_git_ref(self):
         key = self.start_third_rework()
@@ -1802,13 +1803,13 @@ class ReworkTests(unittest.TestCase):
             return response
 
         with patch.object(self, 'pages', side_effect=stale_list), \
-                patch.object(verification.time, 'sleep') as wait, self.local_transport():
+                patch.object(verification, 'time') as clock, self.local_transport():
             self.run_worker(self.merge_and_test, self.queue_id)
         record = self.state[key]
         self.assertEqual((record['status'], record['reason'], self.pushes), ('blocked', 'sha', 1))
         self.assertIn('원격 브랜치', record['error'])
         self.assertEqual(record['checkpoint']['head'], record['push_head'])
-        wait.assert_not_called()
+        clock.sleep.assert_not_called()
 
     def test_verified_push_retry_preserves_rework_and_base_budgets(self):
         key = self.start_third_rework()
