@@ -48,10 +48,10 @@ def rework_environment(root, task):
         yield env
 
 
-def codex_command(path, output, schema, model='', *, rework=False):
+def codex_command(path, output, schema, model='', *, rework=False, report_only=False):
     permissions = ['--approve-for-me']
     if rework:
-        permissions = ['--sandbox', 'workspace-write', '-c', 'approval_policy="never"']
+        permissions = ['--sandbox', 'read-only' if report_only else 'workspace-write', '-c', 'approval_policy="never"']
     return ['codex', 'exec', *permissions,
             *AUTH_OPTIONS, *(['--model', model] if model else []),
             '-c', 'sandbox_workspace_write.network_access=true',
@@ -119,7 +119,7 @@ def execute(root, key, task, path, state, slot=None):
     with environment as env, (folder / 'execution.log').open('w') as log:
         print(f'{role} 요청 모델: {requested}', file=log, flush=True)
         state[key].update(requested_model=model, report_dir=str(folder))
-        command = codex_command(path, output, schema, model, rework=rework)
+        command = codex_command(path, output, schema, model, rework=rework, report_only=task.get('report_only', False))
         process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                    stdout=log, stderr=log, text=True, env=env, start_new_session=True,
                                    pass_fds=(slot[1],) if slot else ())

@@ -157,10 +157,9 @@ def tested_commit(root, task, head):
 def prepare(root, task):
     repo = root / 'repository'
     if task.get('rework'):
-        if task['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
-            raise failures.Blocked('rework_limit')
         check_state_location(root)
-        selection.rework_pr(task, refresh_base=bool(task.get('transaction')))
+        pr = selection.rework_pr(task, refresh_base=bool(task.get('transaction')))
+        selection.check_rework_budget(task, pr)
         guard_config(repo)
     if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
         raise RuntimeError('전용 저장소 원격이 예상과 다르다.')
@@ -190,8 +189,7 @@ def prepare(root, task):
             system.run('git', 'worktree', 'add', '--no-track', '-b', branch, str(path), f'origin/{context.BASE}', cwd=repo)
     else:
         pr = github.api(f'repos/{context.REPO}/pulls/{n}')
-        if not selection.trusted_pr(pr) or pr['head']['sha'] != task['head'] or pr['base']['sha'] != task['base']:
-            raise RuntimeError('검토 대상 PR 상태 또는 SHA가 변경됐다.')
+        selection.check_review_revision(task, pr)
         if task['grant'] and selection.label_authorization(n, context.LABELS['reviewer']) != task['grant']:
             raise RuntimeError('리뷰 실행 라벨 승인이 변경됐다.')
         # FETCH_HEAD is shared by worktrees; fetch and use the verified SHA directly.

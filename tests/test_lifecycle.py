@@ -178,12 +178,12 @@ class LifecycleTests(unittest.TestCase):
                 patch.object(verification, 'review_gate'), patch.object(system, 'run') as run, \
                 self.assertRaises(failures.Blocked) as error:
             lifecycle.finalize(self.root, 'review', {'review': task()})
-        self.assertEqual(error.exception.code, 'sha')
+        self.assertEqual(error.exception.code, 'base_changed')
         run.assert_not_called()
 
     def test_failed_gate_never_merges_or_cleans(self):
         for gate, reason in [('ci_gate', 'ci'), ('review_gate', 'review')]:
-            with self.subTest(gate=gate), patch.object(github, 'api', return_value=pr()), \
+            with self.subTest(gate=gate), patch.object(selection, 'current_base', return_value=B), patch.object(github, 'api', return_value=pr()), \
                     patch.object(verification, 'ci_gate'), patch.object(verification, 'review_gate'), patch.object(verification, 'verify_result'), \
                     patch.object(verification, gate, side_effect=failures.Blocked(reason)), patch.object(system, 'run') as run, \
                     patch.object(worktrees, 'cleanup') as clean, self.assertRaises(failures.Blocked):
@@ -210,6 +210,28 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 'review')
             run.assert_not_called()
             ci.assert_not_called()
+
+    def test_merge_command_failure_reconciles_remote_result_without_resubmission(self):
+        for merged in (True, False):
+            with self.subTest(merged=merged):
+                state = {'review': task(grant=7)}
+                responses = [pr(), pr(), {'object': {'sha': B}}, pr(merged)]
+                responses.append(pr(True) if merged else {'object': {'sha': B}})
+                with patch.object(github, 'api', side_effect=responses), \
+                        patch.object(selection, 'label_authorization', return_value=7), \
+                        patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \
+                        patch.object(verification, 'review_gate'), patch.object(system, 'on_ac_power', return_value=True), \
+                        patch.object(system, 'run', side_effect=RuntimeError('merge response failed')) as merge, \
+                        patch.object(worktrees, 'cleanup') as clean:
+                    if merged:
+                        lifecycle.finalize(self.root, 'review', state)
+                        self.assertEqual(state['review']['merge_commit'], pr(True)['merge_commit_sha'])
+                        clean.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'merge response failed'):
+                            lifecycle.finalize(self.root, 'review', state)
+                        clean.assert_not_called()
+                    merge.assert_called_once()
 
     def test_lost_merge_response_retry_only_cleans(self):
         state = {'review': task(status='blocked', merge_attempted=True, coverage=None, coverage_evidence=None)}

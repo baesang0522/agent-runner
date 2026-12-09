@@ -66,9 +66,7 @@ def verify_result(task, path):
             raise RuntimeError('PR 본문의 Issue 연결을 확인하지 못했다.')
         return {'pr': pr['number'], 'head': pr['head']['sha'], 'base': pr['base']['sha']}
     pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
-    if (not selection.trusted_pr(pr) or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base'])
-            or selection.current_base() != task['base']):
-        raise RuntimeError('검토 중 PR 상태·SHA가 변경됐다. 이 보고는 최신 결과가 아니다.')
+    selection.check_review_revision(task, pr, live=True)
     if system.run('git', 'rev-parse', 'HEAD', cwd=path) != task['head'] or system.run('git', 'status', '--porcelain', cwd=path):
         raise RuntimeError('Reviewer Worktree의 HEAD 또는 소스가 변경됐다.')
     return {}
@@ -76,8 +74,7 @@ def verify_result(task, path):
 
 def review_gate(task):
     pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
-    if not selection.trusted_pr(pr) or (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base']):
-        raise failures.Blocked('sha')
+    selection.check_review_revision(task, pr)
     view = json.loads(system.run('gh', 'pr', 'view', str(task['number']), '--repo', context.REPO, '--json',
                           'mergeable,mergeStateStatus,reviewDecision'))
     if (view['mergeable'] != 'MERGEABLE' or view['mergeStateStatus'] != 'CLEAN'

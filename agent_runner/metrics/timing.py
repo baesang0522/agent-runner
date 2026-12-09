@@ -63,8 +63,8 @@ def timed_stage(root, record, name):
     save_timing(root, record)
     try:
         yield
-    except BaseException:
-        stage['status'] = 'blocked'
+    except BaseException as exc:
+        stage['status'] = 'awaiting' if getattr(exc, 'code', None) == 'base_changed' else 'blocked'
         raise
     else:
         stage['status'] = 'done'
