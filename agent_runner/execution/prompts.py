@@ -95,7 +95,7 @@ git push --dry-run --no-follow-tags origin <검증한 전체 HEAD SHA>:refs/head
 회귀 테스트를 찾아 재실행하고 확인할 수 없는 항목은 unresolved로 이유를 남긴다.
 최종 커밋에서 현재·이전 회귀 테스트와 필수 검증을 함께 실행한다. 이후 커밋이 바뀌면 전부 다시 실행한다.
 checks에는 아래 ID마다 한 건씩 최종 전체 SHA(head), 실제 명령(command), 결과(result), 상태(status)를 쓴다.
-command-N은 표시된 명령을 그대로 실행·기록한다. finding-N은 재현 결과(reproduction), 수정(fix),
+command-N과 이전 항목에 지정된 command는 표시된 명령을 그대로 실행·기록한다. finding-N은 재현 결과(reproduction), 수정(fix),
 회귀 테스트 위치도 남긴다. 해당 없는 reproduction과 fix는 빈 문자열로 둔다.
 같은 검증으로 여러 항목을 확인해도 각 ID에 근거를 연결한다. 이전 회귀가 여러 개면 모두 대조한다.
 모든 항목이 passed일 때만 done이다. 실패·미실행·미해결이면 blocked와 항목별 이유를 남긴다.

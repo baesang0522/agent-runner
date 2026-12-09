@@ -16,41 +16,62 @@ def findings(review):
     return items
 
 
-def latest_review(state, pr, head, base):
-    valid = [(r.get('finished_at') or r.get('started_at') or '', key)
-             for key, r in state.items() if r.get('role') == 'reviewer'
-             and (r.get('number'), r.get('head'), r.get('base')) == (pr, head, base)
-             and r.get('review_completed') and r.get('verdict') in ('clear', 'changes_requested')
-             and r.get('coverage') not in ('incomplete', 'approval_required')]
-    return max(valid, default=('', None))[1]
+def feedback(state, pr, head):
+    # A new base or review label does not resolve findings on unchanged code.
+    valid = []
+    for key, review in state.items():
+        if (review.get('role') != 'reviewer' or review.get('number') != pr or review.get('head') != head
+                or not key.startswith(f"pr-{pr}-{head}-{review.get('base')}-")
+                or not review.get('review_completed') or review.get('coverage') in ('incomplete', 'approval_required')):
+            continue
+        report = review.get('report')
+        if review.get('verdict') == 'changes_requested':
+            if (review.get('status') != 'blocked' or review.get('reason') != 'review'
+                    or not isinstance(report, str) or not report.strip()):
+                continue
+        elif review.get('verdict') != 'clear' or not review.get('review_verified'):
+            continue
+        valid.append((review.get('reviewed_at') or review.get('started_at') or review.get('finished_at') or '', key))
+    if not valid:
+        return {}
+    key = max(valid)[1]
+    review = state[key]
+    if review['verdict'] == 'clear':
+        return {}
+    return dict(review_key=key, review_report=review['report'],
+                review_coverage_evidence=review.get('coverage_evidence'))
 
 
 def targets(task, state):
     required = {'project': 'AGENTS.md와 개발 문서의 필수 검증 및 pre-push 확인'}
     for i, command in enumerate(context.PROJECT.get('test_commands', []), 1):
         required[f'command-{i}'] = command
+    recovered = {}
     for key, old in state.items():
         if old is task or not old.get('rework') or old.get('pr') != task['pr'] or old.get('status') != 'done':
             continue
         previous = {c['id']: c for c in old.get('checks') or [] if isinstance(c, dict) and 'id' in c}
         if old.get('targets'):
             for name, item in old['targets'].items():
+                if name.startswith('legacy-') and name in previous:
+                    recovered[name] = previous[name].get('command')
                 if name.startswith('finding-'):
                     check = previous.get(name, {})
-                    required[f'prior-{key}-{name}'] = (
-                        f"{item} / {check.get('fix', '')} / {check.get('command', '')} / {check.get('result', '')}")
+                    required[f'prior-{key}-{name}'] = dict(
+                        finding=item, fix=check.get('fix'), command=check.get('command'), result=check.get('result'))
         else:
             report = old.get('review_report') or old.get('report') or '회귀 근거 없음'
             for i, item in enumerate(findings({'report': report}), 1):
                 required[f'legacy-{key}-{i}'] = (
                     f"이전 커밋 {old.get('head')}의 변경 테스트와 기록을 대조해 재실행. "
                     f"{item} / {old.get('report', '')}")
+    for name, command in recovered.items():
+        if name in required:
+            required[name] = dict(finding=required[name], command=command)
     if task.get('review_key'):
         review = state.get(task['review_key'], {})
-        if (review.get('report') != task.get('review_report')
-                or latest_review(state, task['pr'], task['previous_head'], review.get('base')) != task['review_key']
-                or review.get('verdict') != 'changes_requested'):
-            raise failures.Blocked('review', '인계된 리뷰와 최신 유효 판정이 다르다.')
+        if review.get('report') != task.get('review_report'):
+            raise failures.Blocked('review', '인계된 리뷰 보고가 변경됐다.')
         for i, item in enumerate(findings(review), 1):
             required[f'finding-{i}'] = item
     return required
@@ -77,6 +98,8 @@ def problems(required, checks, head):
             errors.append(f'{name} 검증 SHA 불일치')
         if check.get('status') != 'passed':
             errors.append(f"{name} 미해결 {check.get('result', '')}")
+        if isinstance(required[name], dict) and check.get('command') != required[name].get('command'):
+            errors.append(f'{name} 이전 회귀 명령 불일치')
         if name.startswith('command-') and check.get('command') != required[name]:
             errors.append(f'{name} 필수 명령 불일치')
     errors.extend(f'{name} 결과 누락' for name in required if name not in seen)
@@ -92,6 +115,8 @@ def verify(task, required, head):
 
 
 def handoff(source, state, head):
+    if source and feedback(state, source.get('pr'), head):
+        raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
     if not source or not source.get('rework'):
         return {}
     required = targets(source, state)

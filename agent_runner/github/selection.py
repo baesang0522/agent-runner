@@ -103,15 +103,7 @@ def candidates(state, *, sync_external=False, queued_entries=()):
             review_base = latest['base']['sha']
             review_key = f'pr-{n}-{head}-{review_base}-{grant or 0}'
             review = state.get(review_key, {})
-            latest_key = evidence.latest_review(state, n, head, review_base)
-            if review and latest_key and latest_key != review_key:
-                continue
-            feedback = (review.get('role') == 'reviewer' and review.get('number') == n
-                        and (review.get('head'), review.get('base')) == (head, review_base)
-                        and review.get('status') == 'blocked' and review.get('reason') == 'review'
-                        and review.get('review_completed') and review.get('verdict') == 'changes_requested'
-                        and review.get('coverage') not in ('incomplete', 'approval_required')
-                        and isinstance(review.get('report'), str) and review['report'].strip())
+            feedback = evidence.feedback(state, n, head)
             reason = 'review' if feedback else None
             if latest.get('mergeable') is False:
                 reason = 'conflict'
@@ -131,9 +123,7 @@ def candidates(state, *, sync_external=False, queued_entries=()):
                                     rework_attempt=max((r['rework_attempt'] for r in reworks), default=0) + 1,
                                     authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
                                     worktree=managed['worktree'],
-                                    **({'review_key': review_key, 'review_report': review['report'],
-                                        'review_coverage_evidence': review.get('coverage_evidence')}
-                                       if feedback else {}))
+                                    **feedback)
                     if reason == 'verify_history':
                         task['previous_head'] = managed.get('previous_head', head)
                     task['targets'] = evidence.targets(task, state)

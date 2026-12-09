@@ -117,7 +117,24 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.candidate(), [])
         self.state[key]['review_completed'] = True
         self.review_grant = 2
-        self.assertEqual(self.candidate()[0][1]['role'], 'reviewer')
+        self.assertEqual(self.candidate()[0][1]['review_key'], key)
+        self.pr['base']['sha'] = 'e' * 40
+        self.behind = 1
+        _, task = self.candidate()[0]
+        self.assertEqual((task['rework_reason'], task['review_key']), ('behind', key))
+        self.assertIn('finding-1', task['targets'])
+
+    def test_latest_completed_review_wins_across_label_changes(self):
+        self.behind = 0
+        self.add_feedback(started_at='1')
+        self.review_grant = 2
+        latest = self.add_feedback(started_at='2', findings=['new'])
+        self.review_grant = 3
+        self.add_feedback(started_at='3', review_completed=False)
+        _, task = self.candidate()[0]
+        self.assertEqual((task['review_key'], task['targets']['finding-1']), (latest, 'new'))
+        self.state[latest].update(verdict='clear', review_verified=True, status='done')
+        self.assertEqual(evidence.feedback(self.state, 10, task['head']), {})
 
     def test_aborted_or_unverified_review_never_marks_feedback_ready(self):
         self.behind = 0
@@ -621,6 +638,23 @@ class ReworkTests(unittest.TestCase):
         self.assertIn('<<<<<<<', (self.path / 'coder.txt').read_text())
         self.assertEqual(self.candidate(), [])
 
+    def test_legacy_published_commit_is_checked_before_review_without_another_push(self):
+        self.make_repo()
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(self.merge_and_test)
+            key = next(k for k, r in self.state.items() if r.get('rework'))
+            old = self.state[key]
+            del old['targets'], old['checks']
+            old['review_report'] = '1. first\n2. second'
+            storage.save(self.root / 'state.json', self.state)
+            _, task = self.candidate()[0]
+            self.assertEqual(task['rework_reason'], 'verify_history')
+            self.assertEqual(sum(k.startswith('legacy-') for k in task['targets']), 2)
+            self.run_worker(self.merge_and_test)
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(self.candidate()[0][1]['role'], 'reviewer')
+
     def test_lost_push_response_resumes_without_second_push_or_coder(self):
         key = self.start_third_rework()
         self.lose_response = True
@@ -834,6 +868,32 @@ class ReworkTests(unittest.TestCase):
 
     def test_old_regression_failure_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows[1].update(status='failed', result='regression'), '미해결 regression')
+
+    def test_unrelated_passing_command_cannot_replace_previous_regression(self):
+        self.assert_handoff_stopped(lambda rows: rows[1].update(command='pytest unrelated.py'), '이전 회귀 명령 불일치')
+
+    def test_failed_tests_resume_clean_local_commit_and_require_new_checks(self):
+        key = self.start_third_rework()
+        remote = self.pr['head']['sha']
+
+        def failed(*args, **kwargs):
+            result, folder = self.merge_and_test(*args, **kwargs)
+            result.update(outcome='blocked', reason='tests', tested_head='', report='failed test')
+            return result, folder
+
+        with self.local_transport():
+            self.run_worker(failed, self.queue_id)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+            self.assertNotIn('checks', record)
+            self.assertEqual(self.pr['head']['sha'], remote)
+            local = record['checkpoint']['head']
+            with self.mocked_github():
+                worker.retry(self.root, key)
+            self.run_worker(self.merge_and_test, self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'done')
+        self.assertEqual((self.pushes, self.pr['head']['sha']), (1, local))
+        self.assertEqual(len(self.candidate()), 1)
 
     def test_other_commit_evidence_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows[-1].update(head='f' * 40), 'SHA 불일치')

@@ -285,7 +285,7 @@ class ParallelTests(unittest.TestCase):
         self.finish('1', child)
 
     def test_rework_excludes_same_pr_review_and_same_issue_coder(self):
-        self.jobs({'rework': dict(role='coder', number=1, pr=10, rework=True, source_key='coder')})
+        self.jobs({'rework': dict(role='coder', number=1, pr=10, head='old', rework=True, source_key='coder')})
         storage.save(self.project / 'state.json', {'coder': dict(role='coder', number=1, pr=10, status='done')})
         first = self.start()
         self.started('rework')

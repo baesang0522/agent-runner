@@ -94,6 +94,11 @@ def publish_rework(root, key, record):
 
 def execute_verified(root, key, state, slot):
     record = state[key]
+    if record.get('rework'):
+        feedback = evidence.feedback(state, record['pr'], record['head'])
+        if record.get('review_key') and not feedback:
+            raise failures.Blocked('review', '재작업을 요청한 리뷰가 더 이상 유효하지 않다.')
+        record.update(feedback)
     if record['role'] == 'reviewer':
         record.update(evidence.handoff(state.get(record.get('source_key')), state, record['head']))
     with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
@@ -123,6 +128,14 @@ def execute_verified(root, key, state, slot):
                 code = result.get('reason')
                 if record.get('rework'):
                     record['failed_checks'] = result.get('checks')
+                    # Preserve only the provenance of a clean local commit. Retry still needs fresh checks.
+                    if code == 'tests':
+                        try:
+                            head = system.run('git', 'rev-parse', 'HEAD', cwd=path)
+                            if head != (checkpoint or record)['head']:
+                                record['checkpoint'] = repository.tested_commit(root, record, head, existing)
+                        except (RuntimeError, OSError) as exc:
+                            record['checkpoint_error'] = str(exc)
                 raise failures.Blocked(code if code in failures.REASONS else 'agent', result.get('report'))
             if record.get('rework'):
                 record['checkpoint'] = repository.tested_commit(root, record, result.get('tested_head'), existing)
@@ -130,7 +143,10 @@ def execute_verified(root, key, state, slot):
                 storage.save_task(root, key, record)
     with timings.timed_stage(root, record, 'verify'):
         if record.get('rework'):
-            evidence.verify(record, evidence.targets(record, storage.load_state(root)), record['checkpoint']['head'])
+            latest = storage.load_state(root)
+            if evidence.feedback(latest, record['pr'], record['head']).get('review_key') != record.get('review_key'):
+                raise failures.Blocked('review', '검증 중 최신 리뷰가 변경됐다.')
+            evidence.verify(record, evidence.targets(record, latest), record['checkpoint']['head'])
             publish_rework(root, key, record)
         record.update(verification.verify_result(record, path))
 
@@ -249,6 +265,8 @@ def once(root, queue_id=None):
             key, task = pending
             resume = (task.get('status') == 'retry_pending' and task['role'] == 'reviewer'
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
+            if resume and task.get('started_at'):
+                task.setdefault('reviewed_at', task['started_at'])
             state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
             record = state[key]
             for field in ('reason', 'error', 'finished_at', 'codex_pid'):
@@ -289,7 +307,7 @@ def once(root, queue_id=None):
                     if record['coverage'] == 'incomplete':
                         record['verdict'] = 'incomplete'
                         raise failures.Blocked('review')
-                    record['review_completed'] = True
+                    record.update(review_completed=True, reviewed_at=storage.stamp())
                     if not verification.review_has_coverage(record):
                         if record['verdict'] == 'clear':
                             record['verdict'] = 'incomplete'
