@@ -212,6 +212,13 @@ def recover_base(root, key, record, state):
     record.pop('error', None)
 
 
+def checked_push_ref(path, pr, push_head):
+    remote = verification.remote_branch_head(path, pr['head']['ref'])
+    if remote not in (pr['head']['sha'], push_head):
+        raise failures.Blocked('sha', '원격 브랜치가 확인한 PR HEAD 또는 저장한 푸시 SHA와 다르다.')
+    return remote
+
+
 def recovery_target(root, record, *, base_changed=False):
     checkpoint = record['checkpoint']
     path = repository.check_rework_tree(root, record, checkpoint['head'])
@@ -219,17 +226,16 @@ def recovery_target(root, record, *, base_changed=False):
     base, remote = pr['base']['sha'], pr['head']['sha']
     if base_changed and base == record['base']:
         raise failures.Blocked('sha', '기준 변경을 원격에서 재확인하지 못했다.')
+    push_head = record.get('push_head')
+    if checkpoint['head'] == push_head:
+        remote = checked_push_ref(path, pr, push_head)
     if base != record['base']:
         return dict(base=base, head=remote, push_head=None, base_recoveries=next_base_recovery(record), push_retries=0)
     if checkpoint['base'] != base:
         # The target is already reserved. Resume its verification with the existing checkpoint.
         return {}
-    if checkpoint['head'] == record.get('push_head'):
-        actual = verification.remote_branch_head(path, pr['head']['ref']) if remote != checkpoint['head'] else remote
-        if actual == checkpoint['head']:
-            return {}
-        if actual != remote:
-            raise failures.Blocked('sha', '원격 브랜치가 확인한 PR HEAD 또는 저장한 푸시 SHA와 다르다.')
+    if remote == push_head == checkpoint['head']:
+        return {}
     if record.get('reason') == 'tests' and not record.get('push_head'):
         return {}
     count = record.get('push_retries', 0) + 1
@@ -254,7 +260,7 @@ def publish_rework(root, key, record):
     path = repository.check_rework_tree(root, record, head)
     check_push_target(path)
     pr = selection.rework_pr(record)
-    if pr['head']['sha'] != head:
+    if checked_push_ref(path, pr, head) != head:
         # The Coder already ran a dry-run with project hooks enabled inside its sandbox.
         system.run('git', 'push', '--no-follow-tags', 'origin',
                    f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
@@ -410,12 +416,7 @@ def execute_verified(root, key, state, slot):
     published = False
     if checkpoint and checkpoint['base'] == record['base'] and checkpoint['head'] == record.get('push_head'):
         pr = selection.rework_pr(record)
-        remote = pr['head']['sha']
-        if remote != checkpoint['head']:
-            remote = verification.remote_branch_head(path, pr['head']['ref'])
-            if remote not in (pr['head']['sha'], checkpoint['head']):
-                raise failures.Blocked('sha', '원격 브랜치가 확인한 PR HEAD 또는 저장한 푸시 SHA와 다르다.')
-        published = remote == checkpoint['head']
+        published = checked_push_ref(path, pr, checkpoint['head']) == checkpoint['head']
     if (not checkpoint or checkpoint['base'] != record['base'] or record.get('targets') != required
             or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):
         published = False

@@ -1885,6 +1885,71 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.pushes, 1)
 
+    def check_published_base_recovery(self, *, manual, external=False):
+        self.make_repo()
+        self.state['coder']['used_rework_attempts'] = 3
+        context.PROJECT['auto_merge'] = False
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        self.lose_response = manual
+        pages = self.pages
+
+        def drift():
+            self.advance_base('after-push.txt')
+            if external:
+                self.git('update-ref', 'refs/heads/' + self.pr['head']['ref'], self.pr['base']['sha'],
+                         self.pr['head']['sha'], cwd=self.remote)
+            self.pr['head']['sha'] = task['head']
+
+        def after_push(endpoint):
+            if '/pulls?state=open&head=' in endpoint:
+                drift()
+            return pages(endpoint)
+
+        with self.local_transport():
+            with patch.object(self, 'pages', side_effect=after_push):
+                self.run_worker(self.merge_and_test)
+            record = self.state[key]
+            published = record['checkpoint']['head']
+            if manual:
+                self.assertEqual((record['status'], record['push_head']), ('blocked', published))
+                drift()
+                self.lose_response = False
+                with self.mocked_github():
+                    if external:
+                        with self.assertRaises(failures.Blocked) as error:
+                            worker.retry(self.root, key)
+                        self.assertEqual(error.exception.code, 'sha')
+                        self.assertEqual(storage.load_state(self.root)[key], record)
+                        return
+                    worker.retry(self.root, key)
+            reserved = storage.load_state(self.root)[key]
+            self.assertEqual((reserved['status'], reserved['head'], reserved['base_recoveries']),
+                             ('retry_pending', published, 1))
+            self.pr['head']['sha'] = self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote)
+            self.assertEqual(self.pr['head']['sha'], published)
+            self.run_worker(self.merge_and_test)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['checkpoint']['base'], record['used_rework_attempts']),
+                             ('done', self.pr['base']['sha'], 3))
+            self.assertEqual(self.pushes, 2)
+            self.git('merge-base', '--is-ancestor', published, record['head'])
+            review_key, review = self.candidate()[0]
+            self.assertEqual((review['role'], review['base'], review['head'], review['base_recoveries']),
+                             ('reviewer', self.pr['base']['sha'], record['head'], 1))
+            self.run_worker(lambda *a, **kw: (dict(outcome='done', verdict='clear', coverage='preserved',
+                                                   coverage_evidence='fresh review', report='clear'), 'logs'))
+            self.assertTrue(self.state[review_key]['review_verified'])
+
+    def test_lost_push_response_and_stale_detail_recover_published_head(self):
+        self.check_published_base_recovery(manual=True)
+
+    def test_post_push_base_change_and_stale_detail_recover_published_head(self):
+        self.check_published_base_recovery(manual=False)
+
+    def test_stale_detail_cannot_hide_external_head_on_base_recovery(self):
+        self.check_published_base_recovery(manual=True, external=True)
+
     def legacy_finding_checkpoint(self, *, published):
         self.make_repo()
         self.add_feedback()
@@ -3148,6 +3213,61 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.candidate(), [])
         self.assertEqual(list(self.state.values())[-1]['reason'], 'base_limit')
         self.assertTrue(all(r['role'] == 'reviewer' and not r['review_verified'] for r in self.state.values()))
+
+    def test_review_only_base_recovery_survives_one_stale_detail(self):
+        self.make_repo()
+        context.PROJECT['auto_merge'] = False
+        self.state.clear()
+        self.review_grant = 2
+        storage.save(self.root / 'state.json', self.state)
+        old_base = self.pr['base']['sha']
+        reviews = []
+
+        def review(root, key, task, path, state, **kwargs):
+            reviews.append((task['base'], task['base_recoveries']))
+            if len(reviews) == 1:
+                self.advance_base('during-review.txt')
+            return dict(outcome='done', verdict='clear', coverage='preserved',
+                        coverage_evidence='checked on current base', report='clear'), 'logs'
+
+        with self.local_transport():
+            self.run_worker(review)
+            previous, = self.state.values()
+            self.assertTrue(previous['obsolete_base'])
+            (key, fresh), = self.candidate()
+            api = self.api
+            bases = iter([old_base])
+
+            def stale_detail(endpoint):
+                pr = api(endpoint)
+                if endpoint.endswith('/pulls/10'):
+                    pr['base']['sha'] = next(bases, pr['base']['sha'])
+                return pr
+
+            with patch.object(self, 'api', side_effect=stale_detail):
+                self.run_worker(review)
+            self.run_worker(review)
+        self.assertEqual(reviews, [(old_base, 0), (fresh['base'], 1)])
+        self.assertTrue(self.state[key]['review_verified'])
+        self.assertEqual(self.candidate(), [])
+        self.assertFalse((self.root / 'notifications.json').exists())
+
+    def test_review_base_refresh_rechecks_head_and_live_base_and_stops_after_one_read(self):
+        task = dict(number=10, base=self.pr['base']['sha'], head=self.pr['head']['sha'])
+        stale = copy.deepcopy(self.pr)
+        stale['base']['sha'] = '1' * 40
+        for change, reason in [('still_stale', 'sha'), ('head', 'sha'), ('base', 'base_changed')]:
+            with self.subTest(change=change):
+                latest = copy.deepcopy(stale if change == 'still_stale' else self.pr)
+                if change == 'head':
+                    latest['head']['sha'] = '2' * 40
+                base = '3' * 40 if change == 'base' else task['base']
+                with patch.object(selection, 'current_base', side_effect=[task['base'], base]), \
+                        patch.object(github, 'api', return_value=latest) as detail, \
+                        self.assertRaises(failures.Blocked) as error:
+                    selection.check_review_revision(task, stale)
+                self.assertEqual(error.exception.code, reason)
+                detail.assert_called_once_with(f'repos/{context.REPO}/pulls/10')
 
     def test_reviewer_ci_report_rechecks_live_base_and_recovery_limit(self):
         self.state.clear()

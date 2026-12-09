@@ -60,13 +60,17 @@ def trusted_pr(pr):
 
 
 def check_review_revision(task, pr, *, live=False):
-    if not trusted_pr(pr) or pr['head']['sha'] != task['head']:
-        raise failures.Blocked('sha', '검토 중 PR 상태·head가 변경됐다. 이 보고는 최신 결과가 아니다.')
-    if live or pr['base']['sha'] != task['base']:
-        if current_base() != task['base']:
+    for refresh in (False, True):
+        if refresh:
+            pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
+        if not trusted_pr(pr) or pr['head']['sha'] != task['head']:
+            raise failures.Blocked('sha', '검토 중 PR 상태·head가 변경됐다. 이 보고는 최신 결과가 아니다.')
+        matches = pr['base']['sha'] == task['base']
+        if (live or refresh or not matches) and current_base() != task['base']:
             raise failures.Blocked('base_changed')
-        if pr['base']['sha'] != task['base']:
-            raise failures.Blocked('sha')
+        if matches:
+            return
+    raise failures.Blocked('sha', 'PR 상세의 기준 SHA가 원격 기준 브랜치와 일치하지 않는다.')
 
 
 def check_rework_budget(task, pr=None):
