@@ -305,7 +305,7 @@ class ReworkTests(unittest.TestCase):
     def test_stale_coder_reservation_is_retired_and_rejection_reuses_its_slot(self):
         self.make_repo()
         self.behind = 0
-        self.add_feedback(started_at='2026-01-01')
+        previous = self.add_feedback(started_at='2026-01-01')
         stale_key, fix = self.candidate()[0]
         # The second attempt was reserved after the first Coder run failed on this same SHA.
         fix['rework_attempt'] = 2
@@ -326,12 +326,14 @@ class ReworkTests(unittest.TestCase):
         def review(root, key, task, *args, **kwargs):
             self.assertEqual(task['review_decision']['action'], 'reject')
             return dict(outcome='done', verdict='changes_requested', findings=['finding'], coverage='weakened',
-                        coverage_evidence='new evidence', report='restore checks'), 'logs'
+                        coverage_evidence='new evidence', report='restore checks',
+                        prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still reproduced')]), 'logs'
         with self.local_transport():
             self.run_worker(review, entry['id'])
         current = self.state[stale_key]
         self.assertEqual((current['review_key'], current['review_report'], current['rework_attempt']),
                          (latest, 'restore checks', 2))
+        self.assertEqual(current['targets']['finding-2'], self.state[previous]['report'])
         self.assertEqual(queue.synchronize(data)['entries'][0]['status'], 'pending')
 
     def test_review_regrant_replaces_unstarted_reservation_after_restart(self):
