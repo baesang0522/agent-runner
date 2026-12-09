@@ -254,6 +254,16 @@ def checked_manifest(path, names, conflicts, changes):
     return manifest
 
 
+def record_files(task, files):
+    tx = task['transaction']
+    if files != tx['files'] and 'used_rework_attempts' in task:
+        attempt = max(task['rework_attempt'], task['used_rework_attempts'] + 1)
+        if attempt > selection.MAX_REWORK_ATTEMPTS:
+            raise failures.Blocked('rework_limit')
+        task.update(used_rework_attempts=attempt, rework_attempt=attempt)
+    tx['files'] = files
+
+
 def remember_progress(root, key, task):
     """충돌 파일과 환경 중단 시 Coder가 내용까지 보고한 변경만 재개한다."""
     path = check_transaction(root, key, task, files=False)
@@ -264,10 +274,7 @@ def remember_progress(root, key, task):
         if changes is None:
             return
         checked_manifest(path, names, tx['conflicts'], changes)
-    files = file_state(path, names)
-    if files != tx['files'] and 'used_rework_attempts' in task:
-        task['used_rework_attempts'] = task['rework_attempt']
-    tx['files'] = files
+    record_files(task, file_state(path, names))
     storage.save_task(root, key, task)
 
 
@@ -295,12 +302,11 @@ def commit(root, key, task, changes):
             # The separator alone is also a valid Setext heading underline.
             if b'\0' in data or re.search(marker, data, re.M):
                 raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
-    if 'used_rework_attempts' in task and manifest:
-        task['used_rework_attempts'] = task['rework_attempt']
-    tx.update(files=file_state(path, names), edit_changes=changes)
+    record_files(task, file_state(path, names))
+    tx['edit_changes'] = changes
     storage.save_task(root, key, task)
     selection.rework_pr(task, refresh_base=True)
-    check_transaction(root, key, task, files=False)
+    check_transaction(root, key, task)
     tx.update(phase='committing', changes=manifest)
     storage.save_task(root, key, task)
     with sandboxed_hooks(root, path, task) as (hooks, env):

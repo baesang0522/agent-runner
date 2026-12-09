@@ -70,7 +70,7 @@ def check_handoff(root, task, state, *, refresh_base=False):
     pr = selection.rework_pr(task, refresh_base=refresh_base)
     if queue.approval_time(task.get('authorized_at')) is None:
         raise failures.Blocked('permission', '구현 승인 시각을 확인하지 못했다.')
-    selection.check_rework_budget(task)
+    selection.check_rework_budget(task, pr)
     repository.check_rework_tree(root, task, task['head'])
     return pr['base']['sha']
 
@@ -195,6 +195,7 @@ def recover_base(root, key, record, state):
         archive(root, key, dict(record, reason='base_changed'))
         record.update(obsolete_base=True, verdict='incomplete', review_verified=False, review_completed=False)
         record.pop('coverage', None)
+        record.pop('merge_attempted', None)
         record['base_recoveries'] = next_base_recovery(record)
         record.update(status='done', stage='review')
     else:
@@ -302,6 +303,11 @@ def agent_result(root, key, state, path, slot, **phase):
             raise
     if (result['outcome'] != 'done'
             or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
+        if record['role'] == 'reviewer' and code == 'ci':
+            pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
+            selection.validate_review(record, state, pr, live=True)
+        if phase.get('report_only') and code == 'review':
+            raise failures.Blocked('rework_limit', result['report'])
         if phase.get('rework_phase') == 'verify':
             record['failed_checks'] = result.get('checks')
         if code == 'environment':
@@ -342,9 +348,10 @@ def execute_rework(root, key, state, path, slot):
                 record['rework_attempt'] = max(record['rework_attempt'], record['used_rework_attempts'] + 1)
             if record['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
                 raise failures.Blocked('rework_limit')
+            report_only = record.get('used_rework_attempts', 0) >= selection.MAX_REWORK_ATTEMPTS
             tx['edit_attempt'] = record['rework_attempt']
             try:
-                result = agent_result(root, key, state, path, slot, rework_phase='edit')
+                result = agent_result(root, key, state, path, slot, rework_phase='edit', report_only=report_only)
             except Exception:
                 rework.remember_progress(root, key, record)
                 raise
@@ -773,8 +780,8 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
             tx = record['transaction']
             used = record.get('used_rework_attempts', record['rework_attempt'])
             updates['used_rework_attempts'] = used
-            if (not env_block and tx['phase'] == 'edit' and 'edit_changes' not in tx
-                    and used >= record['rework_attempt']):
+            if ('used_rework_attempts' not in record and not env_block and tx['phase'] == 'edit'
+                    and 'edit_changes' not in tx):
                 if used >= selection.MAX_REWORK_ATTEMPTS:
                     raise failures.Blocked('rework_limit')
                 updates['rework_attempt'] = used + 1

@@ -211,6 +211,28 @@ class LifecycleTests(unittest.TestCase):
             run.assert_not_called()
             ci.assert_not_called()
 
+    def test_merge_command_failure_reconciles_remote_result_without_resubmission(self):
+        for merged in (True, False):
+            with self.subTest(merged=merged):
+                state = {'review': task(grant=7)}
+                responses = [pr(), pr(), {'object': {'sha': B}}, pr(merged)]
+                responses.append(pr(True) if merged else {'object': {'sha': B}})
+                with patch.object(github, 'api', side_effect=responses), \
+                        patch.object(selection, 'label_authorization', return_value=7), \
+                        patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \
+                        patch.object(verification, 'review_gate'), patch.object(system, 'on_ac_power', return_value=True), \
+                        patch.object(system, 'run', side_effect=RuntimeError('merge response failed')) as merge, \
+                        patch.object(worktrees, 'cleanup') as clean:
+                    if merged:
+                        lifecycle.finalize(self.root, 'review', state)
+                        self.assertEqual(state['review']['merge_commit'], pr(True)['merge_commit_sha'])
+                        clean.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'merge response failed'):
+                            lifecycle.finalize(self.root, 'review', state)
+                        clean.assert_not_called()
+                    merge.assert_called_once()
+
     def test_lost_merge_response_retry_only_cleans(self):
         state = {'review': task(status='blocked', merge_attempted=True, coverage=None, coverage_evidence=None)}
         storage.save(self.root / 'state.json', state)

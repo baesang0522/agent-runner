@@ -100,7 +100,8 @@ def refresh(state, issues, pulls, queued_entries=()):
 
     groups = defaultdict(list)
     for key, record in state.items():
-        if record.get('status') != 'blocked' and not (record.get('role') == 'coder' and record.get('status') == 'done'):
+        if record.get('status') != 'blocked' and not (
+                record.get('status') == 'done' and (record.get('role') == 'coder' or record.get('obsolete_base'))):
             continue
         target = targets[key]
         if target and target[0] == 'issues' and key in linked_pulls:
@@ -117,7 +118,7 @@ def refresh(state, issues, pulls, queued_entries=()):
         else:
             entry.pop('external', None)
     groups = {target: records for target, records in groups.items()
-              if any(r.get('status') == 'blocked' or r.get('external') for r in records)}
+              if any(r.get('status') == 'blocked' or r.get('obsolete_base') or r.get('external') for r in records)}
     if not groups:
         return
     now = datetime.now(timezone.utc)

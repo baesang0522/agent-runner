@@ -1,6 +1,7 @@
 """독립 검토 이후 병합·기록·정리 순서와 재개."""
 from pathlib import Path
 import re
+import subprocess
 
 from agent_runner.execution import evidence
 from agent_runner.github import cleanup as worktrees, client as github, selection, verification
@@ -70,7 +71,13 @@ def finalize(root, key, state):
                        '--match-head-commit', task['head']]
             if context.MERGE_METHOD != 'rebase':
                 command += ['--subject', title, '--body', '']
-            system.run(*command)
+            try:
+                system.run(*command)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                latest = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
+                if not latest.get('merged'):
+                    selection.validate_review(task, state, latest, live=True)
+                    raise
             pr = verification.merged_pr(task)
     task.update(merge_commit=pr['merge_commit_sha'], stage='cleanup')
     storage.save(root / 'state.json', state)

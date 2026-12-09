@@ -96,10 +96,12 @@ CI 통과를 위해 기존 테스트를 삭제·skip하거나 단언을 완화�
 '''
         if task.get('rework'):
             used = task.get('used_rework_attempts', task['rework_attempt'] - 1)
+            remote_check = ('실행기가 Issue·PR·승인과 원격 시작 head를 확인했다.' if task.get('report_only')
+                            else '작업 시작에 Issue·PR·승인과 원격 시작 head를 확인한다.')
             common += f'''기존 PR #{task['pr']}의 재작업이다. 원인: {task['rework_reason']}, 사용한 코드 수정 횟수: {used}/{MAX_REWORK_ATTEMPTS}.
 기존 Issue #{task['number']}·PR·브랜치·Worktree를 재사용한다. 새 PR을 만들지 않는다.
 시작 head: {task['head']}, 반영할 {context.BASE} base: {task['base']}, 승인 이벤트: {task['grant']}.
-작업 시작에 Issue·PR·승인과 원격 시작 head를 확인한다. push 직전의 재확인과 일반 push는 실행기가 담당한다.
+{remote_check} push 직전의 재확인과 일반 push는 실행기가 담당한다.
 실행기가 Git 메타데이터 쓰기를 담당한다. merge·stage·commit·reset·실제 push는 하지 않는다.
 GitHub 댓글·리뷰를 게시하지 않는다. verdict는 not_applicable, merge_title은 빈 문자열이다.
 '''
@@ -118,6 +120,11 @@ GitHub 댓글·리뷰를 게시하지 않는다. verdict는 not_applicable, merg
 '''
             if task.get('rework_phase') == 'edit':
                 findings = {name: item for name, item in task.get('targets', {}).items() if name.startswith('finding-')}
+                if task.get('report_only'):
+                    return common + f'''수정 한도에 도달한 뒤 중단된 작업이다. 보존된 파일과 충돌 index를 읽기 전용으로 대조한다.
+필수 지적 {json.dumps(findings, ensure_ascii=False)}과 충돌 해결이 완료됐으면 changes에 변경 경로와 SHA-256(삭제는 deleted)을 보고한다.
+추가 편집이 필요하면 blocked, reason=review와 남은 수정 내용을 보고한다. 실행기가 파일과 index를 확인하고 최종 커밋을 검증한다.
+'''
                 return common + f'''시작 로컬 HEAD {tx.get('edit_head', task['head'])}, 충돌 파일 {json.dumps(tx.get('conflicts', []), ensure_ascii=False)}.
 충돌의 index 단계와 양쪽 변경·Issue 요구사항을 확인해 Worktree 안의 파일만 수정한다.
 이번 수정 대상은 아래 미해결 필수 지적이다. 각 완료 조건과 검증 방법을 따른다.

@@ -32,6 +32,8 @@ def rework_pr(task, *, refresh_base=False):
     base = current_base()
     if not refresh_base and base != task['base']:
         raise failures.Blocked('base_changed')
+    if pr['base']['sha'] != base:
+        pr['mergeable'] = None
     pr['base']['sha'] = base
     return pr
 
@@ -67,12 +69,12 @@ def check_review_revision(task, pr, *, live=False):
             raise failures.Blocked('sha')
 
 
-def check_rework_budget(task):
+def check_rework_budget(task, pr=None):
     if task.get('base_recoveries', 0) > MAX_BASE_RECOVERIES:
         raise failures.Blocked('base_limit')
+    conflict = task.get('rework_reason') == 'conflict' and (pr is None or pr.get('mergeable') is False)
     if (task['rework_attempt'] > MAX_REWORK_ATTEMPTS
-            and (task.get('review_key') or task.get('rework_reason') == 'conflict'
-                 or 'used_rework_attempts' not in task)):
+            and (task.get('review_key') or conflict or 'used_rework_attempts' not in task)):
         raise failures.Blocked('rework_limit')
 
 
@@ -224,10 +226,10 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
             latest = pr if only_pr else github.api(f'repos/{context.REPO}/pulls/{n}')
             if sync_external:
                 pulls[index] = latest
-            if (not trusted_pr(latest) or latest.get('merged')
-                    or (latest['head']['sha'], latest['head']['ref'], latest['base']['sha'])
-                    != (pr['head']['sha'], pr['head']['ref'], pr['base']['sha'])):
+            if (not trusted_pr(latest) or latest.get('merged') or latest['number'] != n
+                    or (latest['head']['sha'], latest['head']['ref']) != (head, pr['head']['ref'])):
                 continue
+            pr = latest
             head, base = latest['head']['sha'], current_base()
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
             review_base = latest['base']['sha']
@@ -240,7 +242,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                     and (not grant or grant == review.get('grant'))):
                 continue
             reason = 'review' if feedback else None
-            if latest.get('mergeable') is False:
+            if review_base == base and latest.get('mergeable') is False:
                 reason = 'conflict'
             elif comparison['behind_by'] > 0:
                 reason = 'behind'
@@ -324,12 +326,16 @@ def validate(task, state):
     if pr.get('merged') and task.get('status') == 'retry_pending' and (
             task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')):
         return
+    validate_review(task, state, pr)
+    task.update(reviewer_handoff(task, state.get(task.get('source_key')), state))
+
+
+def validate_review(task, state, pr, *, live=False):
     if not trusted_pr(pr):
         raise failures.Blocked('permission')
     if task.get('source_key') in storage.retired_coders(state):
         raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
     source = state.get(task.get('source_key'))
-    task.update(reviewer_handoff(task, source, state))
     if source:
         issue = github.api(f'repos/{context.REPO}/issues/{source["number"]}')
         if (issue['state'] != 'open' or not source.get('grant')
@@ -339,4 +345,4 @@ def validate(task, state):
         raise failures.Blocked('permission')
     if task.get('grant') and label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
         raise failures.Blocked('permission')
-    check_review_revision(task, pr)
+    check_review_revision(task, pr, live=live)

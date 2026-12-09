@@ -246,6 +246,50 @@ class ReworkTests(unittest.TestCase):
         with self.mocked_github(), self.assertRaises(failures.Blocked):
             selection.rework_pr(dict(task, head=self.pr['head']['sha']))
 
+    def check_stale_conflict(self, *, resolved):
+        self.make_repo(conflict=True)
+        stale = self.pr['base']['sha']
+        if resolved:
+            self.git('revert', '--no-edit', stale)
+        else:
+            self.advance_base('unrelated.txt')
+        self.git('push', str(self.remote), 'release')
+        self.live_base = self.git('rev-parse', 'HEAD')
+        self.pr['base']['sha'] = stale
+        self.state['coder']['used_rework_attempts'] = 5
+        # The PR list may already show the live base while its detail still describes the conflict.
+        listed = copy.deepcopy(self.pr)
+        listed['base']['sha'] = self.live_base
+        with self.mocked_github(), patch.object(github, 'pages', side_effect=[[], [listed]]):
+            (key, task), = worker.discover(self.root, self.state)
+        self.assertEqual(task['base'], self.live_base)
+        storage.save(self.root / 'state.json', self.state)
+        phases = []
+
+        def verify(root, key, task, path, state, **kw):
+            phases.append(task['rework_phase'])
+            self.git('merge-base', '--is-ancestor', self.live_base, 'HEAD', cwd=path)
+            return self.verified(path, task)
+
+        with self.local_transport():
+            self.run_worker(verify)
+        record = self.state[key]
+        self.assertEqual(record['used_rework_attempts'], 5)
+        if resolved:
+            self.assertEqual(record['status'], 'done', record)
+            self.assertEqual(phases, ['verify'])
+            self.assertFalse((self.root / 'notifications.json').exists())
+        else:
+            self.assertEqual(record['reason'], 'rework_limit')
+            self.assertEqual(record['transaction']['conflicts'], ['shared.txt'])
+            self.assertEqual(phases, [])
+
+    def test_cached_conflict_reverted_on_live_base_can_update_at_limit(self):
+        self.check_stale_conflict(resolved=True)
+
+    def test_cached_conflict_still_present_on_live_base_stops_before_edit(self):
+        self.check_stale_conflict(resolved=False)
+
     def test_clean_update_after_fifth_fix_preserves_used_attempts(self):
         self.make_repo()
         self.state['coder']['used_rework_attempts'] = selection.MAX_REWORK_ATTEMPTS
@@ -936,6 +980,64 @@ class ReworkTests(unittest.TestCase):
         marker.write_text(task['base'] + '\n')
         with self.assertRaisesRegex(failures.Blocked, '병합 상태'):
             rework.check_transaction(self.root, key, task, files=False)
+
+    def check_interrupted_resolution(self, used, *, needs_edit=False):
+        self.make_repo(conflict=True)
+        self.state['coder']['used_rework_attempts'] = used
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+
+        def interrupted(root, key, task, path, state, **kw):
+            (path / 'shared.txt').write_text('resolved once')
+            raise RuntimeError('interrupted before reporting')
+
+        def resume(root, key, task, path, state, **kw):
+            if task['rework_phase'] == 'verify':
+                return self.verified(path, task)
+            if used + 1 == selection.MAX_REWORK_ATTEMPTS:
+                self.assertTrue(task['report_only'])
+                if needs_edit:
+                    return dict(outcome='blocked', reason='review', report='another edit needed'), 'edit-logs'
+            elif needs_edit:
+                (path / 'shared.txt').chmod(0o755)
+            return self.edit_result('shared.txt')
+
+        with self.local_transport(), self.mocked_github():
+            self.run_worker(interrupted)
+            self.assertEqual(self.state[key]['used_rework_attempts'], used + 1)
+            worker.retry(self.root, key)
+            self.run_worker(resume)
+        record = self.state[key]
+        if needs_edit and used + 1 == selection.MAX_REWORK_ATTEMPTS:
+            self.assertEqual((record['reason'], record['used_rework_attempts']), ('rework_limit', 5))
+            self.assertNotIn('checkpoint', record)
+        else:
+            self.assertEqual(record['status'], 'done', record)
+            self.assertEqual(record['used_rework_attempts'], used + 1 + needs_edit)
+
+    def test_resumed_conflict_report_keeps_measured_attempt(self):
+        self.check_interrupted_resolution(0)
+
+    def test_resumed_conflict_mode_change_costs_one_more_attempt(self):
+        self.check_interrupted_resolution(0, needs_edit=True)
+
+    def test_fifth_interrupted_edit_can_report_preserved_resolution(self):
+        self.check_interrupted_resolution(4)
+
+    def test_report_only_resume_starts_codex_with_read_only_sandbox(self):
+        key, task = self.candidate()[0]
+        task.update(report_only=True, rework_phase='edit', rework_attempt=5, used_rework_attempts=5)
+        with patch.object(system, 'on_ac_power', return_value=True), \
+                patch.object(subprocess, 'Popen', side_effect=OSError('mock launch')) as launch, \
+                self.assertRaisesRegex(OSError, 'mock launch'):
+            codex.execute(self.root, key, task, self.path, {key: task})
+        cmd, = launch.call_args.args
+        self.assertEqual(cmd[cmd.index('--sandbox') + 1], 'read-only')
+        self.assertIn('approval_policy="never"', cmd)
+        self.assertIn('읽기 전용', prompts.prompt(task, self.path))
+
+    def test_fifth_interrupted_edit_cannot_make_another_fix(self):
+        self.check_interrupted_resolution(4, needs_edit=True)
 
     def test_same_conflict_resumes_only_with_matching_files_index_and_identity(self):
         self.make_repo(conflict=True)
@@ -2906,6 +3008,117 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.candidate(), [])
         self.assertEqual(list(self.state.values())[-1]['reason'], 'base_limit')
         self.assertTrue(all(r['role'] == 'reviewer' and not r['review_verified'] for r in self.state.values()))
+
+    def test_reviewer_ci_report_rechecks_live_base_and_recovery_limit(self):
+        self.state.clear()
+        self.review_grant = 2
+        storage.save(self.root / 'state.json', self.state)
+        checked = []
+
+        def drift(root, key, task, *args, **kw):
+            checked.append((task['base'], task['base_recoveries']))
+            self.pr['base']['sha'] = str(len(checked)) * 40
+            return dict(outcome='blocked', reason='ci', verdict='incomplete', coverage='incomplete',
+                        report='old revision has no CI'), 'review-logs'
+
+        with patch.object(repository, 'prepare', return_value=self.path):
+            for i in range(3):
+                self.run_worker(drift)
+                self.assertEqual((self.root / 'notifications.json').exists(), i == 2)
+        self.assertEqual(checked, [('b' * 40, 0), ('1' * 40, 1), ('2' * 40, 2)])
+        self.assertEqual(self.candidate(), [])
+        self.assertEqual(list(self.state.values())[-1]['reason'], 'base_limit')
+
+    def test_reviewer_ci_report_on_same_base_stays_blocked(self):
+        self.state.clear()
+        self.review_grant = 2
+        storage.save(self.root / 'state.json', self.state)
+        with patch.object(repository, 'prepare', return_value=self.path):
+            self.run_worker(lambda *a, **kw: (dict(outcome='blocked', reason='ci', verdict='incomplete',
+                                                   coverage='incomplete', report='missing CI'), 'review-logs'))
+        record, = self.state.values()
+        self.assertEqual((record['reason'], record['base_recoveries']), ('ci', 0))
+
+    def test_reviewer_ci_report_cannot_recover_revoked_grant_or_changed_head(self):
+        for change, reason in [('grant', 'permission'), ('head', 'sha')]:
+            with self.subTest(change=change):
+                self.state.clear()
+                self.review_grant = 2
+                storage.save(self.root / 'state.json', self.state)
+                def drift(*args, **kw):
+                    self.live_base = 'd' * 40
+                    if change == 'grant':
+                        self.review_grant = None
+                    else:
+                        self.pr['head']['sha'] = 'c' * 40
+                    return dict(outcome='blocked', reason='ci', verdict='incomplete', coverage='incomplete',
+                                report='missing CI'), 'review-logs'
+
+                with patch.object(repository, 'prepare', return_value=self.path):
+                    self.run_worker(drift)
+                record, = self.state.values()
+                self.assertEqual((record['reason'], record['base_recoveries']), (reason, 0))
+                self.assertFalse(record.get('obsolete_base'))
+
+    def check_closed_obsolete_review(self, merged):
+        self.state.clear()
+        self.review_grant = 2
+        storage.save(self.root / 'state.json', self.state)
+        def drift(*args, **kw):
+            self.pr['base']['sha'] = 'd' * 40
+            return dict(outcome='done', verdict='clear', coverage='preserved',
+                        coverage_evidence='old base', report='review'), 'review-logs'
+
+        with patch.object(repository, 'prepare', return_value=self.path):
+            self.run_worker(drift)
+        review, = self.state.values()
+        self.assertTrue(review['obsolete_base'])
+        self.pr.update(state='closed', merged=merged, url=f'https://api.github.com/repos/{context.REPO}/pulls/10')
+        with self.mocked_github(), patch.object(github, 'pages', return_value=[]):
+            found = worker.discover(self.root, self.state, sync_external=True)
+        self.assertEqual(found, [])
+        storage.save(self.root / 'state.json', self.state)
+        data = dict(mail_root=str(self.root), projects={'test': dict(repo=context.REPO, state_dir=str(self.root))})
+        entry, = queue.synchronize(data, {'test': found})['entries']
+        self.assertEqual(entry['status'], 'external_merged' if merged else 'pr_closed')
+
+    def test_closed_pr_leaves_obsolete_review_queue(self):
+        self.check_closed_obsolete_review(False)
+
+    def test_externally_merged_pr_leaves_obsolete_review_queue(self):
+        self.check_closed_obsolete_review(True)
+
+    def test_merge_rejection_after_final_sha_lookup_recovers_review(self):
+        self.make_repo()
+        self.behind = 0
+        storage.save(self.root / 'state.json', self.state)
+        reviews = []
+
+        def clear(root, key, task, *args, **kw):
+            reviews.append((task['head'], task['base']))
+            return dict(outcome='done', verdict='clear', coverage='preserved',
+                        coverage_evidence='tested both SHAs', merge_title='fix: 테스트', report='clear'), 'review-logs'
+
+        with self.local_transport(), patch.object(verification, 'ci_gate'), patch.object(verification, 'review_gate'):
+            run = system.run
+            def reject(*args, **kw):
+                if args[:3] == ('gh', 'pr', 'merge'):
+                    self.advance_base('other.txt')
+                    self.behind = 1
+                    raise RuntimeError('branch must be up to date')
+                return run(*args, **kw)
+            with patch.object(system, 'run', side_effect=reject):
+                self.run_worker(clear)
+            old = list(self.state.values())[-1]
+            self.assertEqual((old['status'], old['review_verified'], old['base_recoveries']), ('done', False, 1))
+            self.assertTrue(json.loads(next((self.root / 'history').glob('*.json')).read_text())['merge_attempted'])
+            self.run_worker(self.merge_and_test)
+            context.PROJECT['auto_merge'] = False
+            self.run_worker(clear)
+        self.assertEqual(len(reviews), 2)
+        self.assertNotEqual(*reviews)
+        self.assertEqual(reviews[-1], (self.pr['head']['sha'], self.pr['base']['sha']))
+        self.assertFalse((self.root / 'notifications.json').exists())
 
     def test_ci_retry_on_same_revision_preserves_review_and_code_budget(self):
         self.make_repo()

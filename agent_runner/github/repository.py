@@ -157,9 +157,9 @@ def tested_commit(root, task, head):
 def prepare(root, task):
     repo = root / 'repository'
     if task.get('rework'):
-        selection.check_rework_budget(task)
         check_state_location(root)
-        selection.rework_pr(task, refresh_base=bool(task.get('transaction')))
+        pr = selection.rework_pr(task, refresh_base=bool(task.get('transaction')))
+        selection.check_rework_budget(task, pr)
         guard_config(repo)
     if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
         raise RuntimeError('전용 저장소 원격이 예상과 다르다.')
