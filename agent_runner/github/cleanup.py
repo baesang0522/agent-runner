@@ -5,7 +5,7 @@ import subprocess
 
 from agent_runner.github import client as github, verification
 from agent_runner.projects import context
-from agent_runner.runtime import errors as failures, system
+from agent_runner.runtime import errors as failures, state as storage, system
 
 
 def registered_worktrees(repo):
@@ -19,9 +19,10 @@ def cleanup(root, task, state):
     repo, branch = root / 'repository', pr['head']['ref']
     if system.run('git', 'remote', 'get-url', 'origin', cwd=repo) != f'https://github.com/{context.REPO}.git':
         raise failures.Blocked('cleanup')
+    retired = storage.retired_coders(state)
     coders = []
     for key, record in state.items():
-        if record.get('role') != 'coder' or record.get('pr') != task['number']:
+        if key in retired or record.get('role') != 'coder' or record.get('pr') != task['number']:
             continue
         if record.get('superseded_by'):
             successor = state.get(record['superseded_by'], {})

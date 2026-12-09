@@ -364,6 +364,15 @@ class CleanupGitTests(unittest.TestCase):
         self.assertEqual(self.state['coder']['head'], old['head'])
         self.invoke()
 
+    def test_new_implementation_can_clean_shared_tree_after_old_limit(self):
+        self.state['coder']['grant'] = 2
+        old = dict(self.state['coder'], head='d' * 40, grant=1)
+        self.state['old'] = old
+        self.state['limit'] = dict(old, rework=True, status='blocked', reason='rework_limit')
+        self.invoke()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.state['limit']['status'], 'blocked')
+
     def test_unverified_rework_successor_cannot_bypass_cleanup_checks(self):
         old = self.state['coder']
         self.state['rework'] = dict(old, rework=True, source_key='coder', previous_head=old['head'], status='blocked')

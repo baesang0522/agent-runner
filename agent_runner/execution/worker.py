@@ -405,6 +405,9 @@ def retry(root, key):
         if key not in state or state[key]['status'] not in ('blocked', 'running'):
             raise RuntimeError('중단·실패한 작업 키를 지정해야 한다.')
         record = state[key]
+        retired = storage.retired_coders(state)
+        if key in retired or record.get('source_key') in retired:
+            raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         updates = {}
