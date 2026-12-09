@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -56,6 +57,19 @@ def codex_command(path, output, schema, model='', *, rework=False):
             '-c', 'sandbox_workspace_write.network_access=true',
             '--cd', str(path), '--output-schema', str(schema),
             '--output-last-message', str(output), '--color', 'never', '-']
+
+
+def sandbox_ps_available(path):
+    # Only run this fixed control in the managed workspace sandbox, never a reported command.
+    control = [sys.executable, '-I', '-S', '-c',
+               "import os, sys\ntry: os.execv('/bin/ps', ['ps', '-p', str(os.getpid()), '-o', 'pid='])\n"
+               "except PermissionError: sys.exit(77)"]
+    result = subprocess.run(['codex', 'sandbox', '-C', str(path), '--permission-profile', ':workspace',
+                             '--include-managed-config', '--', *control],
+                            capture_output=True, timeout=30, env=codex_env())
+    if result.returncode not in (0, 77):
+        raise failures.Blocked('operation', '격리 환경의 /bin/ps 대조 실행 결과를 확인할 수 없다.')
+    return result.returncode == 0
 
 
 def stop_process(process):

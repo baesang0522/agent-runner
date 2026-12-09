@@ -207,14 +207,29 @@ def begin(root, key, task, path):
     storage.save_task(root, key, task)
 
 
+def checked_manifest(path, names, conflicts, changes):
+    if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
+                                            for c in changes):
+        raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
+    manifest = {c['path']: c.get('sha256') for c in changes}
+    if (len(manifest) != len(changes) or names != manifest.keys() or not set(conflicts) <= names
+            or any(file_hash(path, n) != manifest[n] for n in names)):
+        raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
+    return manifest
+
+
 def remember_progress(root, key, task):
-    """실패한 세션에서는 기존 충돌 파일 안에서 진행한 수정만 재개할 수 있다."""
+    """충돌 파일과 환경 중단 시 Coder가 내용까지 보고한 변경만 재개한다."""
     path = check_transaction(root, key, task, files=False)
     tx = task['transaction']
     names = working_paths(path)
-    if names == set(tx['conflicts']):
-        tx['files'] = file_state(path, names)
-        storage.save_task(root, key, task)
+    if names != set(tx['conflicts']):
+        changes = task.get('environment_failure', {}).get('changes')
+        if changes is None:
+            return
+        checked_manifest(path, names, tx['conflicts'], changes)
+    tx['files'] = file_state(path, names)
+    storage.save_task(root, key, task)
 
 
 def check_commit(path, tree, parents, existing):
@@ -232,13 +247,7 @@ def commit(root, key, task, changes):
     path = check_transaction(root, key, task, files=False)
     edit_head = tx.get('edit_head', tx['start'])
     names = working_paths(path)
-    if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
-                                            for c in changes):
-        raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
-    manifest = {c['path']: c.get('sha256') for c in changes}
-    if (len(manifest) != len(changes) or names != manifest.keys() or not set(tx['conflicts']) <= names
-            or any(file_hash(path, n) != manifest[n] for n in names)):
-        raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
+    manifest = checked_manifest(path, names, tx['conflicts'], changes)
     for name in tx['conflicts']:
         if manifest[name] != 'deleted':
             data = (path / name).read_bytes()
