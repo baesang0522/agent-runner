@@ -1409,7 +1409,7 @@ class ReworkTests(unittest.TestCase):
         real_run = system.run
 
         def run(*args, **kwargs):
-            if args[:2] in (('git', 'fetch'), ('git', 'push')):
+            if args[:2] in (('git', 'fetch'), ('git', 'push'), ('git', 'ls-remote')):
                 command = args[1]
                 remote_url = f'https://github.com/{context.REPO}.git'
                 args = ('git', '-c', f'url.{self.remote.as_uri()}.insteadOf={remote_url}', *args[1:])
@@ -1523,11 +1523,11 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'blocked')
         self.advance_base('manual.txt')
         old = self.pr['head']['sha']
-        self.state[key]['worker_pid'] = os.getpid()
+        self.state[key].update(system.process_record(os.getpid(), 'worker_pid'))
         storage.save(self.root / 'state.json', self.state)
         with self.assertRaisesRegex(RuntimeError, '프로세스'):
             worker.retry(self.root, key)
-        del self.state[key]['worker_pid']
+        del self.state[key]['worker_pid'], self.state[key]['worker_pid_started_at']
         storage.save(self.root / 'state.json', self.state)
         keep = self.path / 'untracked'
         keep.write_text('preserve')
@@ -1646,6 +1646,21 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(review['role'], 'reviewer')
         self.assertEqual(review['rework_evidence']['checks'], checks)
 
+    def test_published_legacy_checkpoint_survives_stale_pr_reads(self):
+        key, checks = self.legacy_finding_checkpoint(published=True)
+        published = self.pr['head']['sha']
+        self.pr['head']['sha'] = self.state[key]['head']
+
+        def refresh(delay):
+            self.pr['head']['sha'] = published
+
+        with (patch.object(verification.time, 'sleep', side_effect=refresh) as wait, self.local_transport()):
+            self.run_worker(lambda *a, **kw: self.fail('Coder ran twice'))
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(self.state[key]['checks'], checks)
+        wait.assert_called_once_with(1)
+
     def test_legacy_finding_retry_after_lost_response_rejects_extra_push_url(self):
         key, _ = self.legacy_finding_checkpoint(published=True)
         self.git('remote', 'set-url', '--push', 'origin', self.git('remote', 'get-url', 'origin'))
@@ -1721,6 +1736,64 @@ class ReworkTests(unittest.TestCase):
 
     def test_new_feedback_blocks_base_recovery_after_lost_push_response(self):
         self.check_lost_feedback_push_response_and_base_drift(new_feedback=True)
+
+    def test_post_push_head_lag_retries_only_remote_reads(self):
+        key = self.start_third_rework()
+        before = self.pr['head']['sha']
+        pages, api = self.pages, self.api
+        delayed = iter((before, before))
+        verifying = False
+        phases = []
+
+        def stale_list(endpoint):
+            nonlocal verifying
+            response = pages(endpoint)
+            if '/pulls?state=open&head=' in endpoint:
+                self.assertEqual(self.pushes, 1)
+                response[0]['head']['sha'] = before
+                verifying = True
+            return response
+
+        def stale_detail(endpoint):
+            response = api(endpoint)
+            if verifying and endpoint.endswith('/pulls/10'):
+                response['head']['sha'] = next(delayed, response['head']['sha'])
+            return response
+
+        def execute(root, key, task, path, state, **kwargs):
+            phases.append(task['rework_phase'])
+            return self.merge_and_test(root, key, task, path, state, **kwargs)
+
+        with patch.object(self, 'pages', side_effect=stale_list), patch.object(self, 'api', side_effect=stale_detail), \
+                patch.object(verification.time, 'sleep') as wait, self.local_transport():
+            self.run_worker(execute, self.queue_id)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'done', record)
+        self.assertEqual(record['head'], self.pr['head']['sha'])
+        self.assertEqual((record['rework_attempt'], self.pushes, phases), (3, 1, ['verify']))
+        self.assertEqual([call.args for call in wait.call_args_list], [(1,), (2,)])
+
+    def test_post_push_head_lag_does_not_accept_a_changed_git_ref(self):
+        key = self.start_third_rework()
+        before = self.pr['head']['sha']
+        pages = self.pages
+
+        def stale_list(endpoint):
+            response = pages(endpoint)
+            if '/pulls?state=open&head=' in endpoint:
+                self.git('update-ref', f"refs/heads/{self.pr['head']['ref']}", before, self.pr['head']['sha'],
+                         cwd=self.remote)
+                response[0]['head']['sha'] = before
+            return response
+
+        with patch.object(self, 'pages', side_effect=stale_list), \
+                patch.object(verification.time, 'sleep') as wait, self.local_transport():
+            self.run_worker(self.merge_and_test, self.queue_id)
+        record = self.state[key]
+        self.assertEqual((record['status'], record['reason'], self.pushes), ('blocked', 'sha', 1))
+        self.assertIn('원격 브랜치', record['error'])
+        self.assertEqual(record['checkpoint']['head'], record['push_head'])
+        wait.assert_not_called()
 
     def test_verified_push_retry_preserves_rework_and_base_budgets(self):
         key = self.start_third_rework()

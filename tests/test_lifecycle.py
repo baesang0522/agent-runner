@@ -267,6 +267,16 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(os, 'killpg', side_effect=ProcessLookupError), patch.object(os, 'kill', side_effect=ProcessLookupError):
             self.assertFalse(system.pid_alive(123))
 
+    def test_tracked_orphan_group_survives_leader_exit_but_not_pid_reuse(self):
+        process = {'codex_pid': 123, 'codex_pid_started_at': 1_000_000}
+        with patch.object(os, 'killpg') as group, patch.object(system, 'process_started_at', return_value=None):
+            self.assertTrue(system.recorded_pid_alive(process, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+        with patch.object(os, 'killpg') as group, \
+                patch.object(system, 'process_started_at', side_effect=[None, 2_000_000]):
+            self.assertFalse(system.recorded_pid_alive(process, 'codex_pid'))
+        group.assert_called_once_with(123, 0)
+
     def test_timeout_stops_child_and_sleep_prevention(self):
         mail.configure(self.root, 'a@example.com', 'b@example.com', 1)
         process, awake = MagicMock(pid=123), MagicMock()

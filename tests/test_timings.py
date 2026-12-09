@@ -3,7 +3,6 @@ from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
 import io
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -230,8 +229,9 @@ class TimingTests(unittest.TestCase):
             api.assert_not_called()
             run.assert_not_called()
             self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
-            with patch.object(os, 'kill', side_effect=ProcessLookupError):
-                self.assertNotIn('진행 중', timings.timing_status(self.root))
+            for current in (None, record['timing']['runner_pid_started_at'] + 1):
+                with self.subTest(process_start=current), patch.object(system, 'process_started_at', return_value=current):
+                    self.assertNotIn('진행 중', timings.timing_status(self.root))
 
     def test_final_write_failure_uses_newer_state_instead_of_stale_running_file(self):
         save = storage.save

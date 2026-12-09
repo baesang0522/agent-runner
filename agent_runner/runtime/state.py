@@ -46,14 +46,14 @@ def worker_slot(root):
                 continue
             path = folder / 'process.json'
             previous = json.loads(path.read_text()) if path.exists() else {}
-            if any(previous.get(p) and system.pid_alive(previous[p]) for p in ('worker_pid', 'codex_pid')):
+            if any(system.recorded_pid_alive(previous, p) for p in ('worker_pid', 'codex_pid')):
                 continue
-            save(path, {'worker_pid': os.getpid()})
+            save(path, system.process_record(os.getpid(), 'worker_pid'))
             try:
                 yield folder, handle.fileno()
             finally:
                 current = json.loads(path.read_text())
-                if not system.pid_alive(current.get('codex_pid')):
+                if not system.recorded_pid_alive(current, 'codex_pid'):
                     path.unlink()
             return
     raise BlockingIOError('동시 실행 한도에 도달했다.')

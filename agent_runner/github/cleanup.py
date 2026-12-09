@@ -56,7 +56,7 @@ def cleanup(root, task, state):
         if not path.exists() and str(path) not in registered:
             continue
         fields = registered.get(str(path), [])
-        if (not fields or any(f.startswith('locked') for f in fields) or system.pid_alive(record.get('codex_pid'))
+        if (not fields or any(f.startswith('locked') for f in fields) or system.recorded_pid_alive(record, 'codex_pid')
                 or Path(system.run('git', 'rev-parse', '--path-format=absolute', '--git-common-dir', cwd=path)).resolve()
                 != (repo / '.git').resolve() or system.run('git', 'rev-parse', 'HEAD', cwd=path) != record['head']):
             raise failures.Blocked('cleanup')

@@ -30,9 +30,9 @@ def queued_selection(root, identifier, *, claim=False):
             raise BlockingIOError('기존 실행 중인 작업이 공통 슬롯을 사용 중이다.')
         if claim and entry['status'] in ('pending', 'starting'):
             if (entry['status'] == 'starting' and entry.get('worker_pid') != os.getpid()
-                    and system.pid_alive(entry.get('worker_pid'))):
+                    and system.recorded_pid_alive(entry, 'worker_pid')):
                 raise BlockingIOError('다른 worker가 예약한 작업이다.')
-            entry.update(status='starting', worker_pid=os.getpid())
+            entry.update(system.process_record(os.getpid(), 'worker_pid'), status='starting')
             queue.save(common, data)
         entry = dict(entry)
     try:
@@ -42,7 +42,8 @@ def queued_selection(root, identifier, *, claim=False):
             data = queue.read(common)
             current = next((e for e in data['entries'] if e['id'] == identifier), None)
             if (current is not None and current['key'] == entry['key']
-                    and (not claim or current.get('worker_pid') == os.getpid())):
+                    and (not claim or (current.get('worker_pid') == os.getpid()
+                                       and current.get('worker_pid_started_at') == entry.get('worker_pid_started_at')))):
                 current.update(entry)
                 queue.save(common, data)
 
@@ -350,9 +351,15 @@ def execute_verified(root, key, state, slot):
     storage.save_task(root, key, record)
     checkpoint = record.get('checkpoint')
     required = evidence.targets(record, state) if record.get('rework') else {}
-    published = (bool(checkpoint) and checkpoint['base'] == record['base']
-                 and checkpoint['head'] == record.get('push_head')
-                 and selection.rework_pr(record)['head']['sha'] == checkpoint['head'])
+    published = False
+    if checkpoint and checkpoint['base'] == record['base'] and checkpoint['head'] == record.get('push_head'):
+        pr = selection.rework_pr(record)
+        remote = pr['head']['sha']
+        if remote != checkpoint['head']:
+            remote = verification.remote_branch_head(path, pr['head']['ref'])
+            if remote not in (pr['head']['sha'], checkpoint['head']):
+                raise failures.Blocked('sha', '원격 브랜치가 확인한 PR HEAD 또는 저장한 푸시 SHA와 다르다.')
+        published = remote == checkpoint['head']
     if (not checkpoint or checkpoint['base'] != record['base'] or record.get('targets') != required
             or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):
         published = False
@@ -396,10 +403,10 @@ def once(root, queue_id=None):
             active = interrupted = False
             for key, record in state.items():
                 if record.get('status') == 'running':
-                    if record.get('worker_pid') and system.pid_alive(record['worker_pid']):
+                    if system.recorded_pid_alive(record, 'worker_pid'):
                         continue
                     interrupted = True
-                    alive = system.pid_alive(record.get('codex_pid'))
+                    alive = system.recorded_pid_alive(record, 'codex_pid')
                     record.update(reason='active_process' if alive else 'interrupted')
                     if not alive:
                         record.update(status='blocked', finished_at=storage.stamp())
@@ -475,7 +482,7 @@ def once(root, queue_id=None):
                     resources = storage.task_resources(task, state)
                     if any(
                             r.get('status') == 'running'
-                            and any(system.pid_alive(r.get(p)) for p in ('worker_pid', 'codex_pid'))
+                            and any(system.recorded_pid_alive(r, p) for p in ('worker_pid', 'codex_pid'))
                             and set(resources).intersection(storage.task_resources(r, state))
                             for r in state.values() if r.get('role') in ('coder', 'reviewer')):
                         if queued is not None:
@@ -519,13 +526,14 @@ def once(root, queue_id=None):
             key, task = pending
             resume = (task.get('status') == 'retry_pending' and task['role'] == 'reviewer'
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
-            state[key] = dict(task, status='running', started_at=storage.stamp(), worker_pid=os.getpid())
+            state[key] = dict(task, status='running', started_at=storage.stamp(),
+                              **system.process_record(os.getpid(), 'worker_pid'))
             record = state[key]
             if record.get('rework'):
                 record['coder_started'] = False
             if task['role'] == 'reviewer' and task.get('status') == 'retry_pending':
                 record['review_started_at'] = evidence.review_time(task)
-            for field in ('reason', 'error', 'finished_at', 'codex_pid'):
+            for field in ('reason', 'error', 'finished_at', 'codex_pid', 'codex_pid_started_at'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
             timing_started = timings.start_timing(root, key, record)
@@ -626,6 +634,7 @@ def once(root, queue_id=None):
             timings.finish_timing(root, record, timing_started)
             with storage.locked(root, wait=True):
                 record.pop('worker_pid', None)
+                record.pop('worker_pid_started_at', None)
                 latest = storage.load_state(root)
                 latest[key] = record
                 storage.save(root / 'state.json', latest)
@@ -654,7 +663,7 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
         retired = storage.retired_coders(state)
         if key in retired or record.get('source_key') in retired:
             raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
-        if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
+        if any(system.recorded_pid_alive(record, p) for p in ('worker_pid', 'codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
         merged = check_review_retry(key, state)
         retire_stale_reservations(root, state)
