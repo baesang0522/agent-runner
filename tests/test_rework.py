@@ -1039,6 +1039,57 @@ class ReworkTests(unittest.TestCase):
     def test_fifth_interrupted_edit_cannot_make_another_fix(self):
         self.check_interrupted_resolution(4, needs_edit=True)
 
+    def check_reported_partial_resolution(self, used):
+        self.make_repo(conflict=True)
+        self.state['coder']['used_rework_attempts'] = used
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        file = self.path / 'shared.txt'
+
+        def partial(*args, **kwargs):
+            file.write_text(file.read_text().replace('coder change', 'partial resolution'))
+            return self.edit_result('shared.txt')
+
+        def finish(root, key, task, path, state, **kwargs):
+            if task['rework_phase'] == 'verify':
+                return self.verified(path, task)
+            self.assertIn('partial resolution', file.read_text())
+            self.assertEqual(task['report_only'], used == 4)
+            if task['report_only']:
+                return dict(outcome='blocked', reason='review', report='markers need another edit'), 'logs'
+            file.write_text('resolved both sides\n')
+            return self.edit_result('shared.txt')
+
+        with self.local_transport(), self.mocked_github():
+            self.run_worker(partial)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'requirements'))
+            self.assertEqual(record['used_rework_attempts'], used + 1)
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            self.assertEqual(record['transaction']['files']['shared.txt'][0], digest)
+            self.assertNotIn('edit_changes', record['transaction'])
+            self.assertIn('<<<<<<<', file.read_text())
+            self.assertTrue(self.git('ls-files', '-u', cwd=self.path))
+            self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            worker.retry(self.root, key)
+            self.run_worker(finish)
+
+        record = self.state[key]
+        if used == 0:
+            self.assertEqual((record['status'], record['used_rework_attempts'], self.pushes), ('done', 2, 1))
+        else:
+            self.assertEqual((record['reason'], record['used_rework_attempts']), ('rework_limit', 5))
+            self.assertEqual(hashlib.sha256(file.read_bytes()).hexdigest(), digest)
+            self.assertTrue(self.git('ls-files', '-u', cwd=self.path))
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+
+    def test_reported_partial_conflict_resumes_with_remaining_edits(self):
+        self.check_reported_partial_resolution(0)
+
+    def test_reported_partial_conflict_consumes_last_edit(self):
+        self.check_reported_partial_resolution(4)
+
     def test_same_conflict_resumes_only_with_matching_files_index_and_identity(self):
         self.make_repo(conflict=True)
         key, task = self.candidate()[0]
@@ -1095,6 +1146,7 @@ class ReworkTests(unittest.TestCase):
         with self.mocked_github():
             rework.begin(self.root, key, task, self.path)
             file = self.path / 'shared.txt'
+            original = copy.deepcopy(task['transaction']['files'])
             with self.assertRaisesRegex(failures.Blocked, '해결되지 않은'):
                 rework.commit(self.root, key, task, self.edit_result('shared.txt')[0]['changes'])
             file.write_text('both changes\n')
@@ -1111,6 +1163,10 @@ class ReworkTests(unittest.TestCase):
             self.git('add', 'shared.txt', cwd=self.path)
             with self.assertRaisesRegex(failures.Blocked, 'index'):
                 rework.check_transaction(self.root, key, task)
+            with self.assertRaisesRegex(failures.Blocked, 'index'):
+                rework.commit(self.root, key, task, self.edit_result('shared.txt')[0]['changes'])
+            self.assertEqual(task['transaction']['files'], original)
+            self.assertEqual(task['used_rework_attempts'], 0)
             self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
 
     def test_delete_modify_conflict_is_preserved_for_manual_resolution(self):
@@ -1560,12 +1616,14 @@ class ReworkTests(unittest.TestCase):
         self.pr['mergeable'] = not conflict
         self.state['coder'].update(head=head, base=initial)
 
-    def local_transport(self):
+    def local_transport(self, *, fail_fetch=False):
         real_run = system.run
 
         def run(*args, **kwargs):
             if args[:2] in (('git', 'fetch'), ('git', 'push'), ('git', 'ls-remote')):
                 command = args[1]
+                if command == 'fetch' and fail_fetch:
+                    raise RuntimeError('fetch interrupted')
                 remote_url = f'https://github.com/{context.REPO}.git'
                 args = ('git', '-c', f'url.{self.remote.as_uri()}.insteadOf={remote_url}', *args[1:])
                 if command == 'push':
@@ -1670,6 +1728,71 @@ class ReworkTests(unittest.TestCase):
         with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
             worker.retry(self.root, key)
         self.assertEqual(error.exception.code, 'base_limit')
+
+    def check_fetch_retry_at_base_limit(self, *, third_change):
+        self.make_repo()
+        context.PROJECT['auto_merge'] = False
+        storage.save(self.root / 'state.json', self.state)
+
+        def review(root, key, task, path, state, **kwargs):
+            self.assertEqual(task['role'], 'reviewer')
+            self.assertEqual(self.git('rev-parse', 'HEAD', cwd=path), self.pr['head']['sha'])
+            self.assertEqual(task['base'], self.pr['base']['sha'])
+            return dict(outcome='done', verdict='clear', coverage='preserved',
+                        coverage_evidence='mock evidence', report='verified'), 'review-logs'
+
+        def stale_review(*args, **kwargs):
+            result = review(*args, **kwargs)
+            self.advance_base('during-review.txt')
+            self.behind = 1
+            return result
+
+        def stale_verification(*args, **kwargs):
+            result = self.merge_and_test(*args, **kwargs)
+            self.advance_base('after-checks.txt')
+            return result
+
+        with self.local_transport():
+            self.run_worker(self.merge_and_test)
+            self.run_worker(stale_review)
+            key, task = self.candidate()[0]
+            self.assertEqual(task['base_recoveries'], 1)
+            self.run_worker(stale_verification)
+        record = self.state[key]
+        checkpoint = record['checkpoint']
+        self.assertEqual((record['status'], record['base'], record['base_recoveries']),
+                         ('retry_pending', self.pr['base']['sha'], 2))
+        with self.local_transport(fail_fetch=True):
+            self.run_worker(lambda *a, **kw: self.fail('Coder started before fetch'))
+        self.assertEqual(self.state[key]['error'], 'fetch interrupted')
+        self.assertNotIn('transaction', self.state[key])
+
+        with self.mocked_github():
+            if third_change:
+                self.advance_base('third-change.txt')
+                with self.assertRaises(failures.Blocked) as error:
+                    worker.retry(self.root, key)
+                self.assertEqual(error.exception.code, 'base_limit')
+            else:
+                worker.retry(self.root, key)
+        retry = storage.load_state(self.root)[key]
+        self.assertEqual((retry['base_recoveries'], retry['checkpoint'], retry['push_retries']), (2, checkpoint, 0))
+        if third_change:
+            self.assertEqual(retry['status'], 'blocked')
+            return
+        with self.local_transport():
+            self.run_worker(self.merge_and_test)
+            self.assertEqual(self.state[key]['checkpoint']['base'], self.pr['base']['sha'])
+            self.assertEqual((self.state[key]['status'], self.state[key]['base_recoveries']), ('done', 2))
+            review_key, _ = self.candidate()[0]
+            self.run_worker(review)
+        self.assertTrue(self.state[review_key]['review_verified'])
+
+    def test_fetch_retry_reuses_reserved_base_after_review_and_verification_drift(self):
+        self.check_fetch_retry_at_base_limit(third_change=False)
+
+    def test_fetch_retry_rejects_third_base_after_review_and_verification_drift(self):
+        self.check_fetch_retry_at_base_limit(third_change=True)
 
     def test_manual_recovery_checks_checkpoint_and_moves_same_job_to_tail(self):
         key = self.start_third_rework()
@@ -2495,6 +2618,23 @@ class ReworkTests(unittest.TestCase):
         old = json.loads(archived.read_text())
         self.assertEqual(old['failed_checks'], record['failed_checks'])
         self.assertEqual(old['report_dir'], record['report_dir'])
+
+    def test_environment_interrupted_conflict_rejects_wrong_reported_digest(self):
+        self.make_repo(conflict=True)
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github():
+            rework.begin(self.root, key, task, self.path)
+        original = copy.deepcopy(task['transaction']['files'])
+        task['environment_failure'] = {'changes': []}
+        rework.remember_progress(self.root, key, task)
+        task['environment_failure']['changes'] = self.edit_result('shared.txt')[0]['changes']
+        with (self.path / 'shared.txt').open('a') as file:
+            file.write('partial edit\n')
+        with self.assertRaisesRegex(failures.Blocked, '보고된 파일'):
+            rework.remember_progress(self.root, key, task)
+        self.assertEqual(task['transaction']['files'], original)
+        self.assertEqual(task['used_rework_attempts'], 0)
 
     def test_environment_interrupted_edit_resumes_only_reported_files(self):
         self.make_repo(conflict=True)

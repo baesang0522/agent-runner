@@ -219,8 +219,11 @@ def recovery_target(root, record, *, base_changed=False):
     base, remote = pr['base']['sha'], pr['head']['sha']
     if base_changed and base == record['base']:
         raise failures.Blocked('sha', '기준 변경을 원격에서 재확인하지 못했다.')
-    if base != record['base'] or (checkpoint['base'] != base and record.get('base_recoveries')):
+    if base != record['base']:
         return dict(base=base, head=remote, push_head=None, base_recoveries=next_base_recovery(record), push_retries=0)
+    if checkpoint['base'] != base:
+        # The target is already reserved. Resume its verification with the existing checkpoint.
+        return {}
     if checkpoint['head'] == record.get('push_head'):
         actual = verification.remote_branch_head(path, pr['head']['ref']) if remote != checkpoint['head'] else remote
         if actual == checkpoint['head']:

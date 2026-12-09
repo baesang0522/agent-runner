@@ -243,15 +243,17 @@ def begin(root, key, task, path):
         finish_staged(root, key, task)
 
 
-def checked_manifest(path, names, conflicts, changes):
+def checked_manifest(path, names, required, changes):
     if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
                                             for c in changes):
         raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
     manifest = {c['path']: c.get('sha256') for c in changes}
-    if (len(manifest) != len(changes) or names != manifest.keys() or not set(conflicts) <= names
-            or any(file_hash(path, n) != manifest[n] for n in names)):
+    if len(manifest) != len(changes) or not required <= manifest.keys() <= names:
         raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
-    return manifest
+    files = file_state(path, names)
+    if any(files[n][0] != digest for n, digest in manifest.items()):
+        raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
+    return manifest, files
 
 
 def record_files(task, files):
@@ -269,12 +271,14 @@ def remember_progress(root, key, task):
     path = check_transaction(root, key, task, files=False)
     tx = task['transaction']
     names = working_paths(path)
-    if names != set(tx['conflicts']):
-        changes = task.get('environment_failure', {}).get('changes')
-        if changes is None:
-            return
-        checked_manifest(path, names, tx['conflicts'], changes)
-    record_files(task, file_state(path, names))
+    conflicts = set(tx['conflicts'])
+    changes = task.get('environment_failure', {}).get('changes')
+    if changes is None and names != conflicts:
+        return
+    # Only the handed-off conflict paths can be recovered from an interrupted editor without a report.
+    required = set() if names == conflicts else names | conflicts
+    _, files = checked_manifest(path, names, required, [] if changes is None else changes)
+    record_files(task, files)
     storage.save_task(root, key, task)
 
 
@@ -293,7 +297,8 @@ def commit(root, key, task, changes):
     path = check_transaction(root, key, task, files=False)
     edit_head = tx.get('edit_head', tx['start'])
     names = working_paths(path)
-    manifest = checked_manifest(path, names, tx['conflicts'], changes)
+    manifest, files = checked_manifest(path, names, names | set(tx['conflicts']), changes)
+    record_files(task, files)
     for name in tx['conflicts']:
         if manifest[name] != 'deleted':
             data = (path / name).read_bytes()
@@ -301,8 +306,8 @@ def commit(root, key, task, changes):
             marker = rb'^(?:<{%d}|>{%d}|\|{%d})(?: |\r?$)' % (size, size, size)
             # The separator alone is also a valid Setext heading underline.
             if b'\0' in data or re.search(marker, data, re.M):
+                storage.save_task(root, key, task)
                 raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
-    record_files(task, file_state(path, names))
     tx['edit_changes'] = changes
     storage.save_task(root, key, task)
     selection.rework_pr(task, refresh_base=True)
