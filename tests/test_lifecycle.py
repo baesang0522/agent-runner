@@ -224,6 +224,19 @@ class LifecycleTests(unittest.TestCase):
         ci.assert_not_called()
         clean.assert_called_once()
 
+    def test_newer_review_does_not_prevent_verified_merged_cleanup(self):
+        state = {'old': task(status='blocked', merge_attempted=True, started_at='1'),
+                 'new': task(status='blocked', verdict='changes_requested', started_at='2')}
+        storage.save(self.root / 'state.json', state)
+        with patch.object(github, 'api', return_value=pr(True)):
+            worker.retry(self.root, 'old')
+            saved = storage.load_state(self.root)
+            self.assertEqual(saved['old']['merge_commit'], pr(True)['merge_commit_sha'])
+            with patch.object(worktrees, 'cleanup') as clean, patch.object(verification, 'ci_gate') as ci:
+                lifecycle.finalize(self.root, 'old', saved)
+            clean.assert_called_once()
+            ci.assert_not_called()
+
     def test_merge_record_survives_cleanup_failure(self):
         state = {'review': task()}
         with patch.object(github, 'api', return_value=pr(True)), patch.object(worktrees, 'cleanup', side_effect=failures.Blocked('cleanup')):

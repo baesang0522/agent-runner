@@ -52,6 +52,15 @@ def archive(root, key, record):
     storage.save(history / f'{key}-{time.time_ns()}.json', record)
 
 
+def check_review_retry(key, state):
+    record = state[key]
+    if not record.get('merge_commit') and lifecycle.superseded_review(key, state):
+        if record.get('merge_attempted'):
+            return verification.merged_pr(record)['merge_commit_sha']
+        raise failures.Blocked('review', '같은 PR과 SHA의 최신 독립 검토에서 재개해야 한다.')
+    return record.get('merge_commit')
+
+
 def check_handoff(root, task, *, refresh_base=False):
     pr = selection.rework_pr(task, refresh_base=refresh_base)
     if queue.approval_time(task.get('authorized_at')) is None:
@@ -261,9 +270,12 @@ def once(root, queue_id=None):
                 else:
                     choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
-                    if queued is not None or task.get('re_review'):
+                    if queued is not None or task.get('re_review') or task.get('status') == 'retry_pending':
                         try:
-                            selection.validate(task, state)
+                            if task.get('status') == 'retry_pending':
+                                check_review_retry(key, state)
+                            if queued is not None or task.get('re_review'):
+                                selection.validate(task, state)
                         except failures.Blocked as exc:
                             if task.get('re_review') and key not in state:
                                 state[key] = dict(task, stage='review', finished_at=storage.stamp())
@@ -422,8 +434,9 @@ def once(root, queue_id=None):
             print(json.dumps(record, ensure_ascii=False), flush=True)
             if queue_id is not None:
                 with queued_selection(root, queue_id) as queued:
-                    queued['status'], queued['reason'] = queue.record_status(record, context.REPO)
-                    queued['task'] = dict(record)
+                    if queued['key'] == key:
+                        queued['status'], queued['reason'] = queue.record_status(record, context.REPO)
+                        queued['task'] = dict(record)
 
 
 def approval_request(record):
@@ -441,7 +454,19 @@ def retry(root, key, *, decision=None, scope='', request=None):
         record = state[key]
         if system.pid_alive(record.get('worker_pid')) or system.pid_alive(record.get('codex_pid')):
             raise RuntimeError('기존 Codex 프로세스가 존재한다. 종료 여부를 먼저 확인해야 한다.')
-        updates = {}
+        merged = check_review_retry(key, state)
+        data = queue.read(common)
+        entry = None
+        if record.get('role') in ('coder', 'reviewer') and record.get('number'):
+            identifier, _ = queue.identity(context.REPO, key, record, state)
+            entry = next((e for e in data['entries'] if e['id'] == identifier), None)
+            other = entry if entry and entry['key'] != key else None
+            busy = other and other['status'] in ('starting', 'running')
+            pending = identifier in queue.pending_reservations(context.REPO, state) or (
+                other and other['status'] == 'pending' and other['key'] not in state)
+            if busy or (pending and not merged):
+                raise failures.Blocked('active_process', '같은 작업의 다른 단계가 이미 예약되었거나 실행 중이다.')
+        updates = {'merge_commit': merged} if merged else {}
         if decision is not None:
             if not request or approval_request(record) != request:
                 raise ValueError('승인 요청이 바뀌었어. 최신 작업 상세를 확인해 줘.')
@@ -477,17 +502,13 @@ def retry(root, key, *, decision=None, scope='', request=None):
         record.pop('external', None)
         record.update(updates, retry_requested_at=storage.stamp(), status='retry_pending')
         storage.save(root / 'state.json', state)
-        data = queue.read(common)
-        if record.get('role') in ('coder', 'reviewer') and record.get('number'):
-            identifier, _ = queue.identity(context.REPO, key, record, state)
-            entry = next((e for e in data['entries'] if e['id'] == identifier), None)
-            if entry is not None:
-                entry.update(key=key, task=dict(record), status='pending', reason='',
-                             retry_requested_at=record['retry_requested_at'], requested_at=record['retry_requested_at'])
-                if key not in entry['steps']:
-                    entry['steps'].append(key)
-                data['entries'].remove(entry)
-                data['entries'].append(entry)
-                data['manual_order'] = True
-                queue.save(common, data)
+        if entry is not None:
+            entry.update(key=key, task=dict(record), status='pending', reason='',
+                         retry_requested_at=record['retry_requested_at'], requested_at=record['retry_requested_at'])
+            if key not in entry['steps']:
+                entry['steps'].append(key)
+            data['entries'].remove(entry)
+            data['entries'].append(entry)
+            data['manual_order'] = True
+            queue.save(common, data)
         print('재시도 대기. 기존 파일·보고 보존. 병합 시도 이력은 삭제하지 않습니다.')

@@ -409,16 +409,85 @@ class ReworkTests(unittest.TestCase):
         storage.save(self.root / 'state.json', self.state)
         with patch.object(verification, 'verify_result', return_value={}), \
                 patch.object(verification, 'ci_gate', side_effect=failures.Blocked('ci')) as ci:
-            for _ in range(2):
+            with self.assertRaises(failures.Blocked) as error:
                 worker.retry(self.root, 'old')
-                self.run_worker(lambda *args, **kwargs: self.fail('unexpected model call'))
-                self.assertEqual(self.state['old']['reason'], 'review')
-                ci.assert_not_called()
+            self.assertEqual(error.exception.code, 'review')
+            self.assertEqual(storage.load_state(self.root), self.state)
+            with self.mocked_github(), self.assertRaises(failures.Blocked):
+                lifecycle.finalize(self.root, 'old', self.state)
+            ci.assert_not_called()
             self.state[rejected]['head'] = 'f' * 40
             storage.save(self.root / 'state.json', self.state)
             worker.retry(self.root, 'old')
             self.run_worker(lambda *args, **kwargs: self.fail('unexpected model call'))
             ci.assert_called_once()
+
+    def check_decision_after_stale_retry(self, action):
+        self.make_repo()
+        self.behind = 0
+        data = dict(mail_root=str(self.root / 'common'),
+                    projects={'test': dict(context.PROJECT, state_dir=str(self.root), auto_merge=False)})
+        context.set_project(data['projects']['test'], data['mail_root'])
+        self.state['old'] = dict(role='reviewer', number=10, source_key='coder', status='blocked',
+                                 reason='ci', verdict='clear', review_verified=True, coverage='preserved',
+                                 coverage_evidence='previous checks', review_started_at='2026-01-01',
+                                 started_at='2026-01-03', head=self.pr['head']['sha'], base=self.pr['base']['sha'])
+        key = self.add_feedback(reason='requirements', verdict='incomplete', coverage='approval_required',
+                                source_key='coder', grant=None, started_at='2026-01-02', finished_at='request')
+        storage.save(self.root / 'state.json', self.state)
+        entry, = queue.synchronize(data)['entries']
+        with self.mocked_github():
+            worker.retry(self.root, key, decision=action, scope='test policy', request='request')
+        before = queue.read(data['mail_root'])
+        with self.assertRaises(failures.Blocked):
+            worker.retry(self.root, 'old')
+        self.assertEqual(queue.read(data['mail_root']), before)
+        # Simulate an older runner persisting a later merge retry over the pending decision.
+        wrong = before['entries'][0]
+        wrong.update(key='old', task=self.state['old'], status='blocked', reason='review',
+                     retry_requested_at='2099-01-01T00:00:00Z')
+        if action == 'approve':
+            interrupted = storage.load_state(self.root)
+            interrupted['old'].update(status='retry_pending', retry_requested_at=wrong['retry_requested_at'])
+            storage.save(self.root / 'state.json', interrupted)
+            wrong['status'] = 'pending'
+        queue.save(data['mail_root'], before)
+        for _ in range(2):
+            restored, = queue.synchronize(data)['entries']
+            self.assertEqual((restored['key'], restored['status']), (key, 'pending'))
+        calls = []
+        def review(root, review_key, task, *args, **kwargs):
+            calls.append((review_key, task['review_decision']['action']))
+            return dict(outcome='done', verdict='clear' if action == 'approve' else 'changes_requested',
+                        coverage='preserved' if action == 'approve' else 'weakened',
+                        coverage_evidence='policy checked', report='review report'), 'logs'
+        with self.local_transport():
+            self.run_worker(review, entry['id'])
+        self.assertEqual(calls, [(key, action)])
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key].get('error'))
+        current, = queue.synchronize(data)['entries']
+        if action == 'approve':
+            self.assertTrue(self.state[key]['review_verified'])
+            self.assertEqual(current['status'], 'done')
+        else:
+            self.assertEqual((current['task']['role'], current['status']), ('coder', 'pending'))
+            self.assertEqual(current['task']['review_report'], 'review report')
+
+    def test_approved_review_reservation_survives_stale_merge_retry(self):
+        self.check_decision_after_stale_retry('approve')
+
+    def test_rejected_review_reservation_survives_and_hands_off_to_coder(self):
+        self.check_decision_after_stale_retry('reject')
+
+    def test_old_approval_dialog_cannot_replace_newer_request(self):
+        key = self.add_feedback(reason='requirements', coverage='approval_required',
+                                verdict='incomplete', finished_at='2026-01-01')
+        self.state['latest'] = dict(self.state[key], finished_at='2026-01-02')
+        storage.save(self.root / 'state.json', self.state)
+        with self.assertRaises(failures.Blocked) as error:
+            worker.retry(self.root, key, decision='approve', scope='policy', request='2026-01-01')
+        self.assertEqual(error.exception.code, 'review')
+        self.assertEqual(storage.load_state(self.root), self.state)
 
     def test_pending_or_failed_rework_blocks_old_merge_retry_but_not_merged_cleanup(self):
         key, rework = self.candidate()[0]

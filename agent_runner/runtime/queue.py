@@ -3,7 +3,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 
-from agent_runner.github import external
+from agent_runner.github import external, lifecycle
 from agent_runner.runtime import errors as failures, state as storage, system
 
 
@@ -66,6 +66,22 @@ def record_status(record, repo):
     return status, record.get('reason', '')
 
 
+def pending_reservations(repo, state):
+    reservations = {}
+    for key, task in state.items():
+        if (task.get('status') != 'retry_pending' or task.get('role') not in ('coder', 'reviewer')
+                or not task.get('number')):
+            continue
+        if not task.get('merge_commit') and lifecycle.superseded_review(key, state):
+            continue
+        if record_status(task, repo)[0] != 'pending':
+            continue
+        identifier, _ = identity(repo, key, task, state)
+        if identifier not in reservations or task.get('merge_commit'):
+            reservations[identifier] = (key, task)
+    return reservations
+
+
 def progress(task, status):
     if task.get('rework') and task.get('rework_attempt'):
         attempt = task['rework_attempt']
@@ -97,8 +113,14 @@ def reconcile(queue, data, discovered=None, observations=None):
             continue
         records = [(k, r) for k, r in state.items() if r.get('role') in ('coder', 'reviewer') and r.get('number')]
         candidates = [(k, t) for k, t in discovered.get(name, []) if k not in state]
+        reservations = pending_reservations(project['repo'], state)
         for key, task in records + candidates:
             identifier, origin = identity(project['repo'], key, task, state)
+            if key in state and task.get('status') == 'retry_pending':
+                if identifier in reservations and reservations[identifier][0] != key:
+                    continue
+                if not (task.get('merge_attempted') or task.get('merge_commit')) and lifecycle.superseded_review(key, state):
+                    continue
             entry = by_id.get(identifier)
             if entry is None:
                 entry = dict(id=identifier, project=name, repo=project['repo'], key=key,
@@ -182,6 +204,13 @@ def reconcile(queue, data, discovered=None, observations=None):
         for entry in entries + added:
             if entry['project'] != name:
                 continue
+            # A previous retry may have overwritten the queue after this reservation was saved.
+            reserved = reservations.get(entry['id'])
+            if reserved and entry['key'] != reserved[0] and entry['status'] not in ('starting', 'running'):
+                key, task = reserved
+                entry.update(key=key, task=dict(task), status='pending', reason='')
+                if task.get('retry_requested_at'):
+                    entry.update(retry_requested_at=task['retry_requested_at'], requested_at=task['retry_requested_at'])
             if (completed and entry['repo'].lower() == repo and entry['task'].get('status', 'blocked') == 'blocked'
                     and (entry['status'] == 'blocked' or entry['status'] in external.CLOSED)
                     and external.target_of(entry['task'], state, repo) in completed
