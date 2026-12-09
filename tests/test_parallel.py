@@ -66,6 +66,7 @@ def execute(root, key, task, path, state, slot=None):
     if task.get('fail'):
         raise failures.Blocked('tests')
     return dict(outcome='done', report='mock', verdict='clear', coverage='preserved',
+                checks=[dict(id='project', head='mock', status='passed', command='test', result='passed')],
                 coverage_evidence='mock evidence'), str(root / key)
 codex.execute = execute
 def finalize(root, key, state):
@@ -284,7 +285,7 @@ class ParallelTests(unittest.TestCase):
         self.finish('1', child)
 
     def test_rework_excludes_same_pr_review_and_same_issue_coder(self):
-        self.jobs({'rework': dict(role='coder', number=1, pr=10, rework=True, source_key='coder')})
+        self.jobs({'rework': dict(role='coder', number=1, pr=10, head='old', rework=True, source_key='coder')})
         storage.save(self.project / 'state.json', {'coder': dict(role='coder', number=1, pr=10, status='done')})
         first = self.start()
         self.started('rework')

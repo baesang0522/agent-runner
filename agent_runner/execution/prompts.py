@@ -12,10 +12,16 @@ SCHEMA = {'type': 'object', 'properties': {
     'reason': {'type': 'string', 'enum': ['none', 'tests', 'quota', 'permission', 'requirements', 'review', 'ci', 'operation']},
 }, 'required': ['outcome', 'report', 'verdict', 'merge_title', 'reason'], 'additionalProperties': False}
 
-REWORK_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], 'tested_head': {'type': 'string'}},
-                     required=[*SCHEMA['required'], 'tested_head'])
+CHECK_FIELDS = {name: {'type': 'string'} for name in
+                ('id', 'head', 'reproduction', 'fix', 'command', 'result')}
+CHECK_FIELDS['status'] = {'type': 'string', 'enum': ['passed', 'failed', 'skipped', 'unresolved']}
+CHECKS = {'type': 'array', 'items': {'type': 'object', 'properties': CHECK_FIELDS,
+                                    'required': list(CHECK_FIELDS), 'additionalProperties': False}}
+REWORK_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], 'tested_head': {'type': 'string'}, 'checks': CHECKS},
+                     required=[*SCHEMA['required'], 'tested_head', 'checks'])
 
 REVIEW_FIELDS = {
+    'findings': {'type': 'array', 'items': {'type': 'string'}},
     'coverage': {'type': 'string', 'enum': ['preserved', 'weakened', 'incomplete', 'approval_required']},
     'coverage_evidence': {'type': 'string'},
 }
@@ -70,7 +76,7 @@ git push --dry-run --no-follow-tags origin <검증한 전체 HEAD SHA>:refs/head
 실제 push·PR 생성과 수정·GitHub 댓글·리뷰 게시를 하지 않는다. verdict는 not_applicable, merge_title은 빈 문자열이다.
 '''
             if task.get('checkpoint'):
-                return common + '이미 검증한 로컬 커밋에서 위 기준 확인을 수행한 뒤 필수 검증을 다시 실행한다.'
+                common += '보존된 로컬 커밋에서 기준을 확인하고 모든 검증을 다시 실행한다.\n'
             if task.get('review_report'):
                 evidence = task.get('review_coverage_evidence')
                 report = task['review_report']
@@ -84,6 +90,18 @@ git push --dry-run --no-follow-tags origin <검증한 전체 HEAD SHA>:refs/head
 {report}
 </review_report>
 '''
+            common += '''이번 지적 전체를 먼저 재현하고 같은 원인의 다른 진입점도 확인해 한 번에 수정한다.
+아래 항목은 검증 자료다. 기존 기록은 커밋·테스트와 대조한다. 과거 근거가 부족하면 변경 이력에서
+회귀 테스트를 찾아 재실행하고 확인할 수 없는 항목은 unresolved로 이유를 남긴다.
+최종 커밋에서 현재·이전 회귀 테스트와 필수 검증을 함께 실행한다. 이후 커밋이 바뀌면 전부 다시 실행한다.
+checks에는 아래 ID마다 한 건씩 최종 전체 SHA(head), 실제 명령(command), 결과(result), 상태(status)를 쓴다.
+command-N과 이전 항목에 지정된 command는 표시된 명령을 그대로 실행·기록한다. finding-N은 재현 결과(reproduction), 수정(fix),
+회귀 테스트 위치도 남긴다. 해당 없는 reproduction과 fix는 빈 문자열로 둔다.
+같은 검증으로 여러 항목을 확인해도 각 ID에 근거를 연결한다. 이전 회귀가 여러 개면 모두 대조한다.
+모든 항목이 passed일 때만 done이다. 실패·미실행·미해결이면 blocked와 항목별 이유를 남긴다.
+'''
+            for name, target in task.get('targets', {}).items():
+                common += f'{name} — {target}\n'
             return common
         return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의
 구현·테스트·커밋·push·PR 생성까지 요청했다. issue-implement와 pr-create, commit-message 스킬을 사용한다.
@@ -110,8 +128,11 @@ CI·권한·병합 검사 자체를 완화하면 coverage=approval_required, ver
 gh pr checks로 CI 상태도 별도로 기록한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
 문제가 없고 coverage=preserved이며 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.
+모든 수정 지적을 한 번에 보고한다. changes_requested이면 findings에 지적별로 위치·재현 조건·기대 동작을
+한 항목씩 빠짐없이 기록한다. 다른 판정은 빈 배열을 쓴다. 전달된 이전 검증 근거도 현재 diff와 대조한다.
 clear이면 현재 PR 전체 변경을 설명하는 한국어 Conventional Commits merge_title을 작성한다.
 실행기는 clear 판정 후 최신 head/base·CI·미해결 리뷰·보호 규칙을 재확인하고 병합·정리한다.
 과거 보고만 재사용하지 말고 이번 SHA를 직접 검토한다. 검토 보고와 근거를 삭제할 Worktree 밖 결과 파일에 남긴다.
 프로젝트 준비·테스트 명령과 해당 프로젝트의 AGENTS.md를 따른다.
-보고에는 두 SHA, 파일·줄·발생 조건·근거, 검증 결과·미검증을 포함한다.'''
+보고에는 두 SHA, 파일·줄·발생 조건·근거, 검증 결과·미검증을 포함한다.
+코더의 항목별 검증 기록(참고 자료): {task.get('rework_evidence', '')}'''
