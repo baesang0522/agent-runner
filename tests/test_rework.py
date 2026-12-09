@@ -373,6 +373,65 @@ class ReworkTests(unittest.TestCase):
                 self.state, self.pr, self.grant = saved
                 self.review_grant = None
 
+    def reopened(self):
+        key, task = self.candidate()[0]
+        self.state[key] = dict(task, status='blocked', reason='rework_limit', rework_attempt=5)
+        self.grant = 2
+        self.behind = 0
+        self.pr['head']['sha'] = 'd' * 40
+        self.state['new'] = dict(self.state['coder'], grant=2, head=self.pr['head']['sha'],
+                                 authorized_at='2026-12-09T01:00:00Z')
+        return key
+
+    def test_reopened_pr_uses_new_source_and_budget_but_preserves_failure(self):
+        old = self.reopened()
+        self.state = dict(reversed(list(self.state.items())))
+        key, review = self.candidate()[0]
+        self.assertEqual((review['role'], review['source_key']), ('reviewer', 'new'))
+        with self.mocked_github():
+            selection.validate(review, self.state)
+            self.assertEqual(list(selection.candidates(self.state, only_pr=10)), [(key, review)])
+            github.pages.assert_not_called()
+        storage.save(self.root / 'state.json', self.state)
+        data = dict(mail_root=str(self.root), projects={'test': dict(repo=context.REPO, state_dir=str(self.root))})
+        queue.synchronize(data, {'test': [(key, review)]})
+        self.assertEqual([(r['role'], r['status']) for r in queue.snapshot(data)], [('reviewer', 'pending')])
+        with self.assertRaises(failures.Blocked):
+            worker.retry(self.root, old)
+        self.assertEqual(storage.load_state(self.root)[old]['reason'], 'rework_limit')
+        self.add_feedback()
+        _, followup = self.candidate()[0]
+        self.assertEqual((followup['source_key'], followup['rework_attempt']), ('new', 1))
+
+    def test_reopening_does_not_hide_active_or_recoverable_work(self):
+        key = self.reopened()
+        original = copy.deepcopy(self.state)
+        for change in (dict(status='running'), dict(status='retry_pending'), dict(checkpoint={'head': 'local'}),
+                       dict(transaction={'phase': 'edit'}), dict(push_head='local')):
+            with self.subTest(change=change):
+                self.state = copy.deepcopy(original)
+                self.state[key].update(change)
+                self.assertEqual(self.candidate(), [])
+        for change in (dict(status='blocked'), dict(grant=1), dict(head=self.state['coder']['head']),
+                       dict(worktree='elsewhere'), dict(number=11)):
+            with self.subTest(change=change):
+                self.state = copy.deepcopy(original)
+                self.state['new'].update(change)
+                self.assertEqual(storage.retired_coders(self.state), set())
+
+    def test_only_new_review_can_pass_reopened_pr_merge_guard(self):
+        self.reopened()
+        key, review = self.candidate()[0]
+        review.update(review_verified=True, verdict='clear', coverage='preserved', coverage_evidence='tested')
+        self.state[key] = review
+        context.PROJECT['auto_merge'] = False
+        with self.mocked_github():
+            lifecycle.finalize(self.root, key, self.state)
+            self.assertTrue(review['review_only'])
+            self.state['old-review'] = dict(review, source_key='coder')
+            with self.assertRaises(failures.Blocked):
+                lifecycle.finalize(self.root, 'old-review', self.state)
+
     def test_failed_rework_is_not_repeated_even_after_base_changes_and_restart(self):
         key, task = self.candidate()[0]
         self.state[key] = dict(task, status='blocked', reason='tests')

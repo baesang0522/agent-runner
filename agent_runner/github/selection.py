@@ -5,6 +5,7 @@ from urllib.parse import quote
 from agent_runner.execution import evidence
 from agent_runner.github import client as github, external
 from agent_runner.projects import context
+from agent_runner.runtime import state as storage
 from agent_runner.runtime import errors as failures
 from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
 
@@ -134,6 +135,9 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
             key = f'issue-{n}-{grant}'
             if key not in state:
                 yield key, dict(timing, role='coder', number=n, grant=grant)
+    history = state
+    retired = storage.retired_coders(history)
+    state = {key: record for key, record in history.items() if key not in retired}
     pulls = ([github.api(f'repos/{context.REPO}/pulls/{only_pr}')] if only_pr else
              github.pages(f'repos/{context.REPO}/pulls?state=open&per_page=100'))
     for index, pr in enumerate(pulls):
@@ -201,7 +205,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                                 worktree=managed['worktree'], **feedback)
                     if reason == 'verify_history':
                         task['previous_head'] = managed.get('previous_head', head)
-                    task['targets'] = evidence.targets(task, state)
+                    task['targets'] = evidence.targets(task, history)
                     yield key, task
                 continue
             if review_base != base:
@@ -216,7 +220,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                     if managed.get('rework'):
                         timing['re_review'] = True
                     try:
-                        timing.update(evidence.handoff(managed, state, head))
+                        timing.update(evidence.handoff(managed, history, head))
                     except failures.Blocked:
                         continue
                     timing['source_key'] = managed_key
@@ -229,7 +233,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                     yield key, task
 
     if sync_external:
-        external.refresh(state, issues, pulls, queued_entries)
+        external.refresh(history, issues, pulls, queued_entries)
 
 
 def validate(task, state):
@@ -254,6 +258,8 @@ def validate(task, state):
         raise failures.Blocked('permission')
     if (pr['head']['sha'], pr['base']['sha']) != (task['head'], task['base']):
         raise failures.Blocked('sha')
+    if task.get('source_key') in storage.retired_coders(state):
+        raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
     source = state.get(task.get('source_key'))
     if source:
         task.update(evidence.handoff(source, state, task['head']))

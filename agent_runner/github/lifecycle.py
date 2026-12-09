@@ -18,8 +18,10 @@ def finalize(root, key, state):
     if not pr.get('merged'):
         if task.get('merge_commit'):
             raise failures.Blocked('merge')
-        if any(r.get('rework') and r.get('pr') == task['number'] and r.get('status') != 'done'
-               for r in state.values()):
+        retired = storage.retired_coders(state)
+        if task.get('source_key') in retired or any(
+                k not in retired and r.get('rework') and r.get('pr') == task['number'] and r.get('status') != 'done'
+                for k, r in state.items()):
             raise failures.Blocked('review')
         if not task.get('review_verified') or not verification.review_has_coverage(task):
             raise failures.Blocked('review')
