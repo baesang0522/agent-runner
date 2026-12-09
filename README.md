@@ -99,7 +99,7 @@ CI·권한·병합 검사 자체의 완화는 `approval_required`로 표시하�
 
 자동 재작업은 실행기의 성공한 Coder 기록, 같은 Issue 전용 브랜치·Worktree, 기록과 일치하는 원격 head, 아직 유효한 원래 `agent:implement` 승인 이벤트가 있는 PR에만 적용한다. 리뷰 라벨만 승인된 PR이나 외부에서 head를 바꾼 PR은 자동 수정하지 않는다. 실행 직전에 Issue·승인·PR·head/base·로컬 HEAD를 다시 확인하며 미커밋·미추적·무시된 파일이 있으면 Coder 실행 전에 중단하고 해당 경로를 로컬 기록에 남긴다. 재작업 준비에서는 Git이 무시하는 Worktree 최상위 `.pytest_cache/`, `.ruff_cache/`, `.mypy_cache/` 디렉터리만 예외로 처리하고 그대로 보존한다. 의존성과 캐시는 병합 후 정리를 위해 Worktree 밖에 둔다.
 
-실행기는 Git 변경 전에 작업 키·실행 ID·승인·시작 HEAD·원격 head·대상 base를 기록한다. 이미 포함된 base는 건너뛴다. 기준 커밋이 기존에 무시된 작업 캐시 경로를 대소문자만 다르게 포함해도 파일을 보존하고 중단한다. 프로젝트가 ort 이외의 병합 전략을 지정하면 수동 확인을 요청한다. 나머지는 지정 SHA를 `--no-commit --no-overwrite-ignore`로 병합하고 프로젝트의 `merge.ff` 설정을 따른다. fast-forward 시 지정한 base SHA에서 후속 검증을 진행한다. 병합 커밋이 필요한 경우 자동 병합된 파일을 index에 유지하고, 실제 미해결 index와 지정된 `MERGE_HEAD`가 있어야 충돌로 인계한다.
+실행기는 Git 변경 전에 작업 키·실행 ID·승인·시작 HEAD·원격 head·대상 base를 기록한다. 이미 포함된 base는 건너뛴다. 기준 커밋이 기존에 무시된 작업 캐시 경로를 대소문자만 다르게 포함해도 파일을 보존하고 중단한다. 프로젝트가 ort 이외의 병합 전략을 지정하면 수동 확인을 요청한다. 나머지는 지정 SHA를 `--no-commit --no-overwrite-ignore`로 병합하고 프로젝트의 `merge.ff` 설정을 따른다. fast-forward 시 지정한 base SHA에서 후속 검증을 진행한다. 충돌 없는 병합은 리뷰 수정을 시작하기 전에 별도 커밋으로 만든다. 병합에는 `pre-merge-commit`, 후속 리뷰 수정 커밋에는 `pre-commit`이 적용된다. 충돌이 있으면 자동 병합된 파일을 index에 유지하고, 실제 미해결 index와 지정된 `MERGE_HEAD`를 확인한 뒤 인계한다.
 
 충돌이나 리뷰 지적이 있으면 Coder는 같은 Worktree에서 파일만 수정한다. 재작업 세션과 격리된 Git 훅은 이미 쓰기가 허용된 OS 임시 영역에 별도 Python 환경·uv 캐시·Ruff 캐시를 만들고 정상 종료 시 정리한다. 양쪽 변경을 검토한 근거와 수정 경로·최종 SHA-256을 보고하고 삭제한 파일도 명시한다. 실행기는 브랜치·HEAD·병합 식별 정보·index를 다시 확인하고 보고와 일치하는 경로만 stage한다. 충돌 index의 각 버전을 직접 확인해 바이너리·삭제/수정 충돌처럼 텍스트 병합으로 확인하기 어려운 경우는 파일을 보존하고 중단한다. 미해결 index와 잔여 충돌 마커, 커밋의 부모와 트리를 검사한다. 해결 내용의 의미는 Coder와 후속 독립 Reviewer가 검토한다.
 

@@ -136,9 +136,10 @@ def tested_commit(root, task, head):
                          cwd=path).splitlines()
     run_id = tx['run_id']
     reflog = system.run('git', 'reflog', 'show', '--format=%H%x09%gs', 'HEAD', cwd=path)
+    allowed = {tx['commit'], tx.get('clean_merge')}
     for commit in commits:
         sha, _, subject = commit.split('\t', 2)
-        if sha != tx['commit'] or f'{sha}\t{run_id}: {subject}' not in reflog.splitlines():
+        if sha not in allowed or f'{sha}\t{run_id}: {subject}' not in reflog.splitlines():
             raise failures.Blocked('sha', '이번 실행기 작업으로 출처를 확인할 수 없는 로컬 커밋이 있다.')
     return dict(head=head, start=start, base=task['base'], run_id=run_id,
                 conflicts=tx['conflicts'], changes=tx['changes'])

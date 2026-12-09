@@ -151,6 +151,23 @@ def begin(root, key, task, path):
         meta, name = entry.split('\t', 1)
         mode, blob, stage = meta.split()
         stages.setdefault(name, []).append((mode, blob, stage))
+    if merging and not stages:
+        if working_paths(path):
+            raise failures.Blocked('operation', '병합 결과에 출처 불명 파일이 있다.')
+        selection.rework_pr(task, refresh_base=True)
+        existing = repository.existing_commits(path)
+        with sandboxed_hooks(root, path, task) as (hooks, env):
+            env['GIT_REFLOG_ACTION'] = tx['run_id']
+            tree = git(path, 'write-tree').stdout.strip()
+            git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=env)
+            # Native clean merges leave pre-commit delegation to pre-merge-commit.
+            (hooks / 'pre-commit').unlink()
+            git(path, 'commit', '--no-gpg-sign', '--no-edit', hooks=hooks, env=env)
+            git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
+            edit_head = check_commit(path, tree, [edit_head, tx['base']], existing)
+        repository.check_rework_tree(root, task, edit_head)
+        tx['clean_merge'] = edit_head
+        merging = False
     tx.update(conflicts=sorted(stages), merging=merging)
     marker_sizes = {}
     for name, blobs in stages.items():
@@ -182,6 +199,16 @@ def remember_progress(root, key, task):
     if names == set(tx['conflicts']):
         tx['files'] = file_state(path, names)
         storage.save_task(root, key, task)
+
+
+def check_commit(path, tree, parents, existing):
+    actual_parents = git(path, 'show', '-s', '--format=%P', 'HEAD').stdout.decode().split()
+    if actual_parents != parents or git(path, 'rev-parse', 'HEAD^{tree}').stdout.strip() != tree:
+        raise failures.Blocked('sha', '커밋의 부모 또는 트리가 stage한 내용과 다르다.')
+    head = git(path, 'rev-parse', 'HEAD').stdout.decode().strip()
+    if head in existing:
+        raise failures.Blocked('sha', '실행 전에 존재한 커밋을 새 커밋으로 채택할 수 없다.')
+    return head
 
 
 def commit(root, key, task, changes):
@@ -218,24 +245,13 @@ def commit(root, key, task, changes):
         if (working_paths(path) or git(path, 'ls-files', '-u').stdout
                 or any(file_hash(path, n) != manifest[n] for n in names)):
             raise failures.Blocked('operation', 'stage 뒤 미반영 변경이나 미해결 index가 있다.')
-        tree = git(path, 'write-tree').stdout.strip()
+        head = edit_head
         if tx['merging'] or names:
-            if tx['merging'] and not tx['conflicts']:
-                git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=env)
-                # A clean merge uses pre-merge-commit, which may already delegate to pre-commit.
-                (hooks / 'pre-commit').unlink()
+            tree = git(path, 'write-tree').stdout.strip()
             message = ['--no-edit'] if tx['merging'] else ['-m', f"fix: PR #{task['pr']} 재작업 반영"]
             git(path, 'commit', '--no-gpg-sign', *message, hooks=hooks, env=env)
-            if tx['merging'] and not tx['conflicts']:
-                git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
-            parents = git(path, 'show', '-s', '--format=%P', 'HEAD').stdout.decode().split()
-            if parents != [edit_head, *([tx['base']] if tx['merging'] else [])]:
-                raise failures.Blocked('sha', '완성된 커밋의 부모가 다르다.')
-    if git(path, 'rev-parse', 'HEAD^{tree}').stdout.strip() != tree:
-        raise failures.Blocked('sha', 'stage한 내용과 커밋이 다르다.')
-    head = git(path, 'rev-parse', 'HEAD').stdout.decode().strip()
-    if head != edit_head and head in existing:
-        raise failures.Blocked('sha', '실행 전에 존재한 커밋을 새 커밋으로 채택할 수 없다.')
+            parents = [edit_head, *([tx['base']] if tx['merging'] else [])]
+            head = check_commit(path, tree, parents, existing)
     repository.check_rework_tree(root, task, head)
     tx.update(phase='verify', commit=head)
     storage.save_task(root, key, task)

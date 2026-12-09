@@ -377,7 +377,7 @@ class ReworkTests(unittest.TestCase):
             retry['timing'] = {'run_id': 'new-run'}
             path = repository.prepare(self.root, retry)
             rework.begin(self.root, key, retry, path)
-        self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=path), self.pr['base']['sha'])
+        self.assertEqual(self.git('rev-parse', 'HEAD^2', cwd=path), self.pr['base']['sha'])
         self.assertTrue((path / 'retry.txt').is_file())
 
     def test_verified_checkpoint_skips_merge_when_it_already_contains_new_base(self):
@@ -532,6 +532,62 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', 'MERGE_HEAD', cwd=self.path), task['base'])
         self.assertEqual((self.path / 'shared.txt').read_text(), ours)
         self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), task['head'])
+
+    def check_clean_merge_and_review_hooks(self, *, delegates=False, reject=False):
+        self.make_repo()
+        self.add_feedback()
+        key, task = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        hooks = self.repo / '.git/hooks'
+        log = self.root / 'hook-log'
+        pre_commit = hooks / 'pre-commit'
+        pre_commit.write_text(f'#!/bin/sh\n'
+                              f'if git cat-file -e :review.txt 2>/dev/null; then\n'
+                              f'  echo review >> "{log}"\n'
+                              f'  exit {int(reject)}\n'
+                              f'fi\n'
+                              f'echo merge >> "{log}"\n')
+        pre_commit.chmod(0o755)
+        if delegates:
+            pre_merge = hooks / 'pre-merge-commit'
+            pre_merge.write_text(f'#!/bin/sh\nexec "{pre_commit}"\n')
+            pre_merge.chmod(0o755)
+        sandbox = self.root / 'sandbox-cli'
+        sandbox.write_text('#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n')
+        sandbox.chmod(0o755)
+
+        def execute(root, key, task, path, state, slot=None):
+            if task['rework_phase'] == 'edit':
+                self.assertEqual(self.git('rev-parse', 'HEAD^2', cwd=path), task['base'])
+                (path / 'review.txt').write_text('review fix\n')
+                return self.edit_result('review.txt')
+            self.assertFalse(reject, 'hook rejection must stop before verification')
+            self.assertEqual(self.git('rev-parse', 'HEAD^^2', cwd=path), task['base'])
+            return self.verified(path)
+
+        with self.local_transport(), patch.object(rework.shutil, 'which', return_value=str(sandbox)):
+            self.run_worker(execute)
+        record = self.state[key]
+        self.assertEqual(log.read_text().splitlines(), ['merge', 'review'] if delegates else ['review'])
+        if reject:
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+            self.assertIn('pre-commit', record['error'])
+            self.assertNotIn('checkpoint', record)
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+            self.assertEqual((self.path / 'review.txt').read_text(), 'review fix\n')
+        else:
+            self.assertEqual(record['status'], 'done', record)
+            self.assertEqual(record['checkpoint']['head'], self.pr['head']['sha'])
+            self.assertEqual(self.pushes, 1)
+
+    def test_review_commit_runs_pre_commit_after_clean_merge(self):
+        self.check_clean_merge_and_review_hooks()
+
+    def test_delegating_pre_merge_does_not_duplicate_review_hook(self):
+        self.check_clean_merge_and_review_hooks(delegates=True)
+
+    def test_review_hook_failure_after_clean_merge_preserves_files_without_pushing(self):
+        self.check_clean_merge_and_review_hooks(reject=True)
 
     def test_failed_native_post_commit_hook_keeps_local_commit_without_checkpoint(self):
         self.make_repo()
