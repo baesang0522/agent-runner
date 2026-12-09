@@ -1646,6 +1646,17 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(review['role'], 'reviewer')
         self.assertEqual(review['rework_evidence']['checks'], checks)
 
+    def test_legacy_finding_retry_after_lost_response_rejects_extra_push_url(self):
+        key, _ = self.legacy_finding_checkpoint(published=True)
+        self.git('remote', 'set-url', '--push', 'origin', self.git('remote', 'get-url', 'origin'))
+        self.git('remote', 'set-url', '--push', '--add', 'origin', str(self.root / 'other.git'))
+        with self.local_transport():
+            self.run_worker(lambda *a, **kw: self.fail('Coder ran twice'))
+        record = self.state[key]
+        self.assertEqual((record['status'], record.get('reason')), ('blocked', 'permission'))
+        self.assertIn('push 대상', record['error'])
+        self.assertEqual(self.pushes, 1)
+
     def test_legacy_finding_retry_before_publication_requires_analysis(self):
         key, checks = self.legacy_finding_checkpoint(published=False)
 
