@@ -33,8 +33,9 @@ def source_key(task, state):
     if task.get('source_key') in state:
         return task['source_key']
     if task['role'] == 'reviewer':
+        retired = storage.retired_coders(state)
         return next((key for key, record in state.items()
-                     if record.get('role') == 'coder' and record.get('number')
+                     if key not in retired and record.get('role') == 'coder' and record.get('number')
                      and record.get('pr') == task['number'] and record.get('status') == 'done'
                      and not record.get('superseded_by')), None)
     return None
@@ -135,6 +136,7 @@ def reconcile(queue, data, discovered=None, observations=None):
                 if approval_time(entry['requested_at']) is None:
                     entry.update(status='blocked', reason='authorized_at_missing')
         repo = project['repo'].lower()
+        retired = storage.retired_coders(state)
         completed = external.completed_pulls(state, repo)
         if name in discovered:
             keys = {k for k, _ in discovered[name]}
@@ -176,6 +178,10 @@ def reconcile(queue, data, discovered=None, observations=None):
                 entry.update(status='cancelled', reason='pr_completed')
             if entry['status'] == 'starting' and not system.pid_alive(entry.get('worker_pid')):
                 entry.update(status='pending', reason='dispatch_interrupted')
+            if (entry['repo'].lower() == repo and entry['status'] in ('blocked', 'awaiting', 'pending')
+                    and (entry['key'] in retired or entry['task'].get('source_key') in retired)
+                    and not external.has_local_work(entry['task'], 'external_merged')):
+                entry.update(status='cancelled', reason='superseded')
             if entry['status'] == 'pending':
                 service = state.get('_service', {})
                 if service.get('status') in ('network_wait', 'blocked'):
