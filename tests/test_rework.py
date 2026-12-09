@@ -821,8 +821,8 @@ class ReworkTests(unittest.TestCase):
 
     def verified(self, path, task):
         head = self.git('rev-parse', 'HEAD', cwd=path)
-        return dict(outcome='done', report='verified local commit and pre-push', tests_passed=True, pre_push_passed=True,
-                    tested_head=head, checks=self.passed(task, head)), 'mock-logs'
+        return dict(outcome='done', report='verified local commit and dry-run', tests_passed=True,
+                    push_dry_run_passed=True, tested_head=head, checks=self.passed(task, head)), 'mock-logs'
 
     def test_included_base_skips_merge_and_unstarted_retry_uses_refreshed_base(self):
         self.make_repo()
@@ -1146,14 +1146,30 @@ class ReworkTests(unittest.TestCase):
                     self.assertNotIn('conflicts', task['transaction'])
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
 
-    def test_missing_final_hook_evidence_preserves_committed_head_for_retry(self):
+    def test_missing_or_failed_dry_run_blocks_push_until_verified(self):
         self.make_repo()
         key, task = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
         def incomplete(root, key, task, path, state, slot=None):
             result, folder = self.verified(path, task)
-            del result['pre_push_passed']
+            del result['push_dry_run_passed']
             return result, folder
+
+        hook = self.repo / '.git/hooks/pre-push'
+        branch = self.pr['head']['ref']
+
+        def verify_dry_run(root, key, task, path, state, slot=None):
+            result, folder = self.verified(path, task)
+            dry_run = self.git('push', '--dry-run', '--no-follow-tags', str(self.remote),
+                               f"{result['tested_head']}:refs/heads/{branch}", cwd=path, check=False)
+            if hook.exists():
+                self.assertIn('fixture pre-push rejected', dry_run.stderr)
+                self.assertNotEqual(dry_run.returncode, 0)
+            else:
+                self.assertEqual(dry_run.returncode, 0, dry_run.stderr)
+            result['push_dry_run_passed'] = dry_run.returncode == 0
+            return result, folder
+
         with self.local_transport():
             self.run_worker(incomplete)
             record = self.state[key]
@@ -1162,9 +1178,22 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(self.pr['head']['sha'], task['head'])
             commit = self.git('rev-parse', 'HEAD', cwd=self.path)
             self.assertEqual(record['transaction']['commit'], commit)
+            hook.write_text("#!/bin/sh\necho 'fixture pre-push rejected' >&2\nexit 1\n")
+            hook.chmod(0o755)
             with self.mocked_github():
                 worker.retry(self.root, key)
-            self.run_worker(lambda *args, **kw: self.verified(args[3], args[2]))
+            self.run_worker(verify_dry_run)
+            record = self.state[key]
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+            self.assertNotIn('checkpoint', record)
+            self.assertEqual(record['transaction']['commit'], commit)
+            self.assertEqual(self.pr['head']['sha'], task['head'])
+
+            hook.unlink()
+            with self.mocked_github():
+                worker.retry(self.root, key)
+            self.run_worker(verify_dry_run)
+        self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.pr['head']['sha'], commit)
 
     def run_worker(self, execute, queue_id=None):
@@ -1725,7 +1754,7 @@ class ReworkTests(unittest.TestCase):
         def execute(root, key, task, path, state, slot=None):
             self.git_env = {'GIT_REFLOG_ACTION': state[key]['timing']['run_id']}
             self.git('update-ref', 'HEAD', existing, cwd=path)
-            return dict(outcome='done', report='reported verified', tests_passed=True, pre_push_passed=True,
+            return dict(outcome='done', report='reported verified', tests_passed=True, push_dry_run_passed=True,
                         tested_head=existing), 'logs'
 
         with self.local_transport():

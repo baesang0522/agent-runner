@@ -117,7 +117,7 @@ Coder는 각 지적의 재현·수정 내용과 검증 명령·결과를 기록�
 
 Git 메타데이터와 실행 기록은 샌드박스의 공유 임시 디렉터리 밖에 둔다. 병합·stage·commit에서 Git이 부르는 파일 훅은 `codex sandbox`의 `:workspace` 권한 프로필로 실행한다. `prepare-commit-msg`와 `commit-msg`에는 수정 가능한 메시지 사본을 전달하고 훅이 성공한 경우에만 결과를 반영한다. 격리 실행이 실패하거나 그 밖의 Git 메타데이터를 직접 써야 하면 작업을 중단한다. 외부 merge·diff 드라이버, clean/smudge 필터, 설정 파일 include, 설정 기반 훅, 서명이 필수인 저장소, 서브모듈·숨겨진 index 항목은 자동 재작업이 지원하지 않는다.
 
-별도 Coder 세션이 완성된 커밋에서 프로젝트 필수 테스트와 pre-push 훅을 포함한 `git push --dry-run`을 실행한다. 실행기는 두 검증의 성공 여부, 보고 SHA, 깨끗한 Worktree, 시작 head·base와의 관계, 커밋 객체와 실행별 reflog를 확인한 뒤 `checkpoint`를 저장한다. 열린 Issue·승인·PR·원격 head·실제 base를 다시 조회하고 검증한 SHA를 기존 브랜치로 일반 push한다. 호스트의 fetch와 push에서는 로컬 훅을 비활성화한다.
+별도 Coder 세션이 완성된 커밋에서 프로젝트 필수 테스트와 `git push --dry-run`을 실행한다. Git은 등록된 pre-push 훅이 있으면 dry-run에서 실행한다. 훅이 없으면 dry-run의 종료 코드로 성공 여부를 판단한다. 실행기는 두 검증의 성공 여부, 보고 SHA, 깨끗한 Worktree, 시작 head·base와의 관계, 커밋 객체와 실행별 reflog를 확인한 뒤 `checkpoint`를 저장한다. 열린 Issue·승인·PR·원격 head·실제 base를 다시 조회하고 검증한 SHA를 기존 브랜치로 일반 push한다. 호스트의 fetch와 push에서는 로컬 훅을 비활성화한다.
 
 독립 Reviewer가 보고를 완료하고 실행기의 최신 SHA·깨끗한 Worktree 확인까지 통과한 뒤 `changes_requested`로 판정하면, 원래 구현 승인과 남은 회차를 확인해 같은 PR의 Coder에게 보고를 전달한다. 메뉴바와 공통 큐는 다음 회차를 `수정 대기 2/5`, 실행 중인 회차를 `수정 중 2/5`로 표시한다. 수정한 커밋은 `재검토 대기`로 넘어간다. 이 과정에서는 확인 필요 경고와 실패 메일을 만들지 않는다. 원본 검토 작업 키(`review_key`)와 보고 본문(`review_report`)을 재작업 기록에 저장하므로 임시 보고 파일이 사라져도 수정 근거가 남는다. Coder는 지적을 재현하는 회귀 테스트와 수정을 같은 PR에 반영하고, 새 head는 별도 Worktree에서 다시 독립 검토한다. `auto_merge: false`에서도 수정·재검토까지 진행하며 병합은 하지 않는다.
 

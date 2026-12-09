@@ -205,7 +205,7 @@ def publish_rework(root, key, record):
         raise failures.Blocked('permission', '전용 저장소의 push 대상이 다르다.')
     pr = selection.rework_pr(record)
     if pr['head']['sha'] != head:
-        # The Coder checks pre-push hooks inside its sandbox before reporting this SHA.
+        # The Coder already ran a dry-run with project hooks enabled inside its sandbox.
         system.run('git', 'push', '--no-follow-tags', 'origin',
                    f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
 
@@ -303,9 +303,9 @@ def execute_rework(root, key, state, path, slot):
     rework.check_transaction(root, key, record)
     selection.rework_pr(record, refresh_base=True)
     result = agent_result(root, key, state, path, slot, rework_phase='verify')
-    if result.get('tests_passed') is not True or result.get('pre_push_passed') is not True:
+    if result.get('tests_passed') is not True or result.get('push_dry_run_passed') is not True:
         record['failed_checks'] = result.get('checks')
-        raise failures.Blocked('tests', '최종 커밋의 필수 검증·pre-push 성공 기록이 필요하다.')
+        raise failures.Blocked('tests', '최종 커밋의 필수 검증과 git push --dry-run 성공 기록이 필요하다.')
     head = result.get('tested_head')
     checkpoint = repository.tested_commit(root, record, head)
     checks = result.get('checks')
