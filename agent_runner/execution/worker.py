@@ -597,6 +597,7 @@ def once(root, queue_id=None):
                     alive = system.recorded_pid_alive(record, 'codex_pid')
                     record.update(reason='active_process' if alive else 'interrupted')
                     if not alive:
+                        runner_checks.discard_dry_run(root, key, record)
                         record.update(status='blocked', finished_at=storage.stamp())
                         timings.interrupt_timing(root, record)
                     active |= alive

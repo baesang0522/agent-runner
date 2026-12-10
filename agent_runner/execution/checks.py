@@ -3,8 +3,8 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
-import shutil
 import sys
+import tempfile
 import time
 import uuid
 
@@ -113,14 +113,17 @@ def dry_run_folder(root, key, record):
 
 def remove_environment(scratch):
     if scratch is not None and scratch.is_dir() and scratch.resolve() == scratch:
-        shutil.rmtree(scratch)
+        # TemporaryDirectory can remove read-only files left by setup or tests.
+        scratch.chmod(0o700)
+        with tempfile.TemporaryDirectory(prefix='cleanup-', dir=scratch.parent) as cleanup:
+            scratch.rename(Path(cleanup) / scratch.name)
 
 
 def discard_dry_run(root, key, record):
     folder = dry_run_folder(root, key, record)
-    record.pop('dry_run_resume', None)
     if folder is not None:
         remove_environment(folder / 'environment')
+    record.pop('dry_run_resume', None)
 
 
 def resumed_steps(folder, record, identity):
@@ -224,8 +227,8 @@ def run_steps(root, key, state, path, slot, head, steps, *, base=None, check_tre
         raise
     finally:
         if not retain:
-            record.pop('dry_run_resume', None)
             remove_environment(scratch)
+            record.pop('dry_run_resume', None)
     record.pop('failed_checks', None)
     return folder, results
 
@@ -234,7 +237,6 @@ def preflight(root, key, state, path, slot):
     # Exercise the actual verifier sandbox without running project code or installing dependencies.
     script = """import os, shutil, sys, tempfile
 from pathlib import Path
-import shutil
 for name in ('UV_CACHE_DIR', 'UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR', 'XDG_CACHE_HOME'):
     path = Path(os.environ[name])
     directory = path if name == 'UV_CACHE_DIR' else path.parent

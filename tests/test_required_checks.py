@@ -1,4 +1,5 @@
 """러너가 작업 커밋의 필수 검증과 게시를 이어서 처리하는 경로."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -138,6 +139,20 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertIn('Closes #9', self.pull['body'])
         self.assertTrue(checks.same_result(self.record, self.remote, self.base))
 
+    def test_read_only_environment_is_cleaned_after_verification(self):
+        self.setup += (' && mkdir "$UV_PROJECT_ENVIRONMENT/read-only"'
+                       ' && touch "$UV_PROJECT_ENVIRONMENT/read-only/dependency"'
+                       ' && chmod 0500 "$UV_PROJECT_ENVIRONMENT/read-only"'
+                       ' "${UV_PROJECT_ENVIRONMENT%/*}"')
+        context.PROJECT['setup_commands'] = [self.setup]
+
+        self.invoke()
+
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'push', 'pr'])
+        folder = Path(self.record['runner_checks']['report_dir'])
+        self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                         ['0-setup.log', '1-test.log', '2-push.log', 'result.json'])
+
     def test_lost_push_response_is_reconciled_before_creating_pr(self):
         self.lose_push_response = True
         self.invoke()
@@ -205,6 +220,34 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual([step['kind'] for step in proof['steps']],
                          ['setup', 'test', 'push', 'push', 'push', 'push'])
         self.assertEqual([step['exit_code'] for step in proof['steps']], [0, 0, 128, 128, 128, 0])
+
+    def test_interrupted_dry_run_keeps_environment_until_child_exits(self):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError):
+            self.invoke()
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        self.record['status'] = 'running'
+        storage.save_task(self.root, self.key, self.record)
+
+        with (patch.object(storage, 'worker_slot', return_value=nullcontext(None)),
+              patch.object(worker.mail, 'flush_mail'), patch.object(worker.mail, 'notice'),
+              patch.object(system, 'recorded_pid_alive', side_effect=lambda record, name: name == 'codex_pid') as alive):
+            with self.assertRaises(errors.Blocked) as active:
+                worker.once(self.root)
+            self.assertEqual(active.exception.code, 'active_process')
+            self.assertTrue((folder / 'environment').is_dir())
+
+            alive.side_effect = None
+            alive.return_value = False
+            with self.assertRaises(errors.Blocked) as interrupted:
+                worker.once(self.root)
+            self.assertEqual(interrupted.exception.code, 'interrupted')
+
+        saved = storage.load_state(self.root)[self.key]
+        self.assertEqual(saved['status'], 'blocked')
+        self.assertNotIn('dry_run_resume', saved)
+        self.assertFalse((folder / 'environment').exists())
+        self.assertTrue((folder / 'result.json').is_file())
 
     def assert_dns_retry_reverifies(self, change_config):
         self.dry_run_failures = 3
