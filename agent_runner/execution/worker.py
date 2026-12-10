@@ -307,7 +307,13 @@ def agent_result(root, key, state, path, slot, **phase):
             record['verdict'] = 'incomplete'
         record['prior_review_checks'] = result.get('prior_review_checks', [])
         try:
-            record['findings'] = evidence.review_findings(record.get('prior_review'), result)
+            prior = record.get('prior_review')
+            record['findings'] = evidence.review_findings(prior, result)
+            record['criterion_checks'] = result.get('criterion_checks', [])
+            criteria = list((prior or {}).get('criteria', []))
+            if not prior or prior.get('initial_pending'):
+                criteria.extend(row['criterion'] for row in record['criterion_checks'] if row['criterion'] not in criteria)
+            record['criteria'] = criteria
         except failures.Blocked:
             record['verdict'] = 'incomplete'
             raise

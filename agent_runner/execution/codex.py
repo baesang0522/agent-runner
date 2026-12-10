@@ -154,6 +154,19 @@ def launch_summary(folder, phase, prompt, started):
 
 
 def prompt_context(task, folder):
+    if task.get('prior_review'):
+        original = folder / 'prior-review.json'
+        storage.save(original, task['prior_review'])
+        prior = {k: v for k, v in task['prior_review'].items()
+                 if k not in ('earlier_reviews', 'review_report', 'review_coverage_evidence')}
+        compact = dict(task, prior_review=dict(prior, original=str(original)))
+        rework = task.get('rework_evidence')
+        if rework:
+            path = folder / 'rework-evidence.json'
+            storage.save(path, rework)
+            # The ledger already contains the findings. Keep the latest results inline.
+            compact['rework_evidence'] = dict(checks=rework['checks'], original=str(path))
+        return compact
     findings = [item for name, item in task.get('targets', {}).items() if name.startswith('finding-')]
     structured = findings and all(isinstance(item, dict) for item in findings)
     if task.get('review_report') and (task['rework_phase'] == 'verify' or structured):
@@ -180,7 +193,8 @@ def execute(root, key, task, path, state, slot=None):
     output, schema = folder / 'result.json', folder / 'schema.json'
     result_schema = prompts.REVIEW_SCHEMA if task['role'] == 'reviewer' else prompts.SCHEMA
     if task.get('prior_review'):
-        result_schema = prompts.RE_REVIEW_SCHEMA
+        result_schema = (prompts.RESUME_REVIEW_SCHEMA if task['prior_review'].get('initial_pending')
+                         else prompts.RE_REVIEW_SCHEMA)
     if task.get('rework'):
         result_schema = prompts.EDIT_SCHEMA if task.get('rework_phase') == 'edit' else prompts.REWORK_SCHEMA
     if task.get('rework_phase') == 'diagnose':
@@ -188,7 +202,7 @@ def execute(root, key, task, path, state, slot=None):
     if result_schema is prompts.EDIT_SCHEMA and context.PROJECT.get('test_commands') and not task.get('report_only'):
         result_schema = prompts.PLANNED_EDIT_SCHEMA
     storage.save(schema, result_schema)
-    if task.get('rework_phase') in ('edit', 'verify'):
+    if task.get('prior_review') or task.get('rework_phase') in ('edit', 'verify'):
         task = prompt_context(task, folder)
     prompt = prompts.prompt(task, path)
     (folder / 'prompt.txt').write_text(prompt)
@@ -225,4 +239,6 @@ def execute(root, key, task, path, state, slot=None):
     result = json.loads(output.read_text())
     if result.get('outcome') not in ('done', 'blocked') or not result.get('report'):
         raise RuntimeError(f'유효한 결과 보고 없음: {folder}')
+    if task['role'] == 'reviewer' and not {'criterion_checks', 'findings'} <= result.keys():
+        raise RuntimeError(f'완료 조건 또는 지적 목록이 누락된 리뷰: {folder}')
     return result, str(folder)
