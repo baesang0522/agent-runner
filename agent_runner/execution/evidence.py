@@ -265,6 +265,7 @@ def problems(required, checks, head, *, published=False):
                                    for field in ANALYSIS_FIELDS)
     errors = []
     seen = set()
+    registered = [command for name, command in required.items() if name.startswith('command-')]
     for check in checks:
         name = check.get('id') if isinstance(check, dict) else None
         if not isinstance(name, str) or name not in required or name in seen:
@@ -285,10 +286,14 @@ def problems(required, checks, head, *, published=False):
             errors.append(f'{name} 검증 SHA 불일치')
         if check.get('status') != 'passed':
             errors.append(f"{name} 미해결 {check.get('result', '')}")
-        # Structured prior findings retain the old command as context for identifying the case.
-        if (name.startswith('legacy-') and isinstance(required[name], dict) and 'command' in required[name]
-                and check.get('command') != required[name]['command']):
-            errors.append(f'{name} 이전 회귀 명령 불일치')
+        command = check.get('command')
+        target = required[name]
+        if isinstance(target, dict) and 'command' in target and command != target['command']:
+            # Registered commands have their own required result rows for this SHA.
+            covered_by_suite = name.startswith('prior-') and isinstance(command, str) and any(
+                f'\n{registered_command}\n' in f'\n{command}\n' for registered_command in registered)
+            if not covered_by_suite:
+                errors.append(f'{name} 이전 회귀 명령 불일치')
         if name.startswith('command-') and check.get('command') != required[name]:
             errors.append(f'{name} 필수 명령 불일치')
     errors.extend(f'{name} 결과 누락' for name in required if name not in seen)

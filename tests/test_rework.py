@@ -2648,7 +2648,10 @@ Path("too-late").touch()
             dict(id='command-1', command=configured, head=head, status='passed', result='exit 0'),
         ]
         self.assertEqual(evidence.problems(required, rows, head), [])
+        result = dict(rows[0], command=f'{configured}\npytest tests/test_old.py')
+        self.assertEqual(evidence.problems(required, [result, rows[1]], head), [])
         for change, message in (
+                (dict(command='pytest tests/unrelated.py'), '이전 회귀 명령 불일치'),
                 (dict(reproduction=''), '누락 reproduction'),
                 (dict(head=stale), '검증 SHA 불일치'),
                 (dict(status='failed'), '미해결')):
@@ -2657,6 +2660,8 @@ Path("too-late").touch()
                     required, [dict(rows[0], **change), rows[1]], head)))
         self.assertEqual(evidence.problems(required, [rows[0], dict(rows[1], command='pytest')], head),
                          ['command-1 필수 명령 불일치'])
+        self.assertEqual(evidence.problems(required, [rows[0], dict(rows[1], status='failed')], head),
+                         ['command-1 미해결 exit 0'])
         self.assertEqual(evidence.problems(required, [dict(rows[0], reproduction=''), rows[1]], head, published=True),
                          [])
 

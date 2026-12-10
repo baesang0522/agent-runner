@@ -194,8 +194,9 @@ pre-push 훅이 없어도 dry-run 종료 코드가 0이면 push_dry_run_passed�
 checks에는 아래 ID마다 한 건씩 최종 전체 SHA(head), 실제 명령(command), 결과(result), 상태(status)를 쓴다.
 러너가 검증한 command-N은 결과를 넘겨받는다.
 prior-ID는 기존 명령을 참고해 같은 발생 조건과 완료 기준을 최종 SHA에서 확인한다.
-전체 검사에 해당 사례가 포함됐으면 테스트 위치·입력·실제 결과를 명시한다. command는 이번에 실행한 명령이며
-reproduction에 확인한 발생 조건과 실행 근거를 적는다. 구조화된 사례가 없는 legacy-ID는 기록된 명령을 재실행한다.
+등록된 전체 검사에 해당 사례가 포함됐으면 command에 그 등록 명령을 한 줄에 그대로 적고,
+테스트 위치·입력·실제 결과와 확인한 발생 조건을 reproduction과 result에 남긴다.
+등록 검사 밖의 개별 검증과 구조화된 사례가 없는 legacy-ID는 기존에 기록된 명령을 다시 확인한다.
 finding-N마다 reproduction에 수정 전 재현 결과,
 root_cause에 코드 위치와 근본 원인, related_paths에 확인한 호출부·유사 경로와 각각의 영향 또는 제외 근거를 쓴다.
 fix에 수정 근거와 회귀 테스트 위치를, result에 완료 조건별 입력·기대 결과와 실제 결과(관련 경계값·예외 포함)를 기록한다.
