@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -572,7 +573,16 @@ class CleanupGitTests(unittest.TestCase):
         file = cache / relative
         file.parent.mkdir(parents=True, exist_ok=True)
         (cache / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
-        file.write_text('test cache')
+        if file.suffix == '.db':
+            db = sqlite3.connect(file)
+            try:
+                db.execute('CREATE TABLE files2(path TEXT UNIQUE NOT NULL, mtime REAL, data BLOB)')
+            finally:
+                db.close()
+        elif file.name.endswith('.meta.json'):
+            file.write_text(json.dumps(dict(id='package.module', version_id='1.13.0', dependencies=[], options={})))
+        else:
+            file.write_text('["test_example.py::test_cache"]')
         return file
 
     def test_recognized_caches_in_coder_and_review_worktrees_are_removed(self):
@@ -593,6 +603,7 @@ class CleanupGitTests(unittest.TestCase):
     def test_later_blocker_preserves_every_worktree_cache_and_branch(self):
         first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')
         last = self.cache_file(self.path, '.mypy_cache', '3.13/cache.0.db')
+        first_contents, last_contents = first.read_bytes(), last.read_bytes()
         target = self.root / 'external.txt'
         target.write_text('keep')
         self.remote = f'{self.head}\trefs/heads/codex/issue-9-local-agent'
@@ -614,8 +625,8 @@ class CleanupGitTests(unittest.TestCase):
                 with self.assertRaises(failures.Blocked):
                     self.invoke()
 
-                self.assertEqual(first.read_text(), 'test cache')
-                self.assertEqual(last.read_text(), 'test cache')
+                self.assertEqual(first.read_bytes(), first_contents)
+                self.assertEqual(last.read_bytes(), last_contents)
                 self.assertEqual(blocker.read_text(), 'keep')
                 self.assertEqual(self.git('rev-parse', 'codex/issue-9-local-agent'), self.head)
                 self.assertEqual(self.pushes, [])
@@ -629,6 +640,44 @@ class CleanupGitTests(unittest.TestCase):
             self.invoke()
         self.assertEqual(data.read_text(), 'local notes')
 
+    def test_user_file_with_generated_cache_name_is_preserved(self):
+        first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')
+        keep = self.cache_file(self.path, '.pytest_cache', 'v/cache/nodeids')
+        data = keep.parents[2] / 'README.md'
+        data.write_text('local notes')
+        with self.assertRaises(failures.Blocked):
+            self.invoke()
+        self.assertEqual(data.read_text(), 'local notes')
+        self.assertTrue(first.is_file())
+        self.assertTrue(keep.is_file())
+
+    def test_cache_replaced_during_staging_is_restored(self):
+        first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')
+        last = self.cache_file(self.path, '.pytest_cache', 'v/cache/nodeids')
+        rename = Path.rename
+        def replace_then_move(source, target):
+            if source == self.path / '.pytest_cache':
+                last.unlink()
+                last.write_text('local notes')
+            return rename(source, target)
+
+        with patch.object(Path, 'rename', replace_then_move), self.assertRaises(failures.Blocked):
+            self.invoke()
+
+        self.assertTrue(first.is_file())
+        self.assertEqual(last.read_text(), 'local notes')
+        self.assertEqual(list(self.root.glob('cleanup-caches-*')), [])
+        self.assertEqual(self.pushes, [])
+
+    def test_hidden_index_change_blocks_the_first_deletion(self):
+        first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')
+        subprocess.run(['git', '-C', str(self.path), 'update-index', '--assume-unchanged', '.gitignore'], check=True)
+        (self.path / '.gitignore').write_text('local rules')
+        with self.assertRaises(failures.Blocked):
+            self.invoke()
+        self.assertTrue(first.is_file())
+        self.assertEqual((self.path / '.gitignore').read_text(), 'local rules')
+
     def test_tracked_contents_in_a_cache_directory_prevent_purge(self):
         data = self.cache_file(self.path, '.pytest_cache', 'v/cache/nodeids')
         subprocess.run(['git', '-C', str(self.path), 'add', '-f', str(data)], check=True)
@@ -637,7 +686,7 @@ class CleanupGitTests(unittest.TestCase):
         self.state['coder']['head'] = self.task['head'] = self.pull['head']['sha'] = head
         with self.assertRaises(failures.Blocked):
             self.invoke()
-        self.assertEqual(data.read_text(), 'test cache')
+        self.assertEqual(data.read_text(), '["test_example.py::test_cache"]')
 
     def test_dirty_or_new_commit_is_preserved(self):
         (self.path / 'work.txt').write_text('new')
