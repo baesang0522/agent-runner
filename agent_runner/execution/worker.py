@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 
 from agent_runner.execution import checks as runner_checks, codex, evidence
-from agent_runner.github import client as github, lifecycle, repository, rework, selection, verification
+from agent_runner.github import client as github, lifecycle, publication, repository, rework, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -377,14 +377,15 @@ def execute_rework(root, key, state, path, slot):
     selection.rework_pr(record, refresh_base=True)
     hook = rework.push_hook_state(path)
     rows = runner_checks.planned_rows(record)
-    if rows is None:
+    if rows is None and not runner_checks.enabled():
         result = agent_result(root, key, state, path, slot, rework_phase='verify')
     else:
         resume_environment(record, path)
         check_push_target(path)
         tx.pop('failure', None)
+        registered = rows if rows is not None else runner_checks.command_rows(tx['commit'])
         try:
-            result = runner_checks.verify(root, key, state, path, slot, rows)
+            result = runner_checks.verify(root, key, state, path, slot, registered)
         except failures.Blocked as exc:
             if exc.code != 'tests' or not tx.get('failure'):
                 raise
@@ -394,6 +395,10 @@ def execute_rework(root, key, state, path, slot):
                 rework.prepare_repair(root, key, record)
                 raise failures.Blocked('tests', diagnosis['report'] + ' 재시도하면 보존한 커밋에서 수정한다.') from exc
             raise
+        if rows is None:
+            result = agent_result(root, key, state, path, slot, rework_phase='verify')
+            if isinstance(result.get('checks'), list):
+                result['checks'] = [row for row in result['checks'] if not row['id'].startswith('command-')] + registered
     if result.get('tests_passed') is not True or result.get('push_dry_run_passed') is not True:
         record['failed_checks'] = result.get('checks')
         raise failures.Blocked('tests', '최종 커밋의 필수 검증과 git push --dry-run 성공 기록이 필요하다.')
@@ -427,6 +432,46 @@ def rework_feedback(state, record):
     return current
 
 
+def verify_initial_coder(root, key, state, path, slot):
+    record = state[key]
+    head = record.get('local_candidate')
+    if not runner_checks.enabled():
+        raise failures.Blocked('requirements', '이 구현의 등록된 필수 검증 명령을 복구해 주세요.')
+    if head is None:
+        record['stage'] = 'prepare'
+        runner_checks.preflight(root, key, state, path, slot)
+        record['stage'] = 'coder'
+        with timings.timed_stage(root, record, 'coder'):
+            agent_result(root, key, state, path, slot)
+        head = system.run('git', 'rev-parse', 'HEAD', cwd=path)
+        runner_checks.committed_tree(root, record, path, head)
+        if not system.run('git', 'diff', '--name-only', f'origin/{context.BASE}...{head}', cwd=path):
+            raise failures.Blocked('operation', '게시할 구현 커밋에 변경이 없습니다.')
+        record['local_candidate'] = head
+        storage.save_task(root, key, record)
+    record['stage'] = 'verify'
+    with timings.timed_stage(root, record, 'verify'):
+        base = selection.current_base()
+        branch = f'codex/issue-{record["number"]}-local-agent'
+        remote = verification.remote_branch_head(path, branch)
+        push_ref = f'{head}:refs/heads/{branch}' if remote != head else None
+        runner_checks.registered(root, key, state, path, slot, head, base, push_ref=push_ref)
+        record.update(publication.publish(root, record, path, head, base, remote))
+
+
+def verify_review_commands(root, key, state, path, slot):
+    record = state[key]
+    if not runner_checks.enabled():
+        return
+    record['stage'] = 'verify'
+    with timings.timed_stage(root, record, 'verify'):
+        if not runner_checks.same_result(record, record['head'], record['base']):
+            runner_checks.preflight(root, key, state, path, slot)
+        runner_checks.registered(root, key, state, path, slot, record['head'], record['base'])
+        verification.verify_result(record, path)
+    record['stage'] = 'review'
+
+
 def execute_verified(root, key, state, slot):
     record = state[key]
     if record.get('rework'):
@@ -438,6 +483,12 @@ def execute_verified(root, key, state, slot):
         path = repository.prepare(root, record)
     record['worktree'] = str(path)
     storage.save_task(root, key, record)
+    if record['role'] == 'coder' and not record.get('rework') and (
+            runner_checks.enabled() or record.get('local_candidate')):
+        verify_initial_coder(root, key, state, path, slot)
+        return
+    if record['role'] == 'reviewer':
+        verify_review_commands(root, key, state, path, slot)
     checkpoint = record.get('checkpoint')
     required = evidence.targets(record, state) if record.get('rework') else {}
     published = False
@@ -454,6 +505,8 @@ def execute_verified(root, key, state, slot):
             record.pop('checks', None)
         with timings.timed_stage(root, record, record['role']):
             if record.get('rework'):
+                if runner_checks.enabled() and record.get('transaction', {}).get('phase', 'edit') == 'edit':
+                    runner_checks.preflight(root, key, state, path, slot)
                 execute_rework(root, key, state, path, slot)
             else:
                 agent_result(root, key, state, path, slot)
@@ -649,6 +702,9 @@ def once(root, queue_id=None):
                               and not evidence.missing_finding_review(record, state))
                     if not resume:
                         selection.validate(record, state)
+                    elif runner_checks.enabled() and not runner_checks.same_result(
+                            record, record['head'], record['base']):
+                        verify_review_commands(root, key, state, Path(record['worktree']), slot)
             if resume:
                 with storage.locked(root, wait=True):
                     latest = storage.load_state(root)

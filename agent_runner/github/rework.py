@@ -49,7 +49,7 @@ def push_hook_state(path):
 @contextmanager
 def sandboxed_hooks(root, path, task):
     directory = hook_directory(path)
-    with codex.rework_environment(root, task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
+    with codex.task_environment(task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
         proxy = Path(tmp)
         # Only the private Git directory is stable across a merge. Tracked hooks can appear mid-merge.
         native = root / 'repository' / '.git' / 'hooks'
