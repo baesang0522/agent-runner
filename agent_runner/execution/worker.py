@@ -308,7 +308,7 @@ def agent_result(root, key, state, path, slot, **phase):
         record['prior_review_checks'] = result.get('prior_review_checks', [])
         try:
             prior = record.get('prior_review')
-            record['findings'] = evidence.review_findings(prior, result)
+            record['findings'] = evidence.review_findings(prior, result, revision=(record['head'], record['base']))
             record['criterion_checks'] = result.get('criterion_checks', [])
             criteria = list((prior or {}).get('criteria', []))
             if not prior or prior.get('initial_pending'):
@@ -671,7 +671,8 @@ def once(root, queue_id=None):
                         record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)
-                    record.pop('findings', None)
+                    for field in ('findings', 'criteria', 'criterion_checks'):
+                        record.pop(field, None)
                     record['stage'] = 'review'
                 execute_verified(root, key, state, slot)
                 if task['role'] == 'reviewer':
@@ -726,7 +727,8 @@ def once(root, queue_id=None):
                     return
                 except Exception as recovery_error:
                     exc = recovery_error
-            if record['role'] == 'reviewer' and record.get('findings') and not record.get('review_completed'):
+            if record['role'] == 'reviewer' and (
+                    record.get('findings') or record.get('criteria')) and not record.get('review_completed'):
                 record['verdict'] = 'incomplete'
             reason = getattr(exc, 'code', None)
             if reason not in failures.REASONS:

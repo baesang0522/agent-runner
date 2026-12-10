@@ -83,7 +83,8 @@ def prior_review(state, pr):
         if (review.get('role') != 'reviewer' or review.get('number') != pr
                 or not key.startswith(f"pr-{pr}-{review.get('head')}-{review.get('base')}-")):
             continue
-        incomplete_items = review.get('verdict') == 'incomplete' and review.get('findings')
+        incomplete_items = review.get('verdict') == 'incomplete' and (
+            review.get('findings') or (review.get('findings') == {} and review.get('criteria')))
         if (review_feedback(review) or (review.get('review_verified') and review.get('verdict') == 'clear')
                 or incomplete_items):
             # An interrupted first pass can have findings before the full scope is known.
@@ -181,7 +182,7 @@ def criterion_results(prior, result):
         if (not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip()
                                                 for k in ('criterion', 'evidence'))
                 or row.get('status') not in ('met', 'violated', 'needs_evidence')
-                or row['criterion'] in statuses):
+                or row['criterion'] != row['criterion'].strip() or row['criterion'] in statuses):
             raise failures.Blocked('review', '완료 조건과 검증 근거를 한 번씩 기록해야 한다.')
         statuses[row['criterion']] = row['status']
     if result.get('verdict') != 'incomplete':
@@ -245,7 +246,7 @@ def checked_findings(prior, checks, verdict):
     return ledger
 
 
-def review_findings(prior, result):
+def review_findings(prior, result, *, revision=None):
     criteria = criterion_results(prior, result)
     ledger = checked_findings(prior or {}, result.get('prior_review_checks', []),
                               result['verdict'])
@@ -276,6 +277,10 @@ def review_findings(prior, result):
         identities.add(identity)
         ledger[f'finding-{index}'] = dict(item, status='unresolved')
 
+    if prior and revision == (prior.get('head'), prior.get('base')):
+        for row in [*result.get('prior_review_checks', []), *new]:
+            if (row.get('exception') or {}).get('source') == 'revision_change':
+                raise failures.Blocked('review', 'head와 base가 그대로여서 변경분을 신규 차단 근거로 쓸 수 없다.')
     for item in ledger.values():
         if (item.get('category') == 'acceptance' and item.get('status') == 'unresolved'
                 and result['verdict'] != 'incomplete'

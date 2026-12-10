@@ -130,6 +130,7 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual((entries[0]['key'], entries[0]['status']), (key, 'pending'))
         self.assertEqual(entries[0]['steps'], ['coder', review_key, key])
         text = prompts.prompt(task, self.path)
+        self.assertNotIn('criterion_checks', text)
         for expected in (task['review_report'], review_key, '회귀 테스트', '권한을 확대', '새 PR을 만들지 않는다'):
             self.assertIn(expected, text)
         self.assertIn(evidence, text.split('<review_report>', 1)[1].split('</review_report>', 1)[0])
@@ -774,6 +775,27 @@ class ReworkTests(unittest.TestCase):
         with self.assertRaises(failures.Blocked):
             evidence.review_findings(prior, dict(result, prior_review_checks=[],
                     findings=[dict(item, category='acceptance', exception=check['exception'], evidence=check['evidence'])]))
+
+    def test_new_blocker_requires_actual_revision_change_when_cited(self):
+        prior = dict(head='old', base='base', criteria=[], findings={})
+        item = dict(finding('broken import', 'regression'), exception=exception('revision_change'))
+        result = dict(verdict='changes_requested', findings=[item], criterion_checks=[])
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(prior, result, revision=('old', 'base'))
+        ledger = evidence.review_findings(prior, result, revision=('new', 'base'))
+        self.assertEqual(ledger['finding-1']['status'], 'unresolved')
+
+    def test_interrupted_review_keeps_criteria_even_without_findings(self):
+        row = dict(criterion='preserve rows', status='needs_evidence', evidence='test interrupted')
+        self.add_feedback(verdict='incomplete', review_completed=False, findings={},
+                          criteria=[row['criterion']], criterion_checks=[row])
+        prior = evidence.prior_review(self.state, 10)['prior_review']
+        self.assertTrue(prior['initial_pending'])
+        self.assertEqual(prior['criterion_checks'], [row])
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(prior, dict(verdict='clear', criterion_checks=[], findings=[]))
+        result = dict(verdict='clear', criterion_checks=[dict(row, status='met', evidence='rows intact')])
+        self.assertEqual(evidence.review_findings(prior, result), {})
 
     def test_interrupted_initial_review_can_finish_scope_only_once(self):
         first = dict(finding('first'), status='unresolved')
