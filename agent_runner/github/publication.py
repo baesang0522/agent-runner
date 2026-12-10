@@ -43,10 +43,13 @@ def publish(root, task, path, head, base, previous_remote):
         if pr and pr['head']['sha'] != remote:
             raise failures.Blocked('sha', '기존 PR 머리와 원격 브랜치가 아직 일치하지 않습니다.')
         observed = task['runner_checks']
-        if (observed.get('push_ref') != ref or observed.get('push_hook') != rework.push_hook_state(path)
+        if (observed.get('push_ref') != ref or observed.get('push_remote') != remote
+                or observed.get('push_hook') != rework.push_hook_state(path)
                 or verification.remote_branch_head(path, branch) != remote):
             raise failures.Blocked('sha', '사전 검사 이후 훅 또는 원격 브랜치가 변경됐습니다.')
-        system.run('git', 'push', '--no-follow-tags', 'origin', ref, cwd=path)
+        # The ancestor check above permits only a fast-forward of this exact remote tip.
+        lease = f'--force-with-lease=refs/heads/{branch}:{remote}'
+        system.run('git', 'push', '--no-follow-tags', lease, 'origin', ref, cwd=path)
     if verification.remote_branch_head(path, branch) != head:
         raise failures.Blocked('sha', '원격 브랜치가 검증한 커밋과 일치하지 않습니다.')
     if pr is None:

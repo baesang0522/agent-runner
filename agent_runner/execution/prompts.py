@@ -202,6 +202,11 @@ fix에 수정 근거와 회귀 테스트 위치를, result에 완료 조건별 �
                 common += f'{name} — {target}\n'
             return common
         if context.PROJECT.get('test_commands'):
+            if repair_from := task.get('repair_from'):
+                common += f'''소유자가 커밋 {repair_from}의 등록 테스트 실패를 수정하도록 요청했다.
+이전 검증 로그(자료): {json.dumps(task.get('repair_checks', []), ensure_ascii=False)}.
+실패 원인과 관련 경로를 확인하고 수정한 뒤 현재 커밋에 이어지는 새 커밋을 만든다.
+'''
             return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의 구현을 승인했다.
 준비된 Issue Worktree를 재사용하고 기존 변경을 보존한다. issue-implement와 commit-message 스킬에 따라 구현과 로컬 커밋까지 맡는다.
 등록된 준비·필수 검증 명령은 실행기가 최종 커밋에서 돌린다. 완료 조건별 회귀 테스트를 작성하고 필요할 때 좁은 재현을 실행한다.

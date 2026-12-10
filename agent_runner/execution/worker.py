@@ -447,6 +447,12 @@ def verify_initial_coder(root, key, state, path, slot):
         runner_checks.committed_tree(root, record, path, head)
         if not system.run('git', 'diff', '--name-only', f'origin/{context.BASE}...{head}', cwd=path):
             raise failures.Blocked('operation', '게시할 구현 커밋에 변경이 없습니다.')
+        if repair_from := record.get('repair_from'):
+            if repair_from == head:
+                raise failures.Blocked('tests', '실패를 수정한 후속 커밋이 필요합니다.')
+            system.run('git', 'merge-base', '--is-ancestor', repair_from, head, cwd=path)
+            record.pop('repair_from')
+            record.pop('repair_checks', None)
         record['local_candidate'] = head
         storage.save_task(root, key, record)
     record['stage'] = 'verify'
@@ -455,7 +461,10 @@ def verify_initial_coder(root, key, state, path, slot):
         branch = f'codex/issue-{record["number"]}-local-agent'
         remote = verification.remote_branch_head(path, branch)
         push_ref = f'{head}:refs/heads/{branch}' if remote != head else None
-        runner_checks.registered(root, key, state, path, slot, head, base, push_ref=push_ref)
+        if push_ref and remote:
+            system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
+        runner_checks.registered(root, key, state, path, slot, head, base, push_ref=push_ref,
+                                 push_remote=remote if push_ref else None)
         record.update(publication.publish(root, record, path, head, base, remote))
 
 
@@ -808,7 +817,7 @@ def approval_request(record):
         return record.get('finished_at')
 
 
-def retry(root, key, *, decision=None, scope='', request=None, environment_fix=None):
+def retry(root, key, *, decision=None, scope='', request=None, environment_fix=None, repair_code=False):
     common = context.MAIL_ROOT or root
     with storage.locked(queue.folder(common), wait=True), storage.locked(root):
         state = storage.load_state(root)
@@ -835,6 +844,15 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
             if busy or (pending and not merged):
                 raise failures.Blocked('active_process', '같은 작업의 다른 단계가 이미 예약되었거나 실행 중이다.')
         updates = {'merge_commit': merged} if merged else {}
+        if repair_code:
+            head = record.get('local_candidate')
+            if (decision is not None or environment_fix is not None or record.get('role') != 'coder'
+                    or record.get('rework') or record.get('reason') != 'tests' or not head
+                    or not any(check.get('head') == head and check.get('id') == 'test'
+                               for check in record.get('failed_checks', []))):
+                raise failures.Blocked('requirements', '최초 구현의 등록 테스트가 실패한 경우에 코드 수정을 재개할 수 있습니다.')
+            runner_checks.committed_tree(root, record, Path(record['worktree']), head)
+            updates.update(local_candidate=None, repair_from=head, repair_checks=record['failed_checks'])
         env_block = record.get('environment_failure') if record.get('reason') == 'environment' else None
         if environment_fix is not None and not env_block:
             raise ValueError('--environment-fix는 환경 중단 기록이 있는 작업에서만 사용할 수 있다.')

@@ -9,7 +9,7 @@ from unittest.mock import patch
 from agent_runner.execution import checks, codex, worker
 from agent_runner.github import client, repository, selection, verification
 from agent_runner.projects import context
-from agent_runner.runtime import errors, system
+from agent_runner.runtime import errors, state as storage, system
 
 
 class RequiredChecksTests(unittest.TestCase):
@@ -42,6 +42,7 @@ class RequiredChecksTests(unittest.TestCase):
         self.fail_preflight = False
         self.fail_test = False
         self.move_head = False
+        self.fail_push = False
 
     def git(self, path, *args):
         return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
@@ -49,7 +50,8 @@ class RequiredChecksTests(unittest.TestCase):
     def agent(self, root, key, state, path, slot):
         self.events.append('agent')
         if self.record['role'] == 'coder':
-            (path / 'code.py').write_text('print("test")\n')
+            text = 'print("repaired")\n' if self.record.get('repair_from') else 'print("test")\n'
+            (path / 'code.py').write_text(text)
             self.git(path, 'add', 'code.py')
             self.git(path, 'commit', '-qm', 'fix: 변경 추가')
         self.record['report'] = '검증 대상 코드'
@@ -63,6 +65,7 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertNotEqual(Path(env['UV_PROJECT_ENVIRONMENT']).parent, Path(env['UV_CACHE_DIR']).parent)
         if '--dry-run' in argv:
             self.events.append('dry-run')
+            self.assertIn(f'--force-with-lease=refs/heads/{self.branch}:{self.remote}', argv)
             self.assertTrue((Path(env['UV_PROJECT_ENVIRONMENT']) / 'prepared').is_file())
             return 0
         if argv[-1] == self.setup:
@@ -88,6 +91,9 @@ class RequiredChecksTests(unittest.TestCase):
                 return f'{self.remote}\trefs/heads/{self.branch}' if self.remote else ''
             if args[:2] == ('git', 'push'):
                 self.events.append('push')
+                self.assertIn(f'--force-with-lease=refs/heads/{self.branch}:{self.remote}', args)
+                if self.fail_push:
+                    raise RuntimeError('push failed')
                 self.remote = args[-1].split(':', 1)[0]
                 return ''
             if args[:3] == ('gh', 'pr', 'create'):
@@ -145,6 +151,42 @@ class RequiredChecksTests(unittest.TestCase):
         self.invoke()
         self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'setup', 'test', 'dry-run', 'push', 'pr'])
         self.assertEqual(saved, self.remote)
+
+    def test_explicit_repair_creates_and_verifies_a_successor(self):
+        self.fail_test = True
+        with self.assertRaises(errors.Blocked):
+            self.invoke()
+        rejected = self.record['local_candidate']
+        self.record.update(status='blocked', reason='tests')
+        storage.save(self.root / 'state.json', self.state)
+
+        worker.retry(self.root, self.key, repair_code=True)
+        self.state = storage.load_state(self.root)
+        self.record = self.state[self.key]
+        self.assertEqual(self.record['repair_from'], rejected)
+        self.assertEqual(self.record['repair_checks'][0]['head'], rejected)
+        self.assertFalse(self.record['local_candidate'])
+        self.fail_test = False
+        self.invoke()
+
+        self.assertEqual(self.events.count('agent'), 2)
+        self.assertNotEqual(self.remote, rejected)
+        self.assertEqual(self.git(self.path, 'rev-parse', 'HEAD^'), rejected)
+        self.assertTrue(checks.same_result(self.record, self.remote, self.base))
+
+    def test_remote_tip_change_requires_new_hook_evidence(self):
+        self.fail_push = True
+        with self.assertRaisesRegex(RuntimeError, 'push failed'):
+            self.invoke()
+        self.assertEqual(self.record['runner_checks']['push_remote'], '')
+        self.remote = self.base
+        self.fail_push = False
+        self.events.clear()
+
+        self.invoke()
+
+        self.assertEqual(self.events, ['setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.record['runner_checks']['push_remote'], self.base)
 
     def test_head_changed_by_test_cannot_be_published(self):
         self.move_head = True

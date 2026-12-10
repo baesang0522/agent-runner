@@ -59,6 +59,7 @@
 - `python3 runner.py once`: 모든 프로젝트를 공통 큐에서 실행한다.
 - `python3 runner.py --project <ID> once`: 같은 공통 큐와 슬롯을 사용하되 지정 프로젝트의 항목만 실행한다. 다른 스케줄러가 동작 중이면 추가 스케줄러는 시작하지 않는다.
 - `python3 runner.py --project <ID> retry '<단계 키>'`: 기존 실행을 history에 보존하고 `retry_pending`과 재시도 요청 시각을 기록해 논리적 작업을 큐 끝으로 보낸다. 상태 저장 후 큐 저장이 중단돼도 다음 동기화에서 요청 시각으로 복구한다. 원래 승인 시각·이전 보고·병합·정리 이력은 지우지 않는다.
+- `python3 runner.py --project <ID> retry <단계 키> --repair-code`: 최초 구현의 등록 테스트 실패를 Coder 코드 수정으로 이어간다. 기존 SHA의 후속 커밋을 검증한다.
 - `pending`: GitHub의 새 단계 후보를 조회하는 기존 읽기 전용 명령이다. 수동 순서를 반영한 실제 공통 대기열은 메뉴바에서 확인한다.
 - `status`, `status --timings`: 기존 프로젝트·단계별 상태와 실행 시도별 시간 기록을 계속 보여준다. 공통 큐의 단계 키 목록이 이 기록들을 연결한다.
 

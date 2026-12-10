@@ -54,7 +54,7 @@ def sandbox(path, cache=None):
             '-c', profile + '.network.enabled=true', '--']
 
 
-def dry_run(path, ref):
+def dry_run(path, ref, expected_remote=None):
     hooks = rework.hook_directory(path)
     executable = 'yes' if os.access(hooks / 'pre-push', os.X_OK) else 'no'
     guard = """url=$(git remote get-url --push --all origin)
@@ -68,8 +68,9 @@ fi
 shift 3
 exec git "$@"
 """
+    lease = [f'--force-with-lease={ref.split(":", 1)[1]}:{expected_remote}'] if expected_remote is not None else []
     return ['/bin/sh', '-ec', guard, 'dry-run', f'https://github.com/{context.REPO}.git', str(hooks),
-            executable, 'push', '--dry-run', '--no-follow-tags', 'origin', ref]
+            executable, 'push', '--dry-run', '--no-follow-tags', *lease, 'origin', ref]
 
 
 def enabled():
@@ -145,7 +146,10 @@ def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None, bef
                 record['failed_checks'] = [dict(id=kind, head=head, status='failed', command=argv, result=str(log_path))]
                 storage.save_task(root, key, record)
                 reason = 'environment' if kind == 'preflight' else 'tests'
-                raise failures.Blocked(reason, f'{kind} 실패 (exit {code}). {log_path}')
+                message = f'{kind} 실패 (exit {code}). {log_path}'
+                if kind == 'test' and record.get('local_candidate'):
+                    message += '\nretry는 같은 SHA에서 검증만 다시 실행합니다. 코드 수정이 필요하면 retry --repair-code를 사용하세요.'
+                raise failures.Blocked(reason, message)
             if check_tree:
                 check_tree()
     record.pop('failed_checks', None)
@@ -188,26 +192,27 @@ def same_result(record, head, base):
     return (result.get('head'), result.get('base'), result.get('commands')) == (head, base, commands())
 
 
-def registered(root, key, state, path, slot, head, base, *, push_ref=None):
+def registered(root, key, state, path, slot, head, base, *, push_ref=None, push_remote=None):
     record = state[key]
     committed_tree(root, record, path, head)
     hook = rework.push_hook_state(path) if push_ref else None
     previous = record.get('runner_checks', {})
     if same_result(record, head, base) and (not push_ref or
-            (previous.get('push_ref') == push_ref and previous.get('push_hook') == hook)):
+            (previous.get('push_ref'), previous.get('push_hook'), previous.get('push_remote'))
+            == (push_ref, hook, push_remote)):
         return
     configured = commands()
     record.pop('runner_checks', None)
     storage.save_task(root, key, record)
     steps = configured_steps(configured)
     if push_ref:
-        steps.append(('push', dry_run(path, push_ref)))
+        steps.append(('push', dry_run(path, push_ref, push_remote)))
     folder, _ = run_steps(root, key, state, path, slot, head, steps,
                           check_tree=lambda: committed_tree(root, record, path, head))
     if push_ref and rework.push_hook_state(path) != hook:
         raise failures.Blocked('tests', '필수 검증 중 pre-push 훅이 변경됐습니다.')
     record['runner_checks'] = dict(head=head, base=base, commands=configured, report_dir=str(folder),
-                                   push_ref=push_ref, push_hook=hook)
+                                   push_ref=push_ref, push_hook=hook, push_remote=push_remote)
     storage.save_task(root, key, record)
 
 
