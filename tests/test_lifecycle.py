@@ -102,6 +102,37 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(client.call_args.args, ('smtp.gmail.com', 465))
         self.assertTrue(client.call_args.kwargs['context'].check_hostname)
 
+    def test_cli_pending_and_missing_are_waits_but_permission_is_terminal(self):
+        for code, output, error in ((8, '[{"name":"build","bucket":"pending"}]', ''),
+                                    (1, '', 'no checks reported on the branch')):
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], code, output, error)), \
+                    self.assertRaises(verification.CIWaiting):
+                verification.ci_gate(task())
+        with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '[]', 'HTTP 403')), \
+                self.assertRaises(failures.Blocked) as denied:
+            verification.ci_gate(task())
+        self.assertEqual(denied.exception.code, 'permission')
+
+    def test_failed_action_requires_current_attempt_and_keeps_only_diagnostic_fields(self):
+        check = dict(name='build', bucket='fail', link=f'https://github.com/{context.REPO}/actions/runs/1/job/2')
+        action = dict(head_sha=H, event='pull_request', status='completed', conclusion='failure', run_attempt=2,
+                      pull_requests=[pr()])
+        job = dict(name='build', run_id=1, run_attempt=2, head_sha=H, conclusion='failure',
+                   steps=[dict(number=3, conclusion='failure')])
+        annotations = [dict(annotation_level='failure', path='test.py', start_line=5,
+                            message='AssertionError SECRET $(untrusted)')]
+        with patch.object(system, 'run', return_value=json.dumps([check])), \
+                patch.object(github, 'api', side_effect=[action, job, annotations]), \
+                self.assertRaises(verification.CheckFailure) as failure:
+            verification.ci_gate(task())
+        self.assertIn('AssertionError', str(failure.exception))
+        self.assertNotIn('SECRET', str(failure.exception))
+        with patch.object(system, 'run', return_value=json.dumps([check])), \
+                patch.object(github, 'api', side_effect=[action, dict(job, run_attempt=1)]), \
+                self.assertRaises(failures.Blocked) as stale:
+            verification.ci_gate(task())
+        self.assertNotIsInstance(stale.exception, verification.CheckFailure)
+
     def test_ci_requires_actual_success_of_required_checks_on_same_head_and_base(self):
         checks = [{'name': name, 'bucket': 'pass', 'link': f'https://github.com/{context.REPO}/actions/runs/1/job/2'}
                   for name in ('Backend tests', 'Frontend tests')]
@@ -111,7 +142,7 @@ class LifecycleTests(unittest.TestCase):
             verification.ci_gate(task())
         for bucket in ('fail', 'pending', 'skipping', 'cancel'):
             with self.subTest(bucket=bucket), patch.object(system, 'run', return_value=json.dumps([
-                    dict(c, bucket=bucket) for c in checks])), self.assertRaises(failures.Blocked):
+                    dict(c, bucket=bucket) for c in checks])), patch.object(github, 'api', return_value=action), self.assertRaises(failures.Blocked):
                 verification.ci_gate(task())
         for changes in ({'head_sha': 'wrong'}, {'pull_requests': []}, {'event': 'push'},
                         {'pull_requests': [{'number': 10, 'head': {'sha': H}, 'base': {'sha': 'old'}}]}):
@@ -247,6 +278,49 @@ class LifecycleTests(unittest.TestCase):
                         merge.assert_called_once()
 
     def test_completed_review_resumes_ci_and_revalidates_remote_revision(self):
+        self.check_review_resume(network=True)
+
+    def test_ci_wait_remote_close_stops_and_external_merge_only_cleans(self):
+        for merged in (False, True):
+            saved = task(status='retry_pending', grant=7, ci_wait_started=10, ci_retry_at=20,
+                         review_completed=True, stage='ci')
+            storage.save(self.root / 'state.json', {'review': saved})
+            with (patch.object(system, 'on_ac_power', return_value=True), patch.object(repository, 'prerequisites'),
+                  patch.object(github, 'api', return_value=dict(pr(merged), state='closed')),
+                  patch.object(worktrees, 'cleanup') as cleanup, patch.object(verification, 'ci_gate') as ci,
+                  patch.object(codex, 'execute') as agent, patch.object(worker.mail, 'notice') as notice):
+                worker.once(self.root)
+            self.assertEqual(storage.load_state(self.root)['review']['status'], 'done')
+            self.assertEqual(cleanup.call_count, int(merged))
+            ci.assert_not_called()
+            agent.assert_not_called()
+            notice.assert_not_called()
+
+    def test_ci_timeout_notifies_once_and_does_not_repeat_review(self):
+        context.PROJECT['ci_timeout_seconds'] = 90
+        saved = task(status='retry_pending', grant=7, ci_wait_started=1000, ci_retry_at=1090,
+                     review_completed=True, stage='ci')
+        storage.save(self.root / 'state.json', {'review': saved})
+        with (patch('time.time', return_value=1090), patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(repository, 'prerequisites'), patch.object(selection, 'candidates', return_value=[]),
+              patch.object(selection, 'label_authorization', return_value=7),
+              patch.object(selection, 'current_base', return_value=B), patch.object(github, 'api', return_value=pr()),
+              patch.object(verification, 'verify_result'), patch.object(mail, 'flush_mail'),
+              patch.object(verification, 'ci_gate', side_effect=verification.CIWaiting('ci', 'missing build')) as ci,
+              patch.object(codex, 'execute') as agent):
+            worker.once(self.root)
+            worker.once(self.root)
+        record = storage.load_state(self.root)['review']
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'ci'))
+        self.assertIn('missing build', record['error'])
+        self.assertEqual(len(json.loads((self.root / 'notifications.json').read_text())), 1)
+        ci.assert_called_once()
+        agent.assert_not_called()
+
+    def test_pending_ci_releases_worker_and_reuses_review_after_restart(self):
+        self.check_review_resume(network=False)
+
+    def check_review_resume(self, network):
         original = pr()
         context.PROJECT['test_commands'] = ['test command']
         expected_checks = dict(head=H, base=B, commands={'setup': [], 'tests': ['test command']})
@@ -279,14 +353,22 @@ class LifecycleTests(unittest.TestCase):
                       patch.object(codex, 'execute', return_value=(result, 'logs')) as agent,
                       patch.object(verification, 'verify_result', return_value={}),
                       patch.object(verification, 'ci_gate', side_effect=[
-                          failures.GitHubConnectionError('offline'), None]) as ci,
+                          failures.GitHubConnectionError('offline') if network else verification.CIWaiting('ci'), None]) as ci,
                       patch.object(verification, 'review_gate') as review_gate,
                       patch.object(system, 'run') as merge,
                       patch.object(verification, 'merged_pr', return_value=pr(True)),
                       patch.object(worktrees, 'cleanup')):
                     worker.once(self.root)
                     waiting = storage.load_state(self.root)['review']
-                    self.assertEqual((waiting['status'], waiting['network_stage']), ('retry_pending', 'ci'))
+                    self.assertEqual(waiting['status'], 'retry_pending')
+                    self.assertNotIn('worker_pid', waiting)
+                    if network:
+                        self.assertEqual(waiting['network_stage'], 'ci')
+                    else:
+                        self.assertEqual(waiting['ci_wait_started'], 1000)
+                        self.assertEqual(worker.queue.progress(waiting, 'pending'), 'CI 대기')
+                        self.assertFalse(worker.queue.retry_ready(waiting))
+                        worker.once(self.root)
                     self.assertTrue(waiting['review_completed'])
                     self.assertEqual(waiting['runner_checks'], expected_checks)
                     ci.assert_called_once()
@@ -295,7 +377,7 @@ class LifecycleTests(unittest.TestCase):
                         grant.return_value = None
                     elif remote_change == 'commands':
                         context.PROJECT['test_commands'] = ['new test command']
-                    clock.return_value = waiting['network_retry_at']
+                    clock.return_value = waiting['network_retry_at' if network else 'ci_retry_at']
                     worker.once(self.root)
                     saved = storage.load_state(self.root)['review']
                     if remote_change in (None, 'commands'):

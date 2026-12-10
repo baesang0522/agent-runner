@@ -56,6 +56,8 @@ def finalize(root, key, state):
             verification.verify_result(task, Path(task['worktree']))
         with timings.timed_stage(root, task, 'ci'):
             check_gate(task, verification.ci_gate)
+        task.pop('ci_retry_at', None)
+        task.pop('ci_wait_started', None)
         task['stage'] = 'merge'
         storage.save(root / 'state.json', state)
         with timings.timed_stage(root, task, 'merge'):

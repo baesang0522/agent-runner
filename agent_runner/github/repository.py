@@ -133,13 +133,15 @@ def existing_commits(path):
 
 
 def rework_start(task):
+    if task.get('initial_merge'):
+        return task['local_candidate']
     source = task.get('rework_source') or task.get('checkpoint')
     return source['head'] if source else task['head']
 
 
 def tested_commit(root, task, head):
     start = rework_start(task)
-    if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head) or head == task['previous_head']:
+    if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head) or head == task.get('previous_head', task.get('local_candidate')):
         raise failures.Blocked('sha', '재작업에서 검증한 새 커밋 SHA가 필요하다.')
     tx = task['transaction']
     if tx['phase'] != 'verify' or tx['commit'] != head:

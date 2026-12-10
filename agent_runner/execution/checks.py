@@ -14,6 +14,10 @@ from agent_runner.projects import context, settings
 from agent_runner.runtime import errors as failures, state as storage, system
 
 
+class RegisteredFailure(failures.Blocked):
+    pass
+
+
 def commands():
     return dict(setup=context.PROJECT.get('setup_commands', []), tests=context.PROJECT.get('test_commands', []))
 
@@ -208,6 +212,10 @@ def run_steps(root, key, state, path, slot, head, steps, *, base=None, check_tre
                         time.sleep(push_retries)
                         remaining.append((kind, argv))
                         continue
+                    if (kind in ('setup', 'test') and code == 128
+                            and tail.startswith("fatal: unable to access 'https://github.com/")
+                            and any(error in tail for error in ('Could not resolve host:', 'Failed to connect to github.com'))):
+                        raise failures.GitHubConnectionError(f'GitHub 연결 실패. {log_path}')
                     if record.get('transaction'):
                         record['transaction']['failure'] = dict(result, diagnostic=tail)
                     record['failed_checks'] = [dict(id=kind, head=head, status='failed', command=argv, result=str(log_path))]
@@ -216,6 +224,8 @@ def run_steps(root, key, state, path, slot, head, steps, *, base=None, check_tre
                     message = f'{kind} 실패 (exit {code}). {log_path}'
                     if kind == 'test' and record.get('local_candidate'):
                         message += '\nretry는 같은 SHA에서 검증만 다시 실행합니다. 코드 수정이 필요하면 retry --repair-code를 사용하세요.'
+                    if kind == 'test' and code not in (126, 127):
+                        raise RegisteredFailure(reason, message)
                     raise failures.Blocked(reason, message)
                 if check_tree:
                     check_tree()
@@ -286,7 +296,9 @@ def registered(root, key, state, path, slot, head, base, *, push_ref=None, push_
     def before_push():
         selection.validate(record, state)
         branch = push_ref.split(':refs/heads/', 1)[1]
-        if selection.current_base() != base or verification.remote_branch_head(path, branch) != push_remote:
+        if selection.current_base() != base:
+            raise failures.Blocked('base_changed')
+        if verification.remote_branch_head(path, branch) != push_remote:
             raise failures.Blocked('sha', 'push dry-run 전에 원격 브랜치 또는 기준 SHA가 변경됐습니다.')
 
     if push_ref:

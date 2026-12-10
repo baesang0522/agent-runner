@@ -1,6 +1,7 @@
 """Coder·Reviewer 결과와 최신 PR·CI·보호 규칙 검증."""
 import json
 import re
+import subprocess
 import time
 from urllib.parse import quote
 
@@ -26,7 +27,9 @@ def push_head(path, branch, head, *options):
     try:
         system.run('git', 'push', '--no-follow-tags', *options, 'origin',
                    f'{head}:refs/heads/{branch}', cwd=path)
-    except failures.GitHubConnectionError:
+    except failures.Blocked:
+        raise
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         if remote_branch_head(path, branch) != head:
             raise
 
@@ -129,28 +132,88 @@ def review_gate(task):
     return pr
 
 
-def ci_gate(task):
-    all_checks = json.loads(system.run('gh', 'pr', 'checks', str(task['number']), '--repo', context.REPO,
-                                '--json', 'name,bucket,link'))
-    required = json.loads(system.run('gh', 'pr', 'checks', str(task['number']), '--repo', context.REPO,
-                              '--required', '--json', 'name,bucket,link'))
-    names = {c['name'] for c in required}
-    if (not context.REQUIRED_CHECKS or not set(context.REQUIRED_CHECKS) <= names or not all_checks
-            or any(c['bucket'] != 'pass' for c in all_checks + required)):
+class CIWaiting(failures.Blocked):
+    pass
+
+
+class CheckFailure(failures.Blocked):
+    def __init__(self, evidence):
+        self.evidence = evidence
+        super().__init__('ci', f'현재 PR 검사 실패 {evidence}')
+
+
+def action_for(task, check, runs):
+    match = re.fullmatch(rf'https://github.com/{re.escape(context.REPO)}/actions/runs/(\d+)/job/(\d+)', check['link'])
+    if not match:
         raise failures.Blocked('ci')
-    for name in context.REQUIRED_CHECKS:
-        matching = [c for c in all_checks if c['name'] == name]
-        if not matching:
+    run, job = match.groups()
+    if run not in runs:
+        runs[run] = github.api(f'repos/{context.REPO}/actions/runs/{run}')
+    action = runs[run]
+    if (action.get('head_sha') != task['head'] or action.get('event') != 'pull_request'
+            or not any(p['number'] == task['number'] and p['head']['sha'] == task['head']
+                       and p['base']['sha'] == task['base'] for p in action.get('pull_requests', []))):
+        raise CIWaiting('ci', '현재 PR·head·base에 해당하는 Actions 실행 반영 대기')
+    return action, run, job
+
+
+def failed_job(task, check, runs):
+    action, run, job = action_for(task, check, runs)
+    if action.get('status') != 'completed':
+        raise CIWaiting('ci', 'Actions 재실행 또는 종료 대기')
+    data = github.api(f'repos/{context.REPO}/actions/jobs/{job}')
+    if (action.get('conclusion') != 'failure' or str(data.get('run_id')) != run
+            or not action.get('run_attempt') or data.get('run_attempt') != action['run_attempt']
+            or data.get('head_sha') != task['head']
+            or data.get('conclusion') != 'failure' or data.get('name') != check['name']):
+        raise failures.Blocked('ci', '현재 실행의 실패 작업을 확인할 수 없습니다.')
+    # Never persist arbitrary log lines, credentials or commands from Actions.
+    annotations = github.api(f'repos/{context.REPO}/check-runs/{job}/annotations?per_page=30')
+    locations = []
+    for row in annotations:
+        path = row.get('path', '')
+        if row.get('annotation_level') == 'failure' and re.fullmatch(r'[\w./-]{1,180}', path):
+            kinds = re.findall(r'\b(?:AssertionError|TypeError|SyntaxError|ImportError|ModuleNotFoundError|'
+                               r'PermissionError|TimeoutError|TS\d{4}|[A-Z]{1,3}\d{3})\b', row.get('message', ''))
+            locations.append(dict(path=path, line=row.get('start_line'), errors=kinds[:5]))
+    return dict(link=check['link'], attempt=action['run_attempt'], head=task['head'], base=task['base'],
+                annotations=locations,
+                failed_steps=[s['number'] for s in data.get('steps', []) if s.get('conclusion') == 'failure'])
+
+
+def ci_gate(task):
+    args = ('gh', 'pr', 'checks', str(task['number']), '--repo', context.REPO)
+    all_checks = json.loads(system.run(*args, '--json', 'name,bucket,link'))
+    required = json.loads(system.run(*args, '--required', '--json', 'name,bucket,link'))
+    if not context.REQUIRED_CHECKS or not isinstance(all_checks, list) or not isinstance(required, list):
+        raise failures.Blocked('ci')
+    rows = all_checks + required
+    runs = {}
+    for check in rows:
+        if check['bucket'] == 'fail':
+            raise CheckFailure(failed_job(task, check, runs))
+    for check in rows:
+        bucket = check['bucket']
+        if bucket == 'cancel':
+            action, _, _ = action_for(task, check, runs)
+            raise CIWaiting('ci', f"취소·재실행 확인 {check['name']} ({action.get('status')}, {action.get('conclusion')})")
+        if bucket in ('skipping', 'skipped'):
+            required_check = check in required or check['name'] in context.REQUIRED_CHECKS
+            raise failures.Blocked('ci', f"{'필수' if required_check else '전체 성공 정책 대상'} 검사 생략 {check['name']}")
+        if bucket not in ('pass', 'pending', 'running', 'queued', 'waiting', 'in_progress'):
             raise failures.Blocked('ci')
-        for check in matching:
-            match = re.fullmatch(rf'https://github.com/{re.escape(context.REPO)}/actions/runs/(\d+)/job/\d+', check['link'])
-            if not match:
-                raise failures.Blocked('ci')
-            action = github.api(f'repos/{context.REPO}/actions/runs/{match[1]}')
-            if (action.get('head_sha') != task['head'] or action.get('event') != 'pull_request'
-                    or action.get('conclusion') != 'success' or action.get('status') != 'completed'
-                    or not any(p['number'] == task['number'] and p['head']['sha'] == task['head']
-                               and p['base']['sha'] == task['base'] for p in action.get('pull_requests', []))):
+    pending = sorted({c['name'] for c in rows if c['bucket'] != 'pass'})
+    if pending:
+        raise CIWaiting('ci', f'진행 중 {pending}')
+    missing = set(context.REQUIRED_CHECKS) - ({c['name'] for c in required} & {c['name'] for c in all_checks})
+    if missing:
+        raise CIWaiting('ci', f'필수 검사 미등록 또는 반영 대기 {sorted(missing)}')
+    for check in rows:
+        if check['name'] in context.REQUIRED_CHECKS:
+            action, _, _ = action_for(task, check, runs)
+            if action.get('status') != 'completed':
+                raise CIWaiting('ci', 'Actions 완료 대기')
+            if action.get('conclusion') != 'success':
                 raise failures.Blocked('ci')
 
 

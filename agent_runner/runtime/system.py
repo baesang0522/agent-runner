@@ -1,6 +1,7 @@
 """외부 명령, 전원과 프로세스 생존 확인."""
 import ctypes
 import errno
+import json
 from datetime import datetime
 from functools import lru_cache
 import os
@@ -63,6 +64,17 @@ def _run_once(args, cwd, env, remote):
             if (re.search(r'(?m)^error connecting to \S+\s*$', detail)
                     or gh_connection or git_connection):
                 raise GitHubConnectionError(message)
+        if args[:3] == ('gh', 'pr', 'checks') and '--json' in args and result.returncode in (1, 8):
+            # gh returns 8 for pending and can return 1 for failed checks or an empty rollup.
+            if re.fullmatch(r'no (required )?checks (reported|found).*', detail or result.stdout.strip(), re.I):
+                return '[]'
+            if result.returncode == 8 and not detail and result.stdout.strip() == '[]':
+                return '[]'
+            if not detail and result.stdout.strip():
+                rows = json.loads(result.stdout)
+                expected = ('pending', 'running', 'queued', 'waiting', 'in_progress') if result.returncode == 8 else ('fail', 'cancel')
+                if isinstance(rows, list) and any(row.get('bucket') in expected for row in rows):
+                    return result.stdout.strip()
         raise RuntimeError(message)
     return result.stdout.strip()
 

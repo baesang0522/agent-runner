@@ -55,7 +55,7 @@ def identity(repo, key, task, state):
 
 
 def retry_ready(task):
-    return task.get('network_retry_at', 0) <= time.time()
+    return max(task.get('network_retry_at', 0), task.get('ci_retry_at', 0)) <= time.time()
 
 
 def record_status(record, repo):
@@ -66,7 +66,7 @@ def record_status(record, repo):
     if status == 'running' and not any(system.recorded_pid_alive(record, p) for p in ('worker_pid', 'codex_pid')):
         return 'blocked', 'interrupted'
     if status == 'retry_pending':
-        return 'pending', '' if retry_ready(record) else 'network'
+        return 'pending', 'network' if record.get('network_retry_at', 0) > time.time() else ''
     if status == 'done' and (record.get('obsolete_base') or (record['role'] == 'coder' and record.get('pr'))):
         return 'awaiting', ''
     return status, record.get('reason', '')
@@ -92,6 +92,11 @@ def pending_reservations(repo, state):
 
 
 def progress(task, status):
+    if status in ('pending', 'retry_pending', 'starting'):
+        if task.get('ci_retry_at') and task.get('reason') != 'network':
+            return 'CI 대기'
+        if task.get('repair_from'):
+            return '검증 실패 수정 대기'
     if task.get('rework') and task.get('rework_attempt'):
         attempt = task['rework_attempt']
         if status in ('retry_pending', 'pending', 'starting', 'running'):
