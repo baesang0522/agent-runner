@@ -322,6 +322,7 @@ class LocalAgentTests(unittest.TestCase):
                        + ('sys.exit()' if parent_exits else 'time.sleep(60)'))
         process = subprocess.Popen([sys.executable, '-c', parent_code], start_new_session=True,
                                    stdout=subprocess.PIPE, text=True)
+        stopped = False
         try:
             self.assertTrue(select.select([process.stdout], [], [], 5)[0], 'child did not start')
             child_pid = int(process.stdout.readline().strip())
@@ -334,13 +335,18 @@ class LocalAgentTests(unittest.TestCase):
                             'SIGTERM을 무시하는 자식이 부모 종료 후 계속 실행 중이다')
             self.assertEqual(process.stdout.read(1), '')
             self.assertIsNotNone(process.poll())
+            stopped = True
         finally:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=5)
-            process.stdout.close()
+                # EOF and the reaped parent already prove shutdown. Only signal on an incomplete check.
+                if not stopped:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                process.wait(timeout=5)
+            finally:
+                process.stdout.close()
 
     def test_child_stops_when_parent_exits_on_sigterm(self):
         self.assert_child_stops(parent_exits=False)
