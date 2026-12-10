@@ -26,6 +26,11 @@ def finding(problem, category='initial'):
                 acceptance=f'expected behavior for {problem}', verification='test input and expected output')
 
 
+def exception(source='finding-1', basis='fix removed validation in import.py'):
+    return dict(source=source, basis=basis, impact='invalid rows overwrite saved records',
+                must_fix='the supported import path corrupts existing records')
+
+
 class StateLocationTests(unittest.TestCase):
     def test_shared_temporary_state_is_not_trusted_for_rework(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(failures.Blocked):
@@ -125,6 +130,7 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual((entries[0]['key'], entries[0]['status']), (key, 'pending'))
         self.assertEqual(entries[0]['steps'], ['coder', review_key, key])
         text = prompts.prompt(task, self.path)
+        self.assertNotIn('criterion_checks', text)
         for expected in (task['review_report'], review_key, '회귀 테스트', '권한을 확대', '새 PR을 만들지 않는다'):
             self.assertIn(expected, text)
         self.assertIn(evidence, text.split('<review_report>', 1)[1].split('</review_report>', 1)[0])
@@ -431,7 +437,7 @@ class ReworkTests(unittest.TestCase):
             worker.retry(self.root, latest, decision='reject', scope='restore checks', request='request')
         def review(root, key, task, *args, **kwargs):
             self.assertEqual(task['review_decision']['action'], 'reject')
-            return dict(outcome='done', verdict='changes_requested', findings=[finding('finding', 'protection')], coverage='weakened',
+            return dict(outcome='done', verdict='changes_requested', findings=[dict(finding('finding', 'protection'), exception=exception())], coverage='weakened',
                         coverage_evidence='new evidence', report='restore checks',
                         prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still reproduced')]), 'logs'
         with self.local_transport():
@@ -487,7 +493,7 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual((task['role'], task['grant']), ('reviewer', 11))
             for field in ('report', 'coverage_evidence'):
                 self.assertIn(self.state[old_review][field], prompts.prompt(task, path))
-            return dict(outcome='done', verdict='changes_requested', findings=[finding('new finding', 'regression')],
+            return dict(outcome='done', verdict='changes_requested', findings=[dict(finding('new finding', 'regression'), exception=exception())],
                         coverage='weakened', coverage_evidence='new evidence', report='new finding',
                         prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still reproduced')]), 'logs'
 
@@ -497,6 +503,96 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual((followup['review_key'], followup['rework_attempt']), (entry['key'], 2))
         self.assertEqual(followup['targets']['finding-2']['problem'], 'new finding')
         self.assertEqual(followup['targets']['finding-1']['problem'], self.state[old_review]['report'])
+
+    def test_initial_criteria_persist_and_missing_evidence_prevents_merge_retry(self):
+        self.make_repo()
+        self.behind = 0
+        self.review_grant = 10
+        context.PROJECT['auto_merge'] = False
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        row = dict(criterion='accept CSV only', status='met', evidence='CSV accepted, XLSX rejected')
+        result = dict(outcome='done', verdict='clear', coverage='preserved', coverage_evidence='checks intact',
+                      report='intentional format limit', criterion_checks=[row], findings=[])
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (result, 'logs'))
+        record = self.state[key]
+        self.assertTrue(record['review_verified'])
+        prior = evidence.prior_review(self.state, 10)['prior_review']
+        self.assertEqual(prior['criteria'], [row['criterion']])
+        self.assertEqual(prior['criterion_checks'], [row])
+        self.assertFalse(evidence.missing_finding_review(record, self.state))
+        record['criterion_checks'] = []
+        self.assertTrue(evidence.missing_finding_review(record, self.state))
+
+    def test_invalid_expansion_stops_without_coder_or_merge(self):
+        self.make_repo()
+        self.behind = 0
+        self.add_feedback(grant=10, source_key='coder', findings=['existing finding'])
+        self.review_grant = 11
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        result = dict(outcome='done', verdict='changes_requested', coverage='preserved',
+                      coverage_evidence='tests passed', report='extra feature',
+                      prior_review_checks=[dict(id='finding-1', status='resolved', evidence='fixed')],
+                      findings=[finding('extra feature', 'requirement')])
+        with self.local_transport():
+            self.run_worker(lambda *args, **kw: (result, 'logs'))
+        record = self.state[key]
+        self.assertEqual((record['status'], record['verdict']), ('blocked', 'incomplete'))
+        self.assertFalse(record.get('review_verified'))
+        self.assertFalse(any(t.get('review_key') == key for t in self.state.values()))
+
+    def test_five_fixed_findings_and_optional_intended_limit(self):
+        first = evidence.review_findings(None, dict(verdict='changes_requested',
+            findings=[finding(str(i)) for i in range(5)]))
+        prior = dict(findings=first, criteria=['only CSV is supported'])
+        checks = [dict(id=k, status='resolved', evidence='latest test passed') for k in first]
+        result = dict(verdict='clear', prior_review_checks=checks, findings=[],
+                      criterion_checks=[dict(criterion=prior['criteria'][0], status='met', evidence='CSV imported')])
+        self.assertEqual(set(evidence.review_findings(prior, result)), set(first))
+        result['findings'] = [finding('optional XLSX support', 'follow_up')]
+        self.assertTrue(evidence.follow_up(evidence.review_findings(prior, result)['finding-6']))
+        checks[0]['status'] = 'unresolved'
+        checks[0]['evidence'] = 'first case still fails'
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(prior, result)
+        ledger = evidence.review_findings(prior, dict(result, verdict='changes_requested'))
+        targets = evidence.targets(dict(pr=10, review_key='review', review_report='report'),
+                                   {'review': dict(findings=ledger, report='report')})
+        self.assertEqual([k for k in targets if k.startswith('finding-')], ['finding-1'])
+
+    def test_frozen_criteria_and_exception_proof_survive_revision_change(self):
+        criterion = 'preserve saved rows'
+        old = self.add_feedback(criteria=[criterion], findings={'finding-1': dict(finding('save'), status='unresolved')})
+        prior = evidence.prior_review(self.state, 10)['prior_review']
+        self.assertEqual(prior['criteria'], [criterion])
+        task = dict(role='reviewer', number=10, head='a' * 40, base='b' * 40, prior_review=prior,
+                    rework_evidence=dict(checks=['latest results'], targets={'old': 'long duplicate'}))
+        compact = codex.prompt_context(task, self.root)
+        self.assertEqual(json.loads(Path(compact['prior_review']['original']).read_text()), prior)
+        self.assertNotIn('review_report', compact['prior_review'])
+        prompt = prompts.prompt(compact, self.path)
+        for value in (criterion, '전체 PR 재탐색', '허용한 제약', 'latest results', self.state[old]['base']):
+            self.assertIn(value, prompt)
+        self.assertNotIn('long duplicate', prompt)
+        row = dict(criterion=criterion, status='met', evidence='rows preserved')
+        result = dict(verdict='clear', criterion_checks=[row],
+                      prior_review_checks=[dict(id='finding-1', status='resolved', evidence='fixed')])
+        for rows in ([], [row, row], [dict(row, criterion='new feature')], [dict(row, evidence=' ')],
+                     [dict(row, status='needs_evidence')], [dict(row, status='violated')]):
+            with self.subTest(rows=rows), self.assertRaises(failures.Blocked):
+                evidence.review_findings(prior, dict(result, criterion_checks=rows))
+        loss = dict(finding('overwrite', 'data_loss'), exception=exception())
+        result.update(verdict='changes_requested', findings=[loss])
+        self.assertEqual(evidence.review_findings(prior, result)['finding-2']['exception'], exception())
+        for item in (dict(loss, category='requirement'), dict(loss, category='critical'),
+                     dict(loss, exception=None), dict(loss, exception=exception('finding-99')),
+                     dict(loss, category='acceptance', exception=exception(basis=criterion)),
+                     dict(loss, category='acceptance', exception=exception(basis='invented')),
+                     *(dict(loss, exception=dict(exception(), **{k: ' '})) for k in evidence.EXCEPTION_FIELDS)):
+            with self.subTest(item=item), self.assertRaises(failures.Blocked):
+                evidence.review_findings(prior, dict(result, findings=[item]))
 
     def test_reapproved_review_cannot_clear_unchecked_findings(self):
         self.make_repo()
@@ -661,21 +757,64 @@ class ReworkTests(unittest.TestCase):
     def test_promote_follow_up_by_id_requires_category_and_evidence(self):
         item = finding('missing unit', 'follow_up')
         prior = dict(findings=evidence.review_findings(None, dict(verdict='clear', findings=[item])))
-        check = dict(id='finding-1', status='unresolved', promote_to='requirement',
+        prior['criteria'] = ['preserve the imported unit']
+        check = dict(id='finding-1', status='unresolved', promote_to='acceptance',
+                     exception=exception('criteria', prior['criteria'][0]),
                      evidence='Issue now requires unit preservation in importer.py')
-        result = dict(verdict='changes_requested', prior_review_checks=[check])
+        result = dict(verdict='changes_requested', prior_review_checks=[check],
+                      criterion_checks=[dict(criterion=prior['criteria'][0], status='violated', evidence='unit lost')])
         ledger = evidence.review_findings(prior, result)
         self.assertEqual(list(ledger), ['finding-1'])
-        self.assertEqual(ledger['finding-1']['category'], 'requirement')
+        self.assertEqual(ledger['finding-1']['category'], 'acceptance')
         self.assertEqual(ledger['finding-1']['promotion_evidence'], check['evidence'])
         self.assertEqual(ledger['finding-1']['acceptance'], item['acceptance'])
         for invalid in (dict(check, promote_to='initial'), dict(check, evidence=' '),
-                        dict(check, promote_to=None)):
+                        dict(check, promote_to=None), dict(check, exception=None), dict(check, promote_to='requirement')):
             with self.subTest(invalid=invalid), self.assertRaises(failures.Blocked):
                 evidence.review_findings(prior, dict(result, prior_review_checks=[invalid]))
         with self.assertRaises(failures.Blocked):
-            evidence.review_findings(prior, dict(verdict='changes_requested',
-                    findings=[dict(item, category='requirement', evidence=check['evidence'])]))
+            evidence.review_findings(prior, dict(result, prior_review_checks=[],
+                    findings=[dict(item, category='acceptance', exception=check['exception'], evidence=check['evidence'])]))
+
+    def test_new_blocker_requires_actual_revision_change_when_cited(self):
+        prior = dict(head='old', base='base', criteria=[], findings={})
+        item = dict(finding('broken import', 'regression'), exception=exception('revision_change'))
+        result = dict(verdict='changes_requested', findings=[item], criterion_checks=[])
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(prior, result, revision=('old', 'base'))
+        ledger = evidence.review_findings(prior, result, revision=('new', 'base'))
+        self.assertEqual(ledger['finding-1']['status'], 'unresolved')
+
+    def test_interrupted_review_keeps_criteria_even_without_findings(self):
+        row = dict(criterion='preserve rows', status='needs_evidence', evidence='test interrupted')
+        self.add_feedback(verdict='incomplete', review_completed=False, findings={},
+                          criteria=[row['criterion']], criterion_checks=[row])
+        prior = evidence.prior_review(self.state, 10)['prior_review']
+        self.assertTrue(prior['initial_pending'])
+        self.assertEqual(prior['criterion_checks'], [row])
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(prior, dict(verdict='clear', criterion_checks=[], findings=[]))
+        result = dict(verdict='clear', criterion_checks=[dict(row, status='met', evidence='rows intact')])
+        self.assertEqual(evidence.review_findings(prior, result), {})
+
+    def test_interrupted_initial_review_can_finish_scope_only_once(self):
+        first = dict(finding('first'), status='unresolved')
+        key = self.add_feedback(verdict='incomplete', review_completed=False, criteria=['original'],
+                                criterion_checks=[], findings={'finding-1': first})
+        prior = evidence.prior_review(self.state, 10)['prior_review']
+        self.assertTrue(prior['initial_pending'])
+        result = dict(verdict='changes_requested', findings=[finding('second')],
+                      criterion_checks=[dict(criterion=c, status='violated', evidence='reproduced')
+                                        for c in ('original', 'remaining')],
+                      prior_review_checks=[dict(id='finding-1', status='unresolved', evidence='still fails')])
+        items = evidence.review_findings(prior, result)
+        self.state[key].update(prior_review=prior, review_completed=True, verdict='changes_requested',
+                               criteria=['original', 'remaining'], findings=items)
+        frozen = evidence.prior_review(self.state, 10)['prior_review']
+        self.assertFalse(frozen.get('initial_pending'))
+        result['prior_review_checks'].append(dict(id='finding-2', status='resolved', evidence='fixed'))
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(frozen, dict(result, findings=[finding('third')]))
 
     def test_incomplete_review_requires_evidence_for_its_new_finding(self):
         self.check_incomplete_finding('done', 'review')
@@ -1822,7 +1961,7 @@ Path("too-late").touch()
         def review(root, review_key, task, *args, **kwargs):
             calls.append((review_key, task['review_decision']['action']))
             return dict(outcome='done', verdict='clear' if action == 'approve' else 'changes_requested',
-                        findings=[] if action == 'approve' else [finding('restore checks', 'protection')],
+                        findings=[] if action == 'approve' else [finding('restore checks')],
                         coverage='preserved' if action == 'approve' else 'weakened',
                         coverage_evidence='policy checked', report='review report'), 'logs'
         with self.local_transport():
@@ -3273,9 +3412,12 @@ Path("too-late").touch()
         prior = dict(findings=first)
         checks = [dict(id='finding-2', status='resolved', evidence='passes on new head'),
                   dict(id='finding-1', status='unresolved', evidence='still reproducible')]
-        for category in ('requirement', 'regression', 'critical', 'protection'):
+        prior['criteria'] = ['preserve saved rows']
+        for category in evidence.BLOCKER_CATEGORIES:
             result = dict(verdict='changes_requested', prior_review_checks=checks,
-                          findings=[finding('new defect', category), finding('style suggestion', 'follow_up')])
+                          findings=[dict(finding('new defect', category), exception=exception(basis=prior['criteria'][0])),
+                                    finding('style suggestion', 'follow_up')])
+            result['criterion_checks'] = [dict(criterion=prior['criteria'][0], status='violated', evidence='lost row')]
             items = evidence.review_findings(prior, result)
             self.assertEqual(items['finding-2']['acceptance'], first['finding-2']['acceptance'])
             self.assertEqual(items['finding-3']['category'], category)
@@ -3618,6 +3760,26 @@ Path("too-late").touch()
         self.assertEqual(list(self.state.values())[-1]['reason'], 'base_limit')
         self.assertTrue(all(r['role'] == 'reviewer' and not r['review_verified'] for r in self.state.values()))
 
+    def test_base_change_invalidates_merge_but_keeps_completed_review_scope(self):
+        for criteria in ([], ['preserve rows']):
+            with self.subTest(criteria=criteria):
+                key = self.add_feedback(verdict='clear', review_verified=True, findings={}, criteria=criteria,
+                                        criterion_checks=[], merge_attempted=True)
+                record = self.state[key]
+                worker.recover_base(self.root, key, record, self.state)
+                self.assertFalse(record['review_verified'])
+                self.assertNotIn('merge_attempted', record)
+                self.assertEqual(record['verdict'], 'incomplete')
+                prior = evidence.prior_review(self.state, 10)['prior_review']
+                self.assertFalse(prior.get('initial_pending'))
+                self.assertEqual(prior['criteria'], criteria)
+                result = dict(verdict='changes_requested', findings=[finding('new')],
+                              criterion_checks=[dict(criterion=c, status='met', evidence='passed') for c in criteria])
+                with self.assertRaises(failures.Blocked):
+                    evidence.review_findings(prior, result)
+                result['findings'] = [dict(finding('new', 'security'), exception=exception('mandatory_check'))]
+                self.assertIn('finding-1', evidence.review_findings(prior, result))
+
     def test_review_only_base_recovery_survives_one_stale_detail(self):
         self.make_repo()
         context.PROJECT['auto_merge'] = False
@@ -3638,6 +3800,8 @@ Path("too-late").touch()
             self.run_worker(review)
             previous, = self.state.values()
             self.assertTrue(previous['obsolete_base'])
+            prior = evidence.prior_review(self.state, 10)['prior_review']
+            self.assertFalse(prior.get('initial_pending'))
             (key, fresh), = self.candidate()
             api = self.api
             bases = iter([old_base])

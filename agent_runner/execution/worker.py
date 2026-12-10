@@ -225,6 +225,9 @@ def recover_base(root, key, record, state):
         record.update(initial_base=base, base_recoveries=next_base_recovery(record), status='retry_pending')
     elif record['role'] == 'reviewer':
         archive(root, key, dict(record, reason='base_changed'))
+        if record.get('review_verified') or evidence.review_feedback(record):
+            record['findings'] = evidence.findings(record)
+            record['review_scope_complete'] = True
         record.update(obsolete_base=True, verdict='incomplete', review_verified=False, review_completed=False)
         record.pop('coverage', None)
         record.pop('merge_attempted', None)
@@ -382,7 +385,13 @@ def agent_result(root, key, state, path, slot, **phase):
             record['verdict'] = 'incomplete'
         record['prior_review_checks'] = result.get('prior_review_checks', [])
         try:
-            record['findings'] = evidence.review_findings(record.get('prior_review'), result)
+            prior = record.get('prior_review')
+            record['findings'] = evidence.review_findings(prior, result, revision=(record['head'], record['base']))
+            record['criterion_checks'] = result.get('criterion_checks', [])
+            criteria = list((prior or {}).get('criteria', []))
+            if not prior or prior.get('initial_pending'):
+                criteria.extend(row['criterion'] for row in record['criterion_checks'] if row['criterion'] not in criteria)
+            record['criteria'] = criteria
         except failures.Blocked:
             record['verdict'] = 'incomplete'
             raise
@@ -404,6 +413,9 @@ def agent_result(root, key, state, path, slot, **phase):
         if code == 'environment':
             block_environment(record, path, result, editing=phase.get('rework_phase') == 'edit')
         raise failures.Blocked(code if code in failures.REASONS else 'agent', result.get('report'))
+    # A later base change invalidates merge evidence but cannot reopen the initial review.
+    if record['role'] == 'reviewer':
+        record['review_scope_complete'] = verification.review_has_coverage(record) or evidence.has_change_request(record)
     return result
 
 
@@ -1049,7 +1061,8 @@ def once(root, queue_id=None):
                         record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)
-                    record.pop('findings', None)
+                    for field in ('findings', 'criteria', 'criterion_checks', 'review_scope_complete'):
+                        record.pop(field, None)
                     record['stage'] = 'review'
                 execute_verified(root, key, state, slot)
                 if task['role'] == 'reviewer':
@@ -1125,7 +1138,8 @@ def once(root, queue_id=None):
             if isinstance(exc, failures.GitHubConnectionError):
                 defer_network(record, exc)
                 return
-            if record['role'] == 'reviewer' and record.get('findings') and not record.get('review_completed'):
+            if record['role'] == 'reviewer' and (
+                    record.get('findings') or record.get('criteria')) and not record.get('review_completed'):
                 record['verdict'] = 'incomplete'
             reason = getattr(exc, 'code', None)
             if reason not in failures.REASONS:
