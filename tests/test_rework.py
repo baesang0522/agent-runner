@@ -3760,6 +3760,26 @@ Path("too-late").touch()
         self.assertEqual(list(self.state.values())[-1]['reason'], 'base_limit')
         self.assertTrue(all(r['role'] == 'reviewer' and not r['review_verified'] for r in self.state.values()))
 
+    def test_base_change_invalidates_merge_but_keeps_completed_review_scope(self):
+        for criteria in ([], ['preserve rows']):
+            with self.subTest(criteria=criteria):
+                key = self.add_feedback(verdict='clear', review_verified=True, findings={}, criteria=criteria,
+                                        criterion_checks=[], merge_attempted=True)
+                record = self.state[key]
+                worker.recover_base(self.root, key, record, self.state)
+                self.assertFalse(record['review_verified'])
+                self.assertNotIn('merge_attempted', record)
+                self.assertEqual(record['verdict'], 'incomplete')
+                prior = evidence.prior_review(self.state, 10)['prior_review']
+                self.assertFalse(prior.get('initial_pending'))
+                self.assertEqual(prior['criteria'], criteria)
+                result = dict(verdict='changes_requested', findings=[finding('new')],
+                              criterion_checks=[dict(criterion=c, status='met', evidence='passed') for c in criteria])
+                with self.assertRaises(failures.Blocked):
+                    evidence.review_findings(prior, result)
+                result['findings'] = [dict(finding('new', 'security'), exception=exception('mandatory_check'))]
+                self.assertIn('finding-1', evidence.review_findings(prior, result))
+
     def test_review_only_base_recovery_survives_one_stale_detail(self):
         self.make_repo()
         context.PROJECT['auto_merge'] = False
@@ -3780,6 +3800,8 @@ Path("too-late").touch()
             self.run_worker(review)
             previous, = self.state.values()
             self.assertTrue(previous['obsolete_base'])
+            prior = evidence.prior_review(self.state, 10)['prior_review']
+            self.assertFalse(prior.get('initial_pending'))
             (key, fresh), = self.candidate()
             api = self.api
             bases = iter([old_base])

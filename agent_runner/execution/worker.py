@@ -225,6 +225,9 @@ def recover_base(root, key, record, state):
         record.update(initial_base=base, base_recoveries=next_base_recovery(record), status='retry_pending')
     elif record['role'] == 'reviewer':
         archive(root, key, dict(record, reason='base_changed'))
+        if record.get('review_verified') or evidence.review_feedback(record):
+            record['findings'] = evidence.findings(record)
+            record['review_scope_complete'] = True
         record.update(obsolete_base=True, verdict='incomplete', review_verified=False, review_completed=False)
         record.pop('coverage', None)
         record.pop('merge_attempted', None)
@@ -410,6 +413,9 @@ def agent_result(root, key, state, path, slot, **phase):
         if code == 'environment':
             block_environment(record, path, result, editing=phase.get('rework_phase') == 'edit')
         raise failures.Blocked(code if code in failures.REASONS else 'agent', result.get('report'))
+    # A later base change invalidates merge evidence but cannot reopen the initial review.
+    if record['role'] == 'reviewer':
+        record['review_scope_complete'] = verification.review_has_coverage(record) or evidence.has_change_request(record)
     return result
 
 
@@ -1055,7 +1061,7 @@ def once(root, queue_id=None):
                         record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)
-                    for field in ('findings', 'criteria', 'criterion_checks'):
+                    for field in ('findings', 'criteria', 'criterion_checks', 'review_scope_complete'):
                         record.pop(field, None)
                     record['stage'] = 'review'
                 execute_verified(root, key, state, slot)

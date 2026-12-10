@@ -32,12 +32,15 @@ def review_time(record):
             or record.get('started_at') or record.get('finished_at') or '')
 
 
-def review_feedback(record):
-    return (record.get('role') == 'reviewer' and record.get('review_completed')
-            and record.get('verdict') == 'changes_requested'
+def has_change_request(record):
+    return (record.get('verdict') == 'changes_requested'
             and record.get('coverage') in ('weakened', 'preserved')
             and all(isinstance(record.get(k), str) and record[k].strip()
                     for k in ('report', 'coverage_evidence')))
+
+
+def review_feedback(record):
+    return record.get('role') == 'reviewer' and record.get('review_completed') and has_change_request(record)
 
 
 def feedback(state, pr, head, *, for_re_review=False):
@@ -86,10 +89,11 @@ def prior_review(state, pr):
         incomplete_items = review.get('verdict') == 'incomplete' and (
             review.get('findings') or (review.get('findings') == {} and review.get('criteria')))
         prior_clear = review.get('verdict') == 'clear' and (review.get('review_verified') or review.get('repair_requested'))
-        if review_feedback(review) or prior_clear or incomplete_items:
+        complete = review.get('review_scope_complete')
+        if complete or review_feedback(review) or prior_clear or incomplete_items:
             # An interrupted first pass can have findings before the full scope is known.
             parent = review.get('prior_review') or {}
-            pending = bool(incomplete_items and 'criterion_checks' in review
+            pending = bool(not complete and incomplete_items and 'criterion_checks' in review
                            and (not parent or parent.get('initial_pending')))
             previous.append(dict(initial_pending=pending, review_key=key, head=review['head'], base=review['base'],
                                  review_time=review_time(review), findings=findings(review),
