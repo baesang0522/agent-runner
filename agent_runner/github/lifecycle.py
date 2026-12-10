@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from agent_runner.execution import evidence
+from agent_runner.execution import checks, evidence
 from agent_runner.github import cleanup as worktrees, client as github, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import context
@@ -37,6 +37,8 @@ def finalize(root, key, state):
             raise failures.Blocked('review')
         if not task.get('review_verified') or not verification.review_has_coverage(task):
             raise failures.Blocked('review')
+        if checks.enabled() and not checks.same_result(task, task['head'], task['base']):
+            raise failures.Blocked('tests', '현재 head·base SHA의 러너 필수 검증 결과가 필요합니다.')
         if selection.superseded_review(key, state):
             raise failures.Blocked('review', '같은 PR과 SHA에 더 최근의 독립 검토가 있어 이전 판정으로 병합할 수 없다.')
         if evidence.missing_finding_review(task, state):

@@ -1,5 +1,9 @@
 """등록된 명령만 실행하고 최종 커밋의 검증 근거를 만든다."""
+from contextlib import contextmanager
+import json
 import os
+from pathlib import Path
+import sys
 import time
 import uuid
 
@@ -28,21 +32,29 @@ def planned_rows(record):
                 or not item['result'].strip()):
             return None
         rows.append(dict(item, head=tx['commit'], status='passed'))
-    rows.extend(dict(id=f'command-{i}', command=command, head=tx['commit'], status='passed', result='exit 0')
-                for i, command in enumerate(tests, 1))
+    rows.extend(command_rows(tx['commit']))
     return None if evidence.problems(record['targets'], rows, tx['commit']) else rows
 
 
-def sandbox(path):
+def command_rows(head):
+    return [dict(id=f'command-{i}', command=command, head=head, status='passed', result='exit 0')
+            for i, command in enumerate(commands()['tests'], 1)]
+
+
+def sandbox(path, cache=None):
     # A fresh profile name prevents a project profile from adding writable roots.
     name = 'runner_' + uuid.uuid4().hex
     profile = 'permissions.' + name
+    filesystem = {':root': 'read', ':project_roots': 'write', ':tmpdir': 'write', ':slash_tmp': 'write'}
+    if cache is not None:
+        filesystem[str(cache)] = 'write'
+    table = ','.join(f'{json.dumps(key)}={json.dumps(access)}' for key, access in filesystem.items())
     return ['codex', 'sandbox', '-C', str(path), '--permission-profile', name, '--include-managed-config',
-            '-c', profile + '.filesystem={":root"="read",":project_roots"="write",":tmpdir"="write",":slash_tmp"="write"}',
+            '-c', f'{profile}.filesystem={{{table}}}',
             '-c', profile + '.network.enabled=true', '--']
 
 
-def dry_run(path, ref):
+def dry_run(path, ref, expected_remote=None):
     hooks = rework.hook_directory(path)
     executable = 'yes' if os.access(hooks / 'pre-push', os.X_OK) else 'no'
     guard = """url=$(git remote get-url --push --all origin)
@@ -56,47 +68,65 @@ fi
 shift 3
 exec git "$@"
 """
+    lease = [f'--force-with-lease={ref.split(":", 1)[1]}:{expected_remote}'] if expected_remote is not None else []
     return ['/bin/sh', '-ec', guard, 'dry-run', f'https://github.com/{context.REPO}.git', str(hooks),
-            executable, 'push', '--dry-run', '--no-follow-tags', 'origin', ref]
+            executable, 'push', '--dry-run', '--no-follow-tags', *lease, 'origin', ref]
 
 
-def verify(root, key, state, path, slot, rows):
-    record = state[key]
-    tx = record['transaction']
-    head = tx['commit']
-    folder = root / 'reports' / key / str(time.time_ns())
-    folder.mkdir(parents=True)
-    record['report_dir'] = str(folder)
-    config = settings.read(context.MAIL_ROOT or root)
-    deadline = time.monotonic() + context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
-    configured = commands()
-    steps = [('setup', ['/bin/bash', '-eo', 'pipefail', '-c', cmd]) for cmd in configured['setup']]
-    steps.extend(('test', ['/bin/bash', '-eo', 'pipefail', '-c', cmd]) for cmd in dict.fromkeys(configured['tests']))
-    ref = f"{head}:refs/heads/codex/issue-{record['number']}-local-agent"
-    steps.append(('push', dry_run(path, ref)))
-    push_retries = 0
-    results = []
-    logs = {}
-    with codex.rework_environment(root, record) as source:
-        env = {k: source[k] for k in ('HOME', 'CODEX_HOME', 'PATH', 'USER', 'LANG', 'LC_ALL', 'TMPDIR',
+def enabled():
+    return bool(commands()['tests'])
+
+
+@contextmanager
+def environment(root, record):
+    repository.check_state_location(root)
+    if context.MAIL_ROOT and context.MAIL_ROOT != root:
+        repository.check_state_location(context.MAIL_ROOT)
+    # The verifier gets its own editable environment and shares only the project's package cache.
+    cache = root / 'caches' / 'uv'
+    if cache.resolve() != cache:
+        raise failures.Blocked('environment', '프로젝트 uv 캐시 경로에 심볼릭 링크가 있습니다.')
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with codex.task_environment(record) as source:
+        env = {key: source[key] for key in ('HOME', 'CODEX_HOME', 'PATH', 'USER', 'LANG', 'LC_ALL', 'TMPDIR',
                'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
                'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'GH_PROMPT_DISABLED', 'PYTHONDONTWRITEBYTECODE',
-               'UV_PROJECT_ENVIRONMENT', 'UV_CACHE_DIR', 'RUFF_CACHE_DIR') if k in source}
+               'UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR') if key in source}
+        env.update(UV_CACHE_DIR=str(cache), XDG_CACHE_HOME=str(Path(env['UV_PROJECT_ENVIRONMENT']).parent / 'cache'))
+        yield env, cache
+
+
+def configured_steps(configured):
+    return [(kind, ['/bin/bash', '-eo', 'pipefail', '-c', command])
+            for kind, commands_for_step in (('setup', configured['setup']), ('test', dict.fromkeys(configured['tests'])))
+            for command in commands_for_step]
+
+
+def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None, before_push=None):
+    record = state[key]
+    folder = root / 'reports' / key / str(time.time_ns())
+    folder.mkdir(parents=True)
+    config = settings.read(context.MAIL_ROOT or root)
+    deadline = time.monotonic() + context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
+    push_retries = 0
+    results = []
+    with environment(root, record) as (env, cache):
         for index, (kind, argv) in enumerate(steps):
             if not system.on_ac_power():
                 raise failures.Blocked('power')
             if time.monotonic() >= deadline:
                 raise failures.Blocked('timeout')
-            if kind == 'push':
-                selection.rework_pr(record, refresh_base=True)
-            repository.check_rework_tree(root, record, head)
+            if kind == 'push' and before_push:
+                before_push()
+            if check_tree:
+                check_tree()
             log_path = folder / f'{index}-{kind}.log'
             started = time.monotonic()
             with log_path.open('w') as log:
-                code = codex.supervised(root, key, state, slot, sandbox(path) + argv, env, log, deadline)
+                code = codex.supervised(root, key, state, slot, sandbox(path, cache) + argv, env, log, deadline)
             result = dict(kind=kind, argv=argv, exit_code=code, seconds=time.monotonic() - started, log=str(log_path))
             results.append(result)
-            storage.save(folder / 'result.json', dict(head=head, base=record['base'], steps=results))
+            storage.save(folder / 'result.json', dict(head=head, base=record.get('base'), steps=results))
             if code:
                 with log_path.open('rb') as log:
                     log.seek(max(0, os.fstat(log.fileno()).st_size - 4096))
@@ -106,19 +136,99 @@ def verify(root, key, state, path, slot, rows):
                         and tail.startswith("fatal: unable to access 'https://github.com/")
                         and any(error in tail for error in ('Could not resolve host:', 'Failed to connect to github.com'))):
                     if push_retries >= 2:
-                        raise failures.Blocked('operation', f'원격 연결 재시도 실패. 검증부터 재개해 줘. {log_path}')
+                        raise failures.Blocked('operation', f'원격 연결 재시도 한도에 도달했습니다. {log_path}')
                     push_retries += 1
                     time.sleep(push_retries)
                     steps.append((kind, argv))
                     continue
-                tx['failure'] = dict(result, diagnostic=tail)
+                if record.get('transaction'):
+                    record['transaction']['failure'] = dict(result, diagnostic=tail)
                 record['failed_checks'] = [dict(id=kind, head=head, status='failed', command=argv, result=str(log_path))]
                 storage.save_task(root, key, record)
-                raise failures.Blocked('tests', f'{kind} 실패 (exit {code}). {log_path}')
-            if kind == 'test':
-                logs[argv[-1]] = log_path
+                reason = 'environment' if kind == 'preflight' else 'tests'
+                message = f'{kind} 실패 (exit {code}). {log_path}'
+                if kind == 'test' and record.get('local_candidate'):
+                    message += '\nretry는 같은 SHA에서 검증만 다시 실행합니다. 코드 수정이 필요하면 retry --repair-code를 사용하세요.'
+                raise failures.Blocked(reason, message)
+            if check_tree:
+                check_tree()
     record.pop('failed_checks', None)
+    return folder, results
+
+
+def preflight(root, key, state, path, slot):
+    # Exercise the actual verifier sandbox without running project code or installing dependencies.
+    script = """import os, shutil, sys, tempfile
+from pathlib import Path
+for name in ('UV_CACHE_DIR', 'UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR', 'XDG_CACHE_HOME'):
+    path = Path(os.environ[name])
+    directory = path if name == 'UV_CACHE_DIR' else path.parent
+    with tempfile.TemporaryFile(dir=directory) as probe:
+        probe.write(b'runner')
+for tool in sys.argv[1:]:
+    if not shutil.which(tool):
+        raise SystemExit(f'필수 도구를 실행할 수 없습니다. {tool}')
+"""
+    argv = [sys.executable, '-I', '-S', '-c', script, *context.PROJECT.get('tools', [])]
+    run_steps(root, key, state, path, slot, None, [('preflight', argv)])
+
+
+def committed_tree(root, record, path, head):
+    git_dir = Path(system.run('git', 'rev-parse', '--path-format=absolute', '--git-common-dir', cwd=path))
+    branch = system.run('git', 'branch', '--show-current', cwd=path)
+    expected = f'codex/issue-{record["number"]}-local-agent' if record['role'] == 'coder' else ''
+    actual = system.run('git', 'rev-parse', 'HEAD', cwd=path)
+    if (path.resolve() != path or path.parent != root / 'worktrees' or branch != expected or actual != head
+            or git_dir.resolve() != (root / 'repository' / '.git').resolve()):
+        raise failures.Blocked('sha', '필수 검증에 지정한 Worktree·브랜치·커밋과 일치하지 않습니다.')
+    repository.check_git_operation(Path(system.run('git', 'rev-parse', '--absolute-git-dir', cwd=path)))
+    repository.check_visible_index(path)
+    if system.run('git', 'status', '--porcelain=v1', '--untracked-files=all', cwd=path):
+        raise failures.Blocked('tests', '필수 검증 전에 커밋되지 않은 변경을 확인해 주세요.')
+
+
+def same_result(record, head, base):
+    result = record.get('runner_checks', {})
+    return (result.get('head'), result.get('base'), result.get('commands')) == (head, base, commands())
+
+
+def registered(root, key, state, path, slot, head, base, *, push_ref=None, push_remote=None):
+    record = state[key]
+    committed_tree(root, record, path, head)
+    hook = rework.push_hook_state(path) if push_ref else None
+    previous = record.get('runner_checks', {})
+    if same_result(record, head, base) and (not push_ref or
+            (previous.get('push_ref'), previous.get('push_hook'), previous.get('push_remote'))
+            == (push_ref, hook, push_remote)):
+        return
+    configured = commands()
+    record.pop('runner_checks', None)
+    storage.save_task(root, key, record)
+    steps = configured_steps(configured)
+    if push_ref:
+        steps.append(('push', dry_run(path, push_ref, push_remote)))
+    folder, _ = run_steps(root, key, state, path, slot, head, steps,
+                          check_tree=lambda: committed_tree(root, record, path, head))
+    if push_ref and rework.push_hook_state(path) != hook:
+        raise failures.Blocked('tests', '필수 검증 중 pre-push 훅이 변경됐습니다.')
+    record['runner_checks'] = dict(head=head, base=base, commands=configured, report_dir=str(folder),
+                                   push_ref=push_ref, push_hook=hook, push_remote=push_remote)
+    storage.save_task(root, key, record)
+
+
+def verify(root, key, state, path, slot, rows):
+    record = state[key]
+    tx = record['transaction']
+    head = tx['commit']
+    ref = f"{head}:refs/heads/codex/issue-{record['number']}-local-agent"
+    steps = configured_steps(commands()) + [('push', dry_run(path, ref))]
+    folder, results = run_steps(root, key, state, path, slot, head, steps,
+                                check_tree=lambda: repository.check_rework_tree(root, record, head),
+                                before_push=lambda: selection.rework_pr(record, refresh_base=True))
+    logs = {step['argv'][-1]: step['log'] for step in results if step['kind'] == 'test'}
     for row in rows:
         row['result'] += f" / 최종 검사 exit 0 ({logs[row['command']]})"
-    record['report'] = tx['edit_report'] + f'\n최종 검사 및 push dry-run 통과 {head} ({folder})'
+    record['runner_checks'] = dict(head=head, base=record['base'], commands=commands(), report_dir=str(folder))
+    record['report_dir'] = str(folder)
+    record['report'] = tx.get('edit_report', record.get('report', '')) + f'\n최종 검사 및 push dry-run 통과 {head} ({folder})'
     return dict(tested_head=head, tests_passed=True, push_dry_run_passed=True, checks=rows)

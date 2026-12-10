@@ -1,0 +1,213 @@
+"""러너가 작업 커밋의 필수 검증과 게시를 이어서 처리하는 경로."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from agent_runner.execution import checks, codex, worker
+from agent_runner.github import client, repository, selection, verification
+from agent_runner.projects import context
+from agent_runner.runtime import errors, state as storage, system
+
+
+class RequiredChecksTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.repo = self.root / 'repository'
+        self.repo.mkdir()
+        self.git(self.repo, 'init', '-q', '-b', 'main')
+        self.git(self.repo, 'config', 'user.email', 'test@example.invalid')
+        self.git(self.repo, 'config', 'user.name', 'Test')
+        self.git(self.repo, 'remote', 'add', 'origin', 'https://github.com/example/project.git')
+        self.git(self.repo, 'commit', '--allow-empty', '-qm', 'initial')
+        self.base = self.git(self.repo, 'rev-parse', 'HEAD')
+        self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
+        self.branch = 'codex/issue-9-local-agent'
+        self.path = self.root / 'worktrees' / 'issue-9'
+        self.git(self.repo, 'worktree', 'add', '-qb', self.branch, str(self.path))
+        self.setup = 'mkdir "$UV_PROJECT_ENVIRONMENT" && touch "$UV_PROJECT_ENVIRONMENT/prepared"'
+        self.test = 'test -f "$UV_PROJECT_ENVIRONMENT/prepared" && test -f code.py'
+        context.set_project(dict(repo='example/project', actor='example', base_branch='main',
+                                 required_checks=[], setup_commands=[self.setup], test_commands=[self.test]))
+        self.key = 'issue-9'
+        self.record = dict(role='coder', number=9, grant=10)
+        self.state = {self.key: self.record}
+        self.events = []
+        self.remote = ''
+        self.pull = None
+        self.fail_preflight = False
+        self.fail_test = False
+        self.move_head = False
+        self.fail_push = False
+
+    def git(self, path, *args):
+        return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
+
+    def agent(self, root, key, state, path, slot):
+        self.events.append('agent')
+        if self.record['role'] == 'coder':
+            text = 'print("repaired")\n' if self.record.get('repair_from') else 'print("test")\n'
+            (path / 'code.py').write_text(text)
+            self.git(path, 'add', 'code.py')
+            self.git(path, 'commit', '-qm', 'fix: 변경 추가')
+        self.record['report'] = '검증 대상 코드'
+
+    def supervised(self, root, key, state, slot, args, env, log, deadline):
+        argv = args[args.index('--') + 1:]
+        self.assertEqual(args[:2], ['codex', 'sandbox'])
+        self.assertIn('--include-managed-config', args)
+        self.assertNotIn('GH_TOKEN', env)
+        self.assertEqual(env['UV_CACHE_DIR'], str(root / 'caches' / 'uv'))
+        self.assertNotEqual(Path(env['UV_PROJECT_ENVIRONMENT']).parent, Path(env['UV_CACHE_DIR']).parent)
+        if '--dry-run' in argv:
+            self.events.append('dry-run')
+            self.assertIn(f'--force-with-lease=refs/heads/{self.branch}:{self.remote}', argv)
+            self.assertTrue((Path(env['UV_PROJECT_ENVIRONMENT']) / 'prepared').is_file())
+            return 0
+        if argv[-1] == self.setup:
+            self.events.append('setup')
+        elif argv[-1] == self.test:
+            self.events.append('test')
+            if self.fail_test:
+                return 1
+        else:
+            self.events.append('preflight')
+            if self.fail_preflight:
+                return 1
+        code = subprocess.run(argv, cwd=self.path, env=env, stdout=log, stderr=log).returncode
+        if argv[-1] == self.test and self.move_head:
+            self.git(self.path, 'commit', '--allow-empty', '-qm', 'unexpected')
+        return code
+
+    def invoke(self):
+        run = system.run
+
+        def transport(*args, **kwargs):
+            if args[:3] == ('git', 'ls-remote', '--heads'):
+                return f'{self.remote}\trefs/heads/{self.branch}' if self.remote else ''
+            if args[:2] == ('git', 'push'):
+                self.events.append('push')
+                self.assertIn(f'--force-with-lease=refs/heads/{self.branch}:{self.remote}', args)
+                if self.fail_push:
+                    raise RuntimeError('push failed')
+                self.remote = args[-1].split(':', 1)[0]
+                return ''
+            if args[:3] == ('gh', 'pr', 'create'):
+                self.events.append('pr')
+                self.pull = dict(number=12, state='open', draft=False, user={'login': 'example'},
+                                 body=Path(args[-1]).read_text(), base={'ref': 'main', 'sha': self.base},
+                                 head={'ref': self.branch, 'sha': self.remote, 'repo': {'full_name': context.REPO}})
+                return ''
+            return run(*args, **kwargs)
+
+        with (patch.object(repository, 'check_state_location'),
+              patch.object(repository, 'prepare', return_value=self.path),
+              patch.object(selection, 'validate'),
+              patch.object(selection, 'current_base', return_value=self.base),
+              patch.object(client, 'pages', side_effect=lambda query: [self.pull] if self.pull else []),
+              patch.object(worker, 'agent_result', side_effect=self.agent),
+              patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(system, 'run', side_effect=transport),
+              patch.object(codex, 'supervised', side_effect=self.supervised),
+              patch.dict(os.environ, GH_TOKEN='test')):
+            worker.execute_verified(self.root, self.key, self.state, None)
+
+    def test_local_commit_is_verified_before_push_and_pr(self):
+        self.invoke()
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.record['head'], self.remote)
+        self.assertEqual(self.record['pr'], 12)
+        self.assertIn('Closes #9', self.pull['body'])
+        self.assertTrue(checks.same_result(self.record, self.remote, self.base))
+
+    def test_verifier_rejects_runner_state_in_the_sandbox_temporary_root(self):
+        with self.assertRaises(errors.Blocked) as raised:
+            checks.preflight(self.root, self.key, self.state, self.path, None)
+        self.assertEqual(raised.exception.code, 'permission')
+        self.assertFalse((self.root / 'caches').exists())
+
+    def test_environment_failure_stops_before_coder(self):
+        self.fail_preflight = True
+        with self.assertRaises(errors.Blocked) as raised:
+            self.invoke()
+        self.assertEqual(raised.exception.code, 'environment')
+        self.assertEqual(self.events, ['preflight'])
+        self.assertNotIn('local_candidate', self.record)
+
+    def test_failed_test_resumes_without_coder_or_publishing_unverified_head(self):
+        self.fail_test = True
+        with self.assertRaises(errors.Blocked) as raised:
+            self.invoke()
+        self.assertEqual(raised.exception.code, 'tests')
+        saved = self.record['local_candidate']
+        self.assertFalse(self.remote)
+        self.assertIsNone(self.pull)
+
+        self.fail_test = False
+        self.invoke()
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertEqual(saved, self.remote)
+
+    def test_explicit_repair_creates_and_verifies_a_successor(self):
+        self.fail_test = True
+        with self.assertRaises(errors.Blocked):
+            self.invoke()
+        rejected = self.record['local_candidate']
+        self.record.update(status='blocked', reason='tests')
+        storage.save(self.root / 'state.json', self.state)
+
+        worker.retry(self.root, self.key, repair_code=True)
+        self.state = storage.load_state(self.root)
+        self.record = self.state[self.key]
+        self.assertEqual(self.record['repair_from'], rejected)
+        self.assertEqual(self.record['repair_checks'][0]['head'], rejected)
+        self.assertFalse(self.record['local_candidate'])
+        self.fail_test = False
+        self.invoke()
+
+        self.assertEqual(self.events.count('agent'), 2)
+        self.assertNotEqual(self.remote, rejected)
+        self.assertEqual(self.git(self.path, 'rev-parse', 'HEAD^'), rejected)
+        self.assertTrue(checks.same_result(self.record, self.remote, self.base))
+
+    def test_remote_tip_change_requires_new_hook_evidence(self):
+        self.fail_push = True
+        with self.assertRaisesRegex(RuntimeError, 'push failed'):
+            self.invoke()
+        self.assertEqual(self.record['runner_checks']['push_remote'], '')
+        self.remote = self.base
+        self.fail_push = False
+        self.events.clear()
+
+        self.invoke()
+
+        self.assertEqual(self.events, ['setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.record['runner_checks']['push_remote'], self.base)
+
+    def test_head_changed_by_test_cannot_be_published(self):
+        self.move_head = True
+        with self.assertRaises(errors.Blocked) as raised:
+            self.invoke()
+        self.assertEqual(raised.exception.code, 'sha')
+        self.assertFalse(self.remote)
+        self.assertNotIn('runner_checks', self.record)
+
+    def test_reviewer_gets_runner_results_from_exact_revision(self):
+        self.invoke()
+        self.path = self.root / 'worktrees' / 'pr-12-review'
+        self.git(self.repo, 'worktree', 'add', '--detach', str(self.path), self.remote)
+        self.key = 'review'
+        self.record = self.state[self.key] = dict(role='reviewer', number=12, head=self.remote, base=self.base)
+        self.events.clear()
+
+        with patch.object(verification, 'verify_result', return_value={}):
+            self.invoke()
+        self.assertEqual(self.events, ['preflight', 'setup', 'test', 'agent'])
+        self.assertTrue(checks.same_result(self.record, self.remote, self.base))
+        self.assertFalse(checks.same_result(self.record, self.remote, 'a' * 40))
+        context.PROJECT['test_commands'] = ['false']
+        self.assertFalse(checks.same_result(self.record, self.remote, self.base))

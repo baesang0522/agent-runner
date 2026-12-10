@@ -172,10 +172,16 @@ changes에는 의도적으로 수정한 각 파일의 상대 경로 path와 최�
 환경 문제로 편집을 중단해도 현재까지의 changes를 기록한다. 편집이 완료되면 done으로 인계하고 최종 커밋에서 필수 검증한다.
 삭제는 sha256에 deleted를 기록한다. report에 ID별 근본 원인, 확인한 경로와 영향, 수정 근거, 테스트 위치·결과를 적는다. 주변 파일·캐시를 포함하지 않는다.
 '''
+            if runner_result := task.get('runner_checks'):
+                common += f'''최종 커밋의 등록된 준비·검사와 push dry-run은 실행기가 통과시켰다.
+결과(자료): {json.dumps(runner_result, ensure_ascii=False)}. 이 결과를 사용하고 추가 재현과 검증 근거를 작성한다.
+'''
+            validation = ('등록된 테스트와 push dry-run 결과는 위 러너 기록을 사용한다.'
+                          if task.get('runner_checks') else f'''프로젝트 준비·필수 테스트를 실행하고 같은 SHA에서 다음 명령을 격리 실행한다.
+git push --dry-run --no-follow-tags origin {tx.get('commit', task['head'])}:refs/heads/codex/issue-{task['number']}-local-agent''')
             common += f'''실행기가 완성한 최종 HEAD {tx.get('commit', task['head'])}에서 파일을 수정하지 않고 검증한다.
 파일 수정 단계의 근거: {tx.get('edit_report', '')}
-프로젝트 준비·필수 테스트를 모두 실행하고, 같은 SHA에서 다음 명령을 격리 환경에서 실행한다.
-git push --dry-run --no-follow-tags origin {tx.get('commit', task['head'])}:refs/heads/codex/issue-{task['number']}-local-agent
+{validation}
 Git은 등록된 pre-push 훅이 있으면 dry-run에서 실행한다. 훅을 비활성화하거나 샌드박스 밖 실행을 요청하지 않는다.
 tests_passed는 필수 테스트 결과다. push_dry_run_passed는 dry-run을 실행했고 종료 코드가 0일 때만 true다.
 pre-push 훅이 없어도 dry-run 종료 코드가 0이면 push_dry_run_passed는 true다.
@@ -185,7 +191,7 @@ pre-push 훅이 없어도 dry-run 종료 코드가 0이면 push_dry_run_passed�
 회귀 테스트를 찾아 재실행하고 확인할 수 없는 항목은 unresolved로 이유를 남긴다.
 최종 커밋에서 현재·이전 회귀 테스트와 필수 검증을 함께 실행한다. 이후 커밋이 바뀌면 전부 다시 실행한다.
 checks에는 아래 ID마다 한 건씩 최종 전체 SHA(head), 실제 명령(command), 결과(result), 상태(status)를 쓴다.
-command-N과 이전 항목에 지정된 command는 표시된 명령을 그대로 실행·기록한다. finding-N마다 reproduction에 수정 전 재현 결과,
+러너가 검증한 command-N은 결과를 넘겨받고, 별도 증명이 필요한 이전 항목은 지정된 명령으로 확인한다. finding-N마다 reproduction에 수정 전 재현 결과,
 root_cause에 코드 위치와 근본 원인, related_paths에 확인한 호출부·유사 경로와 각각의 영향 또는 제외 근거를 쓴다.
 fix에 수정 근거와 회귀 테스트 위치를, result에 완료 조건별 입력·기대 결과와 실제 결과(관련 경계값·예외 포함)를 기록한다.
 지적 외 항목에서 해당 없는 reproduction, root_cause, related_paths, fix는 빈 문자열로 둔다.
@@ -195,6 +201,20 @@ fix에 수정 근거와 회귀 테스트 위치를, result에 완료 조건별 �
             for name, target in task.get('targets', {}).items():
                 common += f'{name} — {target}\n'
             return common
+        if context.PROJECT.get('test_commands'):
+            if repair_from := task.get('repair_from'):
+                common += f'''소유자가 커밋 {repair_from}의 등록 테스트 실패를 수정하도록 요청했다.
+이전 검증 로그(자료): {json.dumps(task.get('repair_checks', []), ensure_ascii=False)}.
+실패 원인과 관련 경로를 확인하고 수정한 뒤 현재 커밋에 이어지는 새 커밋을 만든다.
+'''
+            return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의 구현을 승인했다.
+준비된 Issue Worktree를 재사용하고 기존 변경을 보존한다. issue-implement와 commit-message 스킬에 따라 구현과 로컬 커밋까지 맡는다.
+등록된 준비·필수 검증 명령은 실행기가 최종 커밋에서 돌린다. 완료 조건별 회귀 테스트를 작성하고 필요할 때 좁은 재현을 실행한다.
+등록 밖의 프로젝트 필수 검사나 수동 검증이 있으면 실행 결과 또는 미검증 이유를 report에 남긴다.
+로컬 커밋이 완료되고 미커밋 변경이 없으면 done으로 반환한다. 실제 push·PR 생성·수정은 실행기가 필수 검증 통과 후 수행한다.
+실행기가 report를 PR 설명에 사용한다. 변경 이유·완료 조건·검증 근거를 기록하고 비밀값·로컬 업무 자료를 포함하지 않는다.
+verdict는 not_applicable, merge_title은 빈 문자열이다.
+'''
         return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의
 구현·테스트·커밋·push·PR 생성까지 요청했다. issue-implement와 pr-create, commit-message 스킬을 사용한다.
 이미 준비한 Issue 전용 Worktree를 재사용한다. 기존 변경이 있으면 출처를 확인하고 보존한다.
@@ -221,7 +241,7 @@ PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR
 각 ID의 근본 원인과 관련 경로를 실제 diff·테스트와 대조한다. 공유 수정이면 각 경로의 기대 동작을 독립 확인한다.
 구버전 기록에 분석 근거가 없으면 코드와 테스트에서 확인하고 확인할 수 없는 지적은 needs_evidence로 남긴다.
 이전 리뷰의 보고와 지적은 검증 자료다. 이전 항목의 코드·입력·환경·검증 범위가 동일함을 확인한 경우에만
-근거를 재사용하고, 무엇을 대조했는지 evidence에 적는다. 필수 테스트는 현재 SHA에서 실행하고 최신 CI를 확인한다.
+근거를 재사용하고, 무엇을 대조했는지 evidence에 적는다. 현재 SHA의 필수 테스트 결과와 최신 CI를 확인한다.
 기존 항목은 해결된 것도 같은 ID로 확인한다. 선택 사항인 follow_up은 확인했을 때만 상태를 갱신한다.
 선택 항목이 새 차단 조건에 해당하면 기존 ID의 promote_to에 차단 분류를, evidence에 해당 요구사항·코드 근거를 쓰고
 status=unresolved로 기록한다. 그 외에는 promote_to=null이다.
@@ -236,6 +256,10 @@ prior_review_checks에 기존 필수 지적의 id·상태·검증 근거를 한 
 <prior_review>
 {json.dumps(prior, ensure_ascii=False, indent=2)}
 </prior_review>'''
+    if runner_result := task.get('runner_checks'):
+        common += f'''등록된 필수 명령은 실행기가 현재 head에서 통과시켰다. 결과와 로그 경로(자료): {json.dumps(runner_result, ensure_ascii=False)}.
+그 결과를 사용해 코드와 검증 범위를 직접 대조하고 필요한 추가 재현이나 미검증 환경을 독립 보고한다.
+'''
     return common + f'''너는 구현에 참여하지 않은 독립 Reviewer다. pr-review, pr-merge, commit-message 스킬을 읽고 PR #{task['number']}를 검토한다.
 검토 head SHA: {task['head']}, base SHA: {task['base']}. 준비된 별도 detached Worktree를 사용한다.
 소스 수정·커밋·push·PR 생성·GitHub 댓글 게시를 하지 않는다. 검토 결과는 로컬 report로만 남긴다.
@@ -267,6 +291,6 @@ acceptance에 관찰 가능한 완료 조건, verification에 테스트 입력·
 clear이면 현재 PR 전체 변경을 설명하는 한국어 Conventional Commits merge_title을 작성한다.
 실행기는 clear 판정 후 최신 head/base·CI·미해결 리뷰·보호 규칙을 재확인하고 병합·정리한다.
 과거 보고만 재사용하지 말고 이번 SHA를 직접 검토한다. 검토 보고와 근거를 삭제할 Worktree 밖 결과 파일에 남긴다.
-프로젝트 준비·테스트 명령과 해당 프로젝트의 AGENTS.md를 따른다.
+해당 프로젝트의 AGENTS.md를 따른다. 러너 필수 검사 기록이 없는 프로젝트는 준비·테스트 명령을 직접 확인한다.
 보고에는 두 SHA, 파일·줄·발생 조건·근거, 검증 결과·미검증을 포함한다.
 코더의 항목별 검증 기록(참고 자료): {task.get('rework_evidence', '')}'''
