@@ -179,7 +179,7 @@ def index_hash(path):
 
 def identity(key, task):
     return dict(key=key, issue=task['number'], worktree=task['worktree'],
-                start=task.get('checkpoint', {}).get('head', task['head']),
+                start=repository.rework_start(task),
                 remote=task['head'], base=task['base'], grant=task['grant'], pr=task['pr'])
 
 
@@ -212,6 +212,10 @@ def begin(root, key, task, path):
     repository.check_rework_tree(root, task, start['start'])
     selection.rework_pr(task)
     tx = dict(start, run_id=task['timing']['run_id'], phase='preparing')
+    source = task.get('rework_source', {})
+    for field in ('edit_report', 'edit_report_dir', 'verification_plan', 'verification_commands', 'plan_targets'):
+        if field in source:
+            tx[field] = source[field]
     ancestor = git(path, 'merge-base', '--is-ancestor', tx['base'], 'HEAD', check=False)
     if ancestor.returncode not in (0, 1):
         raise failures.Blocked('operation', os.fsdecode(ancestor.stderr))

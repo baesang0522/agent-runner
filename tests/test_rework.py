@@ -864,6 +864,8 @@ class ReworkTests(unittest.TestCase):
         key, _ = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
         calls, commands = [], []
+        dry_runs = 0
+        hook_runs = self.root / 'pre-push-runs'
 
         def execute(root, key, task, path, state, slot=None):
             phase = task['rework_phase']
@@ -880,6 +882,7 @@ class ReworkTests(unittest.TestCase):
             return result, folder
 
         def run(root, key, state, slot, args, env, log, deadline):
+            nonlocal dry_runs
             cwd = Path(args[args.index('-C') + 1])
             self.assertEqual(cwd, self.path)
             self.assertEqual(args[:2], ['codex', 'sandbox'])
@@ -889,8 +892,11 @@ class ReworkTests(unittest.TestCase):
             commands.append(argv)
             self.assertEqual(env['GIT_CONFIG_GLOBAL'], os.devnull)
             if '--dry-run' in argv:
-                self.assertIn('--dry-run', argv)
-                if failure == 'network' and commands.count(argv) == 1:
+                dry_runs += 1
+                if ((failure in ('network', 'revoke_after_dns') and dry_runs == 1)
+                        or (failure == 'dns_exhausted' and dry_runs <= 3)):
+                    if failure == 'revoke_after_dns':
+                        self.grant = None
                     print("fatal: unable to access 'https://github.com/example/project.git/': Could not resolve host: github.com", file=log)
                     return 128
                 argv = list(argv)
@@ -899,6 +905,13 @@ class ReworkTests(unittest.TestCase):
                 env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0=f'url.{self.remote.as_uri()}.insteadOf',
                            GIT_CONFIG_VALUE_0=f'https://github.com/{context.REPO}.git')
             code = subprocess.run(argv, cwd=cwd, env=env, stdout=log, stderr=log).returncode
+            if argv[-1] == command:
+                if failure == 'revoke_after_test':
+                    self.grant = None
+                elif failure == 'close_after_test':
+                    self.pr['state'] = 'closed'
+                elif failure == 'base_after_test' and commands.count(argv) == 1:
+                    self.advance_base('concurrent.txt')
             if failure == 'hook_changed' and '--dry-run' in argv:
                 hook = self.repo / '.git/hooks/pre-push'
                 hook.write_text('#!/bin/sh\nexit 1\n')
@@ -907,12 +920,45 @@ class ReworkTests(unittest.TestCase):
                 self.git('commit', '--allow-empty', '-qm', 'unexpected', cwd=cwd)
             return code
 
-        if failure == 'hook':
+        if failure in ('hook', 'revoke_after_test', 'close_after_test', 'revoke_after_dns', 'dns_exhausted', 'base_after_test'):
             hook = self.repo / '.git/hooks/pre-push'
-            hook.write_text('#!/bin/sh\nexit 1\n')
+            hook.write_text(f'#!/bin/sh\nprintf x >> "{hook_runs}"\nexit {int(failure == "hook")}\n')
             hook.chmod(0o755)
         with self.local_transport(), patch.object(codex, 'supervised', side_effect=run), patch.dict(os.environ, GH_TOKEN='test'):
             self.run_worker(execute)
+            if failure in ('revoke_after_test', 'close_after_test', 'revoke_after_dns'):
+                record = self.state[key]
+                reason = 'sha' if failure == 'close_after_test' else 'permission'
+                self.assertEqual((record['status'], record['reason']), ('blocked', reason))
+                self.assertEqual(dry_runs, int(failure == 'revoke_after_dns'))
+                self.assertFalse(hook_runs.exists())
+                self.assertFalse(getattr(self, 'pushes', 0))
+                self.assertNotIn('checkpoint', record)
+                return
+            if failure == 'base_after_test':
+                record = self.state[key]
+                self.assertEqual((record['status'], record['base_recoveries']), ('retry_pending', 1))
+                self.assertNotIn('checkpoint', record)
+                self.assertFalse(getattr(self, 'pushes', 0))
+                self.assertEqual(dry_runs, 0)
+                self.run_worker(execute)
+                self.assertEqual(dry_runs, 1)
+                self.assertEqual(hook_runs.read_text(), 'x')
+                self.git('merge-base', '--is-ancestor', self.pr['base']['sha'], 'HEAD', cwd=self.path)
+            if failure == 'dns_exhausted':
+                record = self.state[key]
+                self.assertEqual((record['status'], record['reason'], record['network_stage']),
+                                 ('retry_pending', 'network', 'push'))
+                self.assertEqual(dry_runs, 3)
+                self.assertNotIn('worker_pid', record)
+                self.assertNotIn('runner_checks', record)
+                self.assertNotIn('checkpoint', record)
+                self.assertFalse(hook_runs.exists())
+                self.assertFalse(getattr(self, 'pushes', 0))
+                with patch('time.time', return_value=record['network_retry_at']):
+                    self.run_worker(execute)
+                self.assertEqual(dry_runs, 4)
+                self.assertEqual(hook_runs.read_text(), 'x')
             if failure in ('sha', 'hook_changed'):
                 self.assertEqual(self.state[key]['reason'], 'sha' if failure == 'sha' else 'tests')
                 self.assertFalse(getattr(self, 'pushes', 0))
@@ -920,6 +966,8 @@ class ReworkTests(unittest.TestCase):
                 return
             if failure in ('test', 'hook'):
                 self.assertEqual(self.state[key]['status'], 'blocked', self.state[key])
+                self.assertEqual(self.state[key]['reason'], 'tests')
+                self.assertNotIn('network_retry_at', self.state[key])
                 self.assertFalse(getattr(self, 'pushes', 0))
                 self.assertNotIn('checkpoint', self.state[key])
                 if failure == 'hook':
@@ -930,9 +978,11 @@ class ReworkTests(unittest.TestCase):
         record = self.state[key]
         self.assertEqual(record['status'], 'done', record)
         self.assertEqual(self.pushes, 1)
-        self.assertEqual(calls, {None: ['edit'], 'network': ['edit'], 'hook': ['edit', 'diagnose'],
+        self.assertEqual(calls, {None: ['edit'], 'network': ['edit'], 'dns_exhausted': ['edit'],
+                                 'base_after_test': ['edit'], 'hook': ['edit', 'diagnose'],
                                  'test': ['edit', 'diagnose', 'edit']}[failure])
-        self.assertEqual(commands.count(['/bin/bash', '-eo', 'pipefail', '-c', command]), 2 if failure in ('test', 'hook') else 1)
+        self.assertEqual(commands.count(['/bin/bash', '-eo', 'pipefail', '-c', command]),
+                         2 if failure in ('test', 'hook', 'dns_exhausted', 'base_after_test') else 1)
         self.assertEqual({row['head'] for row in record['checks']}, {record['head']})
         self.assertIn('finding-1', {row['id'] for row in record['checks']})
         self.assertTrue((Path(record['report_dir']) / 'result.json').exists())
@@ -971,6 +1021,24 @@ class ReworkTests(unittest.TestCase):
     def test_planned_transport_retry_only_repeats_dry_run(self):
         with patch.object(checks.time, 'sleep'):
             self.run_planned('network')
+
+    def test_plan_rechecks_grant_after_test_before_dry_run(self):
+        self.run_planned('revoke_after_test')
+
+    def test_plan_rechecks_pr_after_test_before_dry_run(self):
+        self.run_planned('close_after_test')
+
+    def test_plan_reuses_edit_but_rechecks_new_base_before_dry_run(self):
+        self.run_planned('base_after_test')
+
+    def test_plan_rechecks_grant_before_retrying_dry_run(self):
+        with patch.object(checks.time, 'sleep'):
+            self.run_planned('revoke_after_dns')
+
+    def test_plan_resumes_after_dry_run_dns_retries_are_exhausted(self):
+        with patch.object(checks.time, 'sleep') as sleep:
+            self.run_planned('dns_exhausted')
+        self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
 
     def test_planned_failure_preserves_commit_for_repair(self):
         self.run_planned('test')
@@ -1029,6 +1097,12 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(calls, ['edit', 'verify'])
 
     def test_connection_failure_after_edit_resumes_validated_files_without_editing_again(self):
+        self.resume_after_edit_connection_failure()
+
+    def test_connection_failure_after_edit_recovers_advanced_base_before_push(self):
+        self.resume_after_edit_connection_failure(advance=True)
+
+    def resume_after_edit_connection_failure(self, *, advance=False):
         self.make_repo(conflict=True)
         key, task = self.candidate()[0]
         storage.save(self.root / 'state.json', self.state)
@@ -1052,9 +1126,27 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(self.state[key]['status'], 'retry_pending')
         self.assertIn('connection interrupted', self.state[key]['error'])
         self.assertEqual(self.state[key]['used_rework_attempts'], 1)
+        self.assertIn('edit_changes', self.state[key]['transaction'])
+        if advance:
+            self.advance_base('concurrent.txt')
+
+        def verify(root, key, task, path, state, **kwargs):
+            self.assertEqual(task['rework_phase'], 'verify')
+            self.assertEqual(task['base'], self.pr['base']['sha'])
+            self.assertFalse(getattr(self, 'pushes', 0))
+            self.git('merge-base', '--is-ancestor', task['base'], 'HEAD', cwd=path)
+            return self.verified(path, task)
+
         with self.local_transport(), patch('time.time', return_value=self.state[key]['network_retry_at']):
-            self.run_worker(lambda root, key, task, path, state, **kw: self.verified(path, task))
+            self.run_worker(verify)
+            if advance:
+                self.assertEqual(self.state[key]['status'], 'retry_pending')
+                self.assertNotIn('checkpoint', self.state[key])
+                self.assertFalse(getattr(self, 'pushes', 0))
+                self.run_worker(verify)
         self.assertEqual(self.state[key]['status'], 'done')
+        self.assertEqual(self.state[key].get('base_recoveries', 0), int(advance))
+        self.assertEqual(self.pushes, 1)
         self.assertEqual(self.state[key]['used_rework_attempts'], 1)
         self.assertEqual((self.path / 'shared.txt').read_text(), 'kept both changes\n')
         self.assertNotEqual(self.pr['head']['sha'], task['head'])
@@ -1799,6 +1891,8 @@ Path("too-late").touch()
                 args = ('git', '-c', f'url.{self.remote.as_uri()}.insteadOf={remote_url}', *args[1:])
                 if command == 'push':
                     if getattr(self, 'fail_push', False):
+                        if isinstance(self.fail_push, Exception):
+                            raise self.fail_push
                         raise RuntimeError('push transport interrupted')
                     result = real_run(*args, **kwargs)
                     self.pr['head']['sha'] = self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote)
@@ -1827,7 +1921,7 @@ Path("too-late").touch()
         (self.repo / name).write_text('new base\n')
         self.git('add', name)
         self.git('commit', '-qm', 'advance base')
-        self.git('push', str(self.remote), 'release')
+        self.git('-c', 'core.hooksPath=/dev/null', 'push', str(self.remote), 'release')
         self.pr['base']['sha'] = self.git('rev-parse', 'HEAD')
 
     def merge_and_test(self, root, key, task, path, state, slot=None):
@@ -2351,6 +2445,58 @@ Path("too-late").touch()
         self.assertEqual((record['status'], record['rework_attempt'], record['base_recoveries'],
                           record['push_retries']), ('done', 3, 1, 1))
         self.assertEqual(self.pushes, 1)
+
+    def test_automatic_and_manual_retries_share_rework_push_limit(self):
+        self.check_rework_push_limit(manual=True)
+
+    def test_automatic_rework_push_stops_after_two_resends(self):
+        self.check_rework_push_limit(manual=False)
+
+    def check_rework_push_limit(self, *, manual):
+        key = self.start_third_rework()
+        self.fail_push = failures.GitHubConnectionError('push transport interrupted')
+        with self.local_transport() as transport:
+            self.run_worker(self.merge_and_test, self.queue_id)
+            self.assertEqual(self.state[key]['status'], 'retry_pending')
+            if manual:
+                self.fail_push = True
+            with patch('time.time', return_value=self.state[key]['network_retry_at']):
+                self.run_worker(lambda *a, **k: self.fail('Coder ran again'), self.queue_id)
+            self.assertEqual(self.state[key]['status'], 'blocked' if manual else 'retry_pending')
+            self.assertEqual(self.state[key].get('push_retries', 0), 1)
+            if manual:
+                with self.mocked_github():
+                    worker.retry(self.root, key)
+                self.fail_push = failures.GitHubConnectionError('push transport interrupted')
+            for _ in range(2):
+                with patch('time.time', return_value=self.state[key].get('network_retry_at', 1000)):
+                    self.run_worker(lambda *a, **k: self.fail('Coder ran again'), self.queue_id)
+                self.assertEqual(self.state[key].get('push_retries', 0), 2)
+            attempts = [call for call in transport.call_args_list if call.args[:2] == ('git', 'push')]
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual({call.args[-1] for call in attempts}, {attempts[0].args[-1]})
+            self.assertEqual((self.state[key]['status'], self.state[key]['reason']), ('blocked', 'push_limit'))
+            with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
+                worker.retry(self.root, key)
+            self.assertEqual(error.exception.code, 'push_limit')
+
+    def test_automatic_push_resume_observes_published_head_even_at_limit(self):
+        key = self.start_third_rework()
+        self.fail_push = failures.GitHubConnectionError('push transport interrupted')
+        with self.local_transport():
+            self.run_worker(self.merge_and_test, self.queue_id)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'retry_pending')
+        self.assertEqual(record['push_head'], record['checkpoint']['head'])
+        record['push_retries'] = selection.MAX_PUSH_RETRIES
+        storage.save_task(self.root, key, record)
+        self.git('push', str(self.remote), self.pr['head']['ref'], cwd=self.path)
+        self.pr['head']['sha'] = record['push_head']
+        with self.local_transport() as transport, patch('time.time', return_value=record['network_retry_at']):
+            self.run_worker(lambda *a, **k: self.fail('Coder ran again'), self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'done')
+        self.assertEqual(self.state[key]['push_retries'], selection.MAX_PUSH_RETRIES)
+        self.assertFalse(any(call.args[:2] == ('git', 'push') for call in transport.call_args_list))
 
     def test_worker_transport_never_executes_project_hooks(self):
         key = self.start_third_rework()

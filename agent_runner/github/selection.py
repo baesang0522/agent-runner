@@ -318,7 +318,7 @@ def validate(task, state):
         if not task.get('grant'):
             raise failures.Blocked('permission')
         if task.get('rework'):
-            refresh = not task.get('network_retry_at') and bool(task.get('checkpoint') or task.get('transaction'))
+            refresh = bool(task.get('transaction') or (task.get('checkpoint') and not task.get('network_retry_at')))
             rework_pr(task, refresh_base=refresh)
             return
         issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')

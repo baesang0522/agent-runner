@@ -8,7 +8,7 @@ import time
 import uuid
 
 from agent_runner.execution import codex, evidence
-from agent_runner.github import repository, rework
+from agent_runner.github import repository, rework, selection, verification
 from agent_runner.projects import context, settings
 from agent_runner.runtime import errors as failures, state as storage, system
 
@@ -102,7 +102,7 @@ def configured_steps(configured):
             for command in commands_for_step]
 
 
-def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None):
+def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None, before_push=None):
     record = state[key]
     folder = root / 'reports' / key / str(time.time_ns())
     folder.mkdir(parents=True)
@@ -118,6 +118,12 @@ def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None):
                 raise failures.Blocked('timeout')
             if check_tree:
                 check_tree()
+            if kind == 'push' and before_push:
+                try:
+                    before_push()
+                except failures.GitHubConnectionError as exc:
+                    exc.stage = kind
+                    raise
             log_path = folder / f'{index}-{kind}.log'
             started = time.monotonic()
             with log_path.open('w') as log:
@@ -134,7 +140,9 @@ def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None):
                         and tail.startswith("fatal: unable to access 'https://github.com/")
                         and any(error in tail for error in ('Could not resolve host:', 'Failed to connect to github.com'))):
                     if push_retries >= 2:
-                        raise failures.Blocked('operation', f'원격 연결 재시도 한도에 도달했습니다. {log_path}')
+                        exc = failures.GitHubConnectionError(f'원격 연결 재시도 한도에 도달했습니다. {log_path}')
+                        exc.stage = kind
+                        raise exc
                     push_retries += 1
                     time.sleep(push_retries)
                     steps.append((kind, argv))
@@ -203,10 +211,17 @@ def registered(root, key, state, path, slot, head, base, *, push_ref=None, push_
     record.pop('runner_checks', None)
     storage.save_task(root, key, record)
     steps = configured_steps(configured)
+
+    def before_push():
+        selection.validate(record, state)
+        branch = push_ref.split(':refs/heads/', 1)[1]
+        if selection.current_base() != base or verification.remote_branch_head(path, branch) != push_remote:
+            raise failures.Blocked('sha', 'push dry-run 전에 원격 브랜치 또는 기준 SHA가 변경됐습니다.')
+
     if push_ref:
         steps.append(('push', dry_run(path, push_ref, push_remote)))
     folder, _ = run_steps(root, key, state, path, slot, head, steps,
-                          check_tree=lambda: committed_tree(root, record, path, head))
+                          check_tree=lambda: committed_tree(root, record, path, head), before_push=before_push)
     if push_ref and rework.push_hook_state(path) != hook:
         raise failures.Blocked('tests', '필수 검증 중 pre-push 훅이 변경됐습니다.')
     record['runner_checks'] = dict(head=head, base=base, commands=configured, report_dir=str(folder),
@@ -220,8 +235,15 @@ def verify(root, key, state, path, slot, rows):
     head = tx['commit']
     ref = f"{head}:refs/heads/codex/issue-{record['number']}-local-agent"
     steps = configured_steps(commands()) + [('push', dry_run(path, ref))]
+
+    def before_push():
+        pr = selection.rework_pr(record)
+        if verification.remote_branch_head(path, pr['head']['ref']) != pr['head']['sha']:
+            raise failures.Blocked('sha', 'push dry-run 전에 원격 브랜치가 변경됐습니다.')
+
     folder, results = run_steps(root, key, state, path, slot, head, steps,
-                                check_tree=lambda: repository.check_rework_tree(root, record, head))
+                                check_tree=lambda: repository.check_rework_tree(root, record, head),
+                                before_push=before_push)
     logs = {step['argv'][-1]: step['log'] for step in results if step['kind'] == 'test'}
     for row in rows:
         row['result'] += f" / 최종 검사 exit 0 ({logs[row['command']]})"

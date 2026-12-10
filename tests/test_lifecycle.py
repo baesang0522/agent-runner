@@ -212,27 +212,38 @@ class LifecycleTests(unittest.TestCase):
             ci.assert_not_called()
 
     def test_merge_command_failure_reconciles_remote_result_without_resubmission(self):
-        for merged in (True, False):
-            with self.subTest(merged=merged):
-                state = {'review': task(grant=7)}
-                responses = [pr(), pr(), {'object': {'sha': B}}, pr(merged)]
-                if merged:
-                    responses.append(pr(True))
-                with patch.object(github, 'api', side_effect=responses), \
-                        patch.object(selection, 'label_authorization', return_value=7), \
-                        patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \
-                        patch.object(verification, 'review_gate'), patch.object(system, 'on_ac_power', return_value=True), \
-                        patch.object(system, 'run', side_effect=failures.GitHubConnectionError('merge response failed')) as merge, \
-                        patch.object(worktrees, 'cleanup') as clean:
+        for error_type in (RuntimeError, failures.GitHubConnectionError):
+            for merged in (True, False):
+                with self.subTest(error=error_type, merged=merged):
+                    state = {'review': task(grant=7)}
+                    latest = pr(merged)
+                    responses = [pr(), pr(), {'object': {'sha': B}}, latest]
                     if merged:
-                        lifecycle.finalize(self.root, 'review', state)
-                        self.assertEqual(state['review']['merge_commit'], pr(True)['merge_commit_sha'])
-                        clean.assert_called_once()
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, 'merge response failed'):
+                        responses.append(pr(True))
+                    elif error_type is RuntimeError:
+                        responses.append({'object': {'sha': B}})
+                    with (patch.object(github, 'api', side_effect=responses) as api,
+                          patch.object(selection, 'label_authorization', return_value=7) as authorize,
+                          patch.object(selection, 'validate_review', wraps=selection.validate_review) as validate,
+                          patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'),
+                          patch.object(verification, 'review_gate'), patch.object(system, 'on_ac_power', return_value=True),
+                          patch.object(system, 'run', side_effect=error_type('merge response failed')) as merge,
+                          patch.object(worktrees, 'cleanup') as clean):
+                        if merged:
                             lifecycle.finalize(self.root, 'review', state)
-                        clean.assert_not_called()
-                    merge.assert_called_once()
+                            self.assertEqual(state['review']['merge_commit'], pr(True)['merge_commit_sha'])
+                            clean.assert_called_once()
+                        else:
+                            with self.assertRaisesRegex(error_type, 'merge response failed'):
+                                lifecycle.finalize(self.root, 'review', state)
+                            clean.assert_not_called()
+                        if not merged and error_type is RuntimeError:
+                            validate.assert_called_once_with(state['review'], state, latest, live=True)
+                            self.assertEqual(authorize.call_count, 2)
+                            self.assertTrue(api.call_args.args[0].endswith('/git/ref/heads/main'))
+                        else:
+                            validate.assert_not_called()
+                        merge.assert_called_once()
 
     def test_completed_review_resumes_ci_and_revalidates_remote_revision(self):
         original = pr()

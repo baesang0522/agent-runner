@@ -81,7 +81,7 @@ def check_handoff(root, task, state, *, refresh_base=False):
     if queue.approval_time(task.get('authorized_at')) is None:
         raise failures.Blocked('permission', '구현 승인 시각을 확인하지 못했다.')
     selection.check_rework_budget(task, pr)
-    repository.check_rework_tree(root, task, task['head'])
+    repository.check_rework_tree(root, task, repository.rework_start(task))
     return pr['base']['sha']
 
 
@@ -118,7 +118,7 @@ def retire_stale_reservations(root, state, *, check_grants=False):
     grants = {}
     for key, record in list(state.items()):
         if (record.get('status') not in ('blocked', 'retry_pending')
-                or any(record.get(field) for field in ('checkpoint', 'transaction', 'push_head'))
+                or any(record.get(field) for field in ('checkpoint', 'transaction', 'push_head', 'rework_source'))
                 or not (unstarted_rework(record) or selection.old_limit(record))):
             continue
         stale = selection.stale_rework(record, state)
@@ -209,9 +209,23 @@ def recover_base(root, key, record, state):
         record['base_recoveries'] = next_base_recovery(record)
         record.update(status='done', stage='review')
     else:
-        if record.get('transaction'):
-            raise failures.Blocked('base_changed')
-        if record.get('checkpoint'):
+        if tx := record.get('transaction'):
+            selection.check_rework_review(record, state)
+            base = selection.rework_pr(record, refresh_base=True)['base']['sha']
+            if base == record['base'] or tx['phase'] != 'verify':
+                raise failures.Blocked('base_changed')
+            count = next_base_recovery(record)
+            rework.check_transaction(root, key, record)
+            preserved = repository.tested_commit(root, record, tx['commit'])
+            source = dict(head=preserved['head'])
+            for field in ('edit_report', 'edit_report_dir', 'verification_plan', 'verification_commands', 'plan_targets'):
+                if field in tx:
+                    source[field] = tx[field]
+            archive(root, key, dict(record, reason='base_changed'))
+            record.update(base=base, base_recoveries=count, rework_source=source, push_retries=0)
+            for field in ('transaction', 'checkpoint', 'runner_checks', 'push_head'):
+                record.pop(field, None)
+        elif record.get('checkpoint'):
             updates = recovery_target(root, record, base_changed=True)
             archive(root, key, dict(record, reason='base_changed'))
             record.update(updates)
@@ -246,12 +260,9 @@ def recovery_target(root, record, *, base_changed=False):
         return {}
     if remote == push_head == checkpoint['head']:
         return {}
-    if record.get('reason') == 'tests' and not record.get('push_head'):
-        return {}
-    count = record.get('push_retries', 0) + 1
-    if count > selection.MAX_PUSH_RETRIES:
+    if push_head == checkpoint['head'] and record.get('push_retries', 0) >= selection.MAX_PUSH_RETRIES:
         raise failures.Blocked('push_limit')
-    return dict(push_retries=count)
+    return {}
 
 
 def check_push_target(path):
@@ -262,12 +273,20 @@ def check_push_target(path):
 
 def publish_rework(root, key, record):
     head = record['checkpoint']['head']
-    if record.get('push_head') != head:
-        selection.rework_pr(record)
-        record['push_head'] = head
-        storage.save_task(root, key, record)
-    # Saving the push intent can wait for another worker's project lock.
     path = repository.check_rework_tree(root, record, head)
+    check_push_target(path)
+    pr = selection.rework_pr(record)
+    if checked_push_ref(path, pr, head) == head:
+        return
+    retries = record.get('push_retries', 0) + 1 if record.get('push_head') == head else 0
+    if retries > selection.MAX_PUSH_RETRIES:
+        raise failures.Blocked('push_limit')
+    if record['checkpoint'].get('push_hook') != rework.push_hook_state(path):
+        raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
+    record.update(push_head=head, push_retries=retries)
+    storage.save_task(root, key, record)
+    # Saving the push intent can wait for another worker's project lock.
+    repository.check_rework_tree(root, record, head)
     check_push_target(path)
     pr = selection.rework_pr(record)
     if checked_push_ref(path, pr, head) != head:
@@ -362,9 +381,11 @@ def execute_rework(root, key, state, path, slot):
     tx = record['transaction']
     if tx['phase'] == 'edit':
         changes = tx.get('edit_changes', [])
-        needs_edit = tx['conflicts'] or tx.get('repair_heads') or (record.get('review_report') and not record.get('checkpoint'))
+        needs_edit = (tx['conflicts'] or tx.get('repair_heads')
+                      or (record.get('review_report') and not (record.get('checkpoint') or record.get('rework_source'))))
         if 'edit_changes' not in tx and needs_edit:
-            if record.get('checkpoint') and 'used_rework_attempts' in record and not tx.get('edit_attempt'):
+            if ((record.get('checkpoint') or record.get('rework_source'))
+                    and 'used_rework_attempts' in record and not tx.get('edit_attempt')):
                 record['rework_attempt'] = max(record['rework_attempt'], record['used_rework_attempts'] + 1)
             if record['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
                 raise failures.Blocked('rework_limit')
@@ -383,7 +404,7 @@ def execute_rework(root, key, state, path, slot):
             changes = result.get('changes')
         rework.commit(root, key, record, changes)
     rework.check_transaction(root, key, record)
-    selection.rework_pr(record, refresh_base=True)
+    selection.rework_pr(record, refresh_base=not record.get('network_retry_at') and not runner_checks.enabled())
     hook = rework.push_hook_state(path)
     rows = runner_checks.planned_rows(record)
     if rows is None and not runner_checks.enabled():
@@ -426,13 +447,14 @@ def execute_rework(root, key, state, path, slot):
     if 'edit_report' in tx:
         record.update(edit_report=tx['edit_report'], edit_report_dir=tx['edit_report_dir'])
     del record['transaction']
+    record.pop('rework_source', None)
     storage.save_task(root, key, record)
 
 
 def rework_feedback(state, record):
     pr, head = record['pr'], record['head']
     current = evidence.feedback(state, pr, head)
-    if (record.get('review_key') and record.get('checkpoint') and record.get('base_recoveries')
+    if (record.get('review_key') and (record.get('checkpoint') or record.get('rework_source')) and record.get('base_recoveries')
             and head != record['previous_head']):
         # Recovery may have observed our own previously verified push at the remote.
         if current:
@@ -637,9 +659,7 @@ def once(root, queue_id=None):
                             if queued is not None or task.get('re_review') or task.get('network_retry_at'):
                                 selection.validate(task, state)
                         except failures.GitHubConnectionError as exc:
-                            if key not in state:
-                                raise
-                            record = state[key]
+                            record = state.setdefault(key, task)
                             defer_network(record, exc, stage=record.get('network_stage', 'prepare'))
                             storage.save(root / 'state.json', state)
                             if queued is not None:

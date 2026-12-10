@@ -44,6 +44,8 @@ class RequiredChecksTests(unittest.TestCase):
         self.move_head = False
         self.fail_push = False
         self.lose_push_response = False
+        self.dry_run_failures = 0
+        self.revoke_after_test = False
 
     def git(self, path, *args):
         return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
@@ -68,6 +70,10 @@ class RequiredChecksTests(unittest.TestCase):
             self.events.append('dry-run')
             self.assertIn(f'--force-with-lease=refs/heads/{self.branch}:{self.remote}', argv)
             self.assertTrue((Path(env['UV_PROJECT_ENVIRONMENT']) / 'prepared').is_file())
+            if self.dry_run_failures:
+                self.dry_run_failures -= 1
+                print("fatal: unable to access 'https://github.com/example/project.git/': Could not resolve host: github.com", file=log)
+                return 128
             return 0
         if argv[-1] == self.setup:
             self.events.append('setup')
@@ -86,6 +92,10 @@ class RequiredChecksTests(unittest.TestCase):
 
     def invoke(self):
         run = system.run
+
+        def validate(task, state):
+            if self.revoke_after_test and 'test' in self.events:
+                raise errors.Blocked('permission')
 
         def transport(*args, **kwargs):
             if args[:3] == ('git', 'ls-remote', '--heads'):
@@ -109,7 +119,7 @@ class RequiredChecksTests(unittest.TestCase):
 
         with (patch.object(repository, 'check_state_location'),
               patch.object(repository, 'prepare', return_value=self.path),
-              patch.object(selection, 'validate'),
+              patch.object(selection, 'validate', side_effect=validate),
               patch.object(selection, 'current_base', return_value=self.base),
               patch.object(client, 'pages', side_effect=lambda query: [self.pull] if self.pull else []),
               patch.object(worker, 'agent_result', side_effect=self.agent),
@@ -161,6 +171,27 @@ class RequiredChecksTests(unittest.TestCase):
         self.invoke()
         self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'setup', 'test', 'dry-run', 'push', 'pr'])
         self.assertEqual(saved, self.remote)
+
+    def test_initial_push_dry_run_rechecks_approval_after_test(self):
+        self.revoke_after_test = True
+        with self.assertRaises(errors.Blocked) as raised:
+            self.invoke()
+        self.assertEqual(raised.exception.code, 'permission')
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test'])
+        self.assertNotIn('runner_checks', self.record)
+
+    def test_initial_push_dry_run_dns_failure_preserves_candidate_for_reverification(self):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError) as raised:
+            self.invoke()
+        self.assertEqual(raised.exception.stage, 'push')
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'dry-run', 'dry-run'])
+        self.assertNotIn('runner_checks', self.record)
+        saved = self.record['local_candidate']
+        self.events.clear()
+        self.invoke()
+        self.assertEqual(self.events, ['setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.remote, saved)
 
     def test_explicit_repair_creates_and_verifies_a_successor(self):
         self.fail_test = True
