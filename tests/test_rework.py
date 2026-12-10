@@ -1417,6 +1417,24 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(task['used_rework_attempts'], 0)
             self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), task['head'])
 
+    def test_rework_records_runner_digest_from_path_only_handoff(self):
+        self.make_repo(conflict=True)
+        key, task = self.candidate()[0]
+        task['timing'] = {'run_id': 'test-run'}
+        with self.mocked_github():
+            rework.begin(self.root, key, task, self.path)
+            for options in ({}, dict(report_only=True), dict(initial_merge=True, local_candidate=task['head'])):
+                text = prompts.prompt(dict(task, rework_phase='edit', **options), self.path)
+                self.assertNotIn('SHA-256', text)
+                self.assertIn('path', text)
+            content = b'both changes\n'
+            (self.path / 'shared.txt').write_bytes(content)
+            rework.commit(self.root, key, task, [{'path': 'shared.txt'}])
+            self.assertEqual(task['transaction']['edit_changes'],
+                             [dict(path='shared.txt', sha256=hashlib.sha256(content).hexdigest())])
+        self.assertEqual(task['transaction']['phase'], 'verify')
+        self.assertEqual(task['transaction']['changes'], {'shared.txt': hashlib.sha256(content).hexdigest()})
+
     def test_delete_modify_conflict_is_preserved_for_manual_resolution(self):
         self.make_repo(conflict=True)
         self.git('rm', 'shared.txt')
