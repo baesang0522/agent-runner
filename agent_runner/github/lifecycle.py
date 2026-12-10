@@ -13,7 +13,11 @@ from agent_runner.runtime import errors as failures, state as storage, system
 def check_gate(task, gate):
     try:
         gate(task)
-    except RuntimeError:
+    except failures.GitHubConnectionError:
+        raise
+    except RuntimeError as exc:
+        if getattr(exc, 'code', None) == 'permission':
+            raise
         # CI and mergeability can already describe the new base while the PR response is cached.
         pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
         selection.check_review_revision(task, pr, live=True)
@@ -75,9 +79,14 @@ def finalize(root, key, state):
                 command += ['--subject', title, '--body', '']
             try:
                 system.run(*command)
-            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                if getattr(exc, 'code', None) == 'permission':
+                    raise
                 latest = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
                 if not latest.get('merged'):
+                    # Re-enter the merge gates after a confirmed or ambiguous transport failure.
+                    if isinstance(exc, failures.GitHubConnectionError):
+                        raise
                     selection.validate_review(task, state, latest, live=True)
                     raise
             pr = verification.merged_pr(task)

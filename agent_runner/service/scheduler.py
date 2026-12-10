@@ -105,10 +105,10 @@ def schedule(path, data, project=None):
                     occupied = sum(e['status'] in ('running', 'starting') for e in current['entries'])
                     for entry in current['entries']:
                         token = (entry['id'], entry['key'], entry.get('retry_requested_at'),
-                                 entry['task'].get('base_recoveries', 0))
+                                 entry['task'].get('base_recoveries', 0), entry['task'].get('network_retry_at'))
                         if (len(children) >= storage.MAX_PARALLEL_TASKS or occupied >= storage.MAX_PARALLEL_TASKS
                                 or entry['status'] != 'pending' or entry['id'] in children or token in attempted
-                                or entry['reason'] in ('network', 'service')
+                                or entry['reason'] in ('network', 'service') or not queue.retry_ready(entry['task'])
                                 or (project is not None and entry['project'] != project)):
                             continue
                         attempted.add(token)

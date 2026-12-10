@@ -1,4 +1,6 @@
 """러너가 작업 커밋의 필수 검증과 게시를 이어서 처리하는 경로."""
+from contextlib import nullcontext
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -43,6 +45,9 @@ class RequiredChecksTests(unittest.TestCase):
         self.fail_test = False
         self.move_head = False
         self.fail_push = False
+        self.lose_push_response = False
+        self.dry_run_failures = 0
+        self.revoke_after_test = False
 
     def git(self, path, *args):
         return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
@@ -67,6 +72,10 @@ class RequiredChecksTests(unittest.TestCase):
             self.events.append('dry-run')
             self.assertIn(f'--force-with-lease=refs/heads/{self.branch}:{self.remote}', argv)
             self.assertTrue((Path(env['UV_PROJECT_ENVIRONMENT']) / 'prepared').is_file())
+            if self.dry_run_failures:
+                self.dry_run_failures -= 1
+                print("fatal: unable to access 'https://github.com/example/project.git/': Could not resolve host: github.com", file=log)
+                return 128
             return 0
         if argv[-1] == self.setup:
             self.events.append('setup')
@@ -86,6 +95,10 @@ class RequiredChecksTests(unittest.TestCase):
     def invoke(self):
         run = system.run
 
+        def validate(task, state):
+            if self.revoke_after_test and 'test' in self.events:
+                raise errors.Blocked('permission')
+
         def transport(*args, **kwargs):
             if args[:3] == ('git', 'ls-remote', '--heads'):
                 return f'{self.remote}\trefs/heads/{self.branch}' if self.remote else ''
@@ -95,6 +108,8 @@ class RequiredChecksTests(unittest.TestCase):
                 if self.fail_push:
                     raise RuntimeError('push failed')
                 self.remote = args[-1].split(':', 1)[0]
+                if self.lose_push_response:
+                    raise errors.GitHubConnectionError('push response lost')
                 return ''
             if args[:3] == ('gh', 'pr', 'create'):
                 self.events.append('pr')
@@ -106,7 +121,7 @@ class RequiredChecksTests(unittest.TestCase):
 
         with (patch.object(repository, 'check_state_location'),
               patch.object(repository, 'prepare', return_value=self.path),
-              patch.object(selection, 'validate'),
+              patch.object(selection, 'validate', side_effect=validate),
               patch.object(selection, 'current_base', return_value=self.base),
               patch.object(client, 'pages', side_effect=lambda query: [self.pull] if self.pull else []),
               patch.object(worker, 'agent_result', side_effect=self.agent),
@@ -123,6 +138,27 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual(self.record['pr'], 12)
         self.assertIn('Closes #9', self.pull['body'])
         self.assertTrue(checks.same_result(self.record, self.remote, self.base))
+
+    def test_read_only_environment_is_cleaned_after_verification(self):
+        self.setup += (' && mkdir "$UV_PROJECT_ENVIRONMENT/read-only"'
+                       ' && touch "$UV_PROJECT_ENVIRONMENT/read-only/dependency"'
+                       ' && chmod 0500 "$UV_PROJECT_ENVIRONMENT/read-only"'
+                       ' "${UV_PROJECT_ENVIRONMENT%/*}"')
+        context.PROJECT['setup_commands'] = [self.setup]
+
+        self.invoke()
+
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'push', 'pr'])
+        folder = Path(self.record['runner_checks']['report_dir'])
+        self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                         ['0-setup.log', '1-test.log', '2-push.log', 'result.json'])
+
+    def test_lost_push_response_is_reconciled_before_creating_pr(self):
+        self.lose_push_response = True
+        self.invoke()
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.record['head'], self.remote)
+        self.assertEqual(self.record['pr'], 12)
 
     def test_verifier_rejects_runner_state_in_the_sandbox_temporary_root(self):
         with self.assertRaises(errors.Blocked) as raised:
@@ -151,6 +187,104 @@ class RequiredChecksTests(unittest.TestCase):
         self.invoke()
         self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'setup', 'test', 'dry-run', 'push', 'pr'])
         self.assertEqual(saved, self.remote)
+
+    def test_initial_push_dry_run_rechecks_approval_after_test(self):
+        self.revoke_after_test = True
+        with self.assertRaises(errors.Blocked) as raised:
+            self.invoke()
+        self.assertEqual(raised.exception.code, 'permission')
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test'])
+        self.assertNotIn('runner_checks', self.record)
+
+    def test_initial_push_dry_run_dns_retry_reuses_tests_and_environment(self):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError) as raised:
+            self.invoke()
+        self.assertEqual(raised.exception.stage, 'push')
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'dry-run', 'dry-run'])
+        self.assertNotIn('runner_checks', self.record)
+        saved = self.record['local_candidate']
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        self.assertTrue((folder / 'environment' / 'uv-env' / 'prepared').is_file())
+        self.state = storage.load_state(self.root)
+        self.record = self.state[self.key]
+        self.events.clear()
+        self.invoke()
+        self.assertEqual(self.events, ['dry-run', 'push', 'pr'])
+        self.assertEqual(self.remote, saved)
+        self.assertNotIn('dry_run_resume', self.record)
+        self.assertFalse((folder / 'environment').exists())
+        self.assertEqual(Path(self.record['runner_checks']['report_dir']), folder)
+        proof = json.loads((folder / 'result.json').read_text())
+        self.assertEqual(proof['base'], self.base)
+        self.assertEqual([step['kind'] for step in proof['steps']],
+                         ['setup', 'test', 'push', 'push', 'push', 'push'])
+        self.assertEqual([step['exit_code'] for step in proof['steps']], [0, 0, 128, 128, 128, 0])
+
+    def test_interrupted_dry_run_keeps_environment_until_child_exits(self):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError):
+            self.invoke()
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        self.record['status'] = 'running'
+        storage.save_task(self.root, self.key, self.record)
+
+        with (patch.object(storage, 'worker_slot', return_value=nullcontext(None)),
+              patch.object(worker.mail, 'flush_mail'), patch.object(worker.mail, 'notice'),
+              patch.object(system, 'recorded_pid_alive', side_effect=lambda record, name: name == 'codex_pid') as alive):
+            with self.assertRaises(errors.Blocked) as active:
+                worker.once(self.root)
+            self.assertEqual(active.exception.code, 'active_process')
+            self.assertTrue((folder / 'environment').is_dir())
+
+            alive.side_effect = None
+            alive.return_value = False
+            with self.assertRaises(errors.Blocked) as interrupted:
+                worker.once(self.root)
+            self.assertEqual(interrupted.exception.code, 'interrupted')
+
+        saved = storage.load_state(self.root)[self.key]
+        self.assertEqual(saved['status'], 'blocked')
+        self.assertNotIn('dry_run_resume', saved)
+        self.assertFalse((folder / 'environment').exists())
+        self.assertTrue((folder / 'result.json').is_file())
+
+    def assert_dns_retry_reverifies(self, change_config):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError):
+            self.invoke()
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        change_config()
+        self.events.clear()
+        self.invoke()
+        self.assertEqual(self.events, ['setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertFalse((folder / 'environment').exists())
+        self.assertEqual(self.record['runner_checks']['base'], self.base)
+
+    def test_dns_retry_still_rechecks_approval_before_dry_run(self):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError):
+            self.invoke()
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        self.revoke_after_test = True
+
+        with self.assertRaises(errors.Blocked) as raised:
+            self.invoke()
+
+        self.assertEqual(raised.exception.code, 'permission')
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'dry-run', 'dry-run'])
+        self.assertFalse((folder / 'environment').exists())
+        self.assertFalse(self.remote)
+
+    def test_dns_retry_reverifies_after_base_changes(self):
+        self.assert_dns_retry_reverifies(lambda: setattr(self, 'base', 'f' * 40))
+
+    def test_dns_retry_reverifies_after_registered_command_changes(self):
+        def change_command():
+            self.test += ' && true'
+            context.PROJECT['test_commands'] = [self.test]
+
+        self.assert_dns_retry_reverifies(change_command)
 
     def test_explicit_repair_creates_and_verifies_a_successor(self):
         self.fail_test = True

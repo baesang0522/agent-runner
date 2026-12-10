@@ -1,5 +1,5 @@
 """격리된 Codex 프로세스 실행과 종료·시간 제한 처리."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import re
@@ -38,13 +38,15 @@ def task_env(task):
 
 
 @contextmanager
-def task_environment(task):
-    with tempfile.TemporaryDirectory(prefix='agent-runner-env-') as scratch:
+def task_environment(task, scratch=None):
+    location = nullcontext(scratch) if scratch is not None else tempfile.TemporaryDirectory(prefix='agent-runner-env-')
+    with location as directory:
+        directory = Path(directory)
         env = task_env(task)
-        env.update(UV_PROJECT_ENVIRONMENT=str(Path(scratch) / 'uv-env'),
-                   UV_CACHE_DIR=str(Path(scratch) / 'uv-cache'),
-                   RUFF_CACHE_DIR=str(Path(scratch) / 'ruff-cache'),
-                   XDG_CACHE_HOME=str(Path(scratch) / 'cache'))
+        env.update(UV_PROJECT_ENVIRONMENT=str(directory / 'uv-env'),
+                   UV_CACHE_DIR=str(directory / 'uv-cache'),
+                   RUFF_CACHE_DIR=str(directory / 'ruff-cache'),
+                   XDG_CACHE_HOME=str(directory / 'cache'))
         yield env
 
 

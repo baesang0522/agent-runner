@@ -318,7 +318,8 @@ def validate(task, state):
         if not task.get('grant'):
             raise failures.Blocked('permission')
         if task.get('rework'):
-            rework_pr(task, refresh_base=bool(task.get('checkpoint') or task.get('transaction')))
+            refresh = bool(task.get('transaction') or (task.get('checkpoint') and not task.get('network_retry_at')))
+            rework_pr(task, refresh_base=refresh)
             return
         issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
         if (issue['state'] != 'open' or 'pull_request' in issue
@@ -330,8 +331,9 @@ def validate(task, state):
     if pr.get('merged') and task.get('status') == 'retry_pending' and (
             task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')):
         return
-    validate_review(task, state, pr)
-    task.update(reviewer_handoff(task, state.get(task.get('source_key')), state))
+    validate_review(task, state, pr, live=bool(task.get('network_retry_at')))
+    if not (task.get('network_retry_at') and task.get('model_completed')):
+        task.update(reviewer_handoff(task, state.get(task.get('source_key')), state))
 
 
 def validate_review(task, state, pr, *, live=False):

@@ -49,7 +49,7 @@ def publish(root, task, path, head, base, previous_remote):
             raise failures.Blocked('sha', '사전 검사 이후 훅 또는 원격 브랜치가 변경됐습니다.')
         # The ancestor check above permits only a fast-forward of this exact remote tip.
         lease = f'--force-with-lease=refs/heads/{branch}:{remote}'
-        system.run('git', 'push', '--no-follow-tags', lease, 'origin', ref, cwd=path)
+        verification.push_head(path, branch, head, lease)
     if verification.remote_branch_head(path, branch) != head:
         raise failures.Blocked('sha', '원격 브랜치가 검증한 커밋과 일치하지 않습니다.')
     if pr is None:
@@ -65,7 +65,9 @@ def publish(root, task, path, head, base, previous_remote):
                 try:
                     system.run('gh', 'pr', 'create', '--repo', context.REPO, '--base', context.BASE,
                                '--head', branch, '--title', title, '--body-file', str(file), cwd=path)
-                except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                    if getattr(exc, 'code', None) == 'permission':
+                        raise
                     # A lost response may still have created the PR.
                     if not open_pr(task, branch):
                         raise
