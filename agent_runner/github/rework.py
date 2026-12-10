@@ -304,13 +304,14 @@ def checked_manifest(path, names, required, changes):
     if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
                                             for c in changes):
         raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
-    manifest = {c['path']: c.get('sha256') for c in changes}
-    if len(manifest) != len(changes) or not required <= manifest.keys() <= names:
+    reported = {c['path']: c for c in changes}
+    if len(reported) != len(changes) or not required <= reported.keys() <= names:
         raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
     files = file_state(path, names)
-    if any(files[n][0] != digest for n, digest in manifest.items()):
+    # Existing handoffs can still carry a digest that was used to guard a previous snapshot.
+    if any('sha256' in change and files[name][0] != change['sha256'] for name, change in reported.items()):
         raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
-    return manifest, files
+    return {name: files[name][0] for name in reported}, files
 
 
 def record_files(task, files):
@@ -324,7 +325,7 @@ def record_files(task, files):
 
 
 def remember_progress(root, key, task):
-    """충돌 파일과 환경 중단 시 Coder가 내용까지 보고한 변경만 재개한다."""
+    """충돌 파일과 환경 중단 시 Coder가 보고한 변경의 실제 파일을 보존한다."""
     path = check_transaction(root, key, task, files=False)
     tx = task['transaction']
     names = working_paths(path)

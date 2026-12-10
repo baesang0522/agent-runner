@@ -32,8 +32,8 @@ VERIFICATION_FIELDS = {'tested_head': {'type': 'string'}, 'tests_passed': {'type
                        'push_dry_run_passed': {'type': 'boolean'}, 'checks': CHECKS}
 REWORK_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], **VERIFICATION_FIELDS},
                      required=[*SCHEMA['required'], *VERIFICATION_FIELDS])
-CHANGE = {'type': 'object', 'properties': {'path': {'type': 'string'}, 'sha256': {'type': 'string'}},
-          'required': ['path', 'sha256'], 'additionalProperties': False}
+CHANGE = {'type': 'object', 'properties': {'path': {'type': 'string'}},
+          'required': ['path'], 'additionalProperties': False}
 EDIT_SCHEMA = dict(SCHEMA, properties={**SCHEMA['properties'], 'changes': {'type': 'array', 'items': CHANGE}},
                    required=[*SCHEMA['required'], 'changes'])
 
@@ -169,9 +169,9 @@ prior-ID도 reproduction에 이전 발생 조건과 현재 등록 검사가 그 
 어디에 같은 결함이 있는지 확인한다. 같은 원인의 지적은 함께 수정하되 각 ID와 완료 조건을 유지한다.
 Reviewer의 검증 입력·기대 결과를 재현 테스트로 만들고 관련 경계값·예외와 다른 진입점의 회귀 테스트를 추가한다.
 충돌 의미, 이름 변경, 바이너리의 해결 근거가 불분명하면 현재 진행분을 보존하고 blocked로 반환한다.
-changes에는 의도적으로 수정한 각 파일의 상대 경로 path와 최종 바이트의 SHA-256 소문자 hex를 기록한다.
+changes에는 의도적으로 수정하거나 삭제한 각 파일의 상대 경로 path를 기록한다. 실행기가 실제 변경과 내용 해시를 확인한다.
 환경 문제로 편집을 중단해도 현재까지의 changes를 기록한다. 편집이 완료되면 done으로 인계하고 최종 커밋에서 필수 검증한다.
-삭제는 sha256에 deleted를 기록한다. report에 ID별 근본 원인, 확인한 경로와 영향, 수정 근거, 테스트 위치·결과를 적는다. 주변 파일·캐시를 포함하지 않는다.
+report에 ID별 근본 원인, 확인한 경로와 영향, 수정 근거, 테스트 위치·결과를 적는다. 주변 파일·캐시를 포함하지 않는다.
 '''
             if runner_result := task.get('runner_checks'):
                 common += f'''최종 커밋의 등록된 준비·검사와 push dry-run은 실행기가 통과시켰다.
