@@ -17,6 +17,9 @@ from agent_runner.runtime import errors, state as storage, system
 
 class RequiredChecksTests(unittest.TestCase):
     def setUp(self):
+        git_config = patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        git_config.start()
+        self.addCleanup(git_config.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
