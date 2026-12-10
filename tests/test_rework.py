@@ -2662,8 +2662,10 @@ Path("too-late").touch()
                          ['command-1 필수 명령 불일치'])
         self.assertEqual(evidence.problems(required, [rows[0], dict(rows[1], status='failed')], head),
                          ['command-1 미해결 exit 0'])
+        old = dict(rows[0], command=required[prior]['command'], reproduction='')
+        self.assertEqual(evidence.problems(required, [old, rows[1]], head, published=True), [])
         self.assertEqual(evidence.problems(required, [dict(rows[0], reproduction=''), rows[1]], head, published=True),
-                         [])
+                         [f'{prior} 누락 reproduction'])
 
     def test_unrelated_passing_command_cannot_replace_previous_regression(self):
         self.assert_handoff_stopped(lambda rows: rows[1].update(command='pytest unrelated.py'), '이전 회귀 명령 불일치')

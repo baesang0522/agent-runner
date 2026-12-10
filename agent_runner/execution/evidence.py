@@ -272,12 +272,15 @@ def problems(required, checks, head, *, published=False):
             errors.append(f'알 수 없거나 중복된 항목 {name}')
             continue
         seen.add(name)
+        command = check.get('command')
+        target = required[name]
+        changed_command = isinstance(target, dict) and 'command' in target and command != target['command']
         fields = ['command', 'result']
         if name.startswith('finding-'):
             fields.extend(['reproduction', 'fix'])
             if not legacy:
                 fields.extend(ANALYSIS_FIELDS)
-        elif name.startswith('prior-') and not published:
+        elif name.startswith('prior-') and (not published or changed_command):
             fields.append('reproduction')
         missing = [f for f in fields if not isinstance(check.get(f), str) or not check[f].strip()]
         if missing:
@@ -286,9 +289,7 @@ def problems(required, checks, head, *, published=False):
             errors.append(f'{name} 검증 SHA 불일치')
         if check.get('status') != 'passed':
             errors.append(f"{name} 미해결 {check.get('result', '')}")
-        command = check.get('command')
-        target = required[name]
-        if isinstance(target, dict) and 'command' in target and command != target['command']:
+        if changed_command:
             # Registered commands have their own required result rows for this SHA.
             covered_by_suite = name.startswith('prior-') and isinstance(command, str) and any(
                 f'\n{registered_command}\n' in f'\n{command}\n' for registered_command in registered)
