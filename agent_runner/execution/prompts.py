@@ -158,6 +158,7 @@ GitHub 댓글·리뷰를 게시하지 않는다. verdict는 not_applicable, merg
 project와 각 지적·이전 회귀 ID마다 한 행을 작성한다(command-N은 실행기가 추가).
 command는 해당 검증을 포함하는 등록 검사 명령 그대로, result는 테스트 위치·입력·기대값·판정 근거,
 지적별 reproduction·root_cause·related_paths·fix는 실제 재현·원인·호출 경로·수정 근거다.
+prior-ID도 reproduction에 이전 발생 조건과 현재 등록 검사가 그 조건을 검증하는 근거를 적는다.
 추가 검사·의미 판단이 필요하거나 불확실하거나 blocked면 null로 두어 별도 검증한다.
 """
                 return common + f'''시작 로컬 HEAD {tx.get('edit_head', task['head'])}, 충돌 파일 {json.dumps(tx.get('conflicts', []), ensure_ascii=False)}.
@@ -191,7 +192,12 @@ pre-push 훅이 없어도 dry-run 종료 코드가 0이면 push_dry_run_passed�
 회귀 테스트를 찾아 재실행하고 확인할 수 없는 항목은 unresolved로 이유를 남긴다.
 최종 커밋에서 현재·이전 회귀 테스트와 필수 검증을 함께 실행한다. 이후 커밋이 바뀌면 전부 다시 실행한다.
 checks에는 아래 ID마다 한 건씩 최종 전체 SHA(head), 실제 명령(command), 결과(result), 상태(status)를 쓴다.
-러너가 검증한 command-N은 결과를 넘겨받고, 별도 증명이 필요한 이전 항목은 지정된 명령으로 확인한다. finding-N마다 reproduction에 수정 전 재현 결과,
+러너가 검증한 command-N은 결과를 넘겨받는다.
+prior-ID는 기존 명령을 참고해 같은 발생 조건과 완료 기준을 최종 SHA에서 확인한다.
+등록된 전체 검사에 해당 사례가 포함됐으면 command에 그 등록 명령을 한 줄에 그대로 적고,
+테스트 위치·입력·실제 결과와 확인한 발생 조건을 reproduction과 result에 남긴다.
+등록 검사 밖의 개별 검증과 구조화된 사례가 없는 legacy-ID는 기존에 기록된 명령을 다시 확인한다.
+finding-N마다 reproduction에 수정 전 재현 결과,
 root_cause에 코드 위치와 근본 원인, related_paths에 확인한 호출부·유사 경로와 각각의 영향 또는 제외 근거를 쓴다.
 fix에 수정 근거와 회귀 테스트 위치를, result에 완료 조건별 입력·기대 결과와 실제 결과(관련 경계값·예외 포함)를 기록한다.
 지적 외 항목에서 해당 없는 reproduction, root_cause, related_paths, fix는 빈 문자열로 둔다.
