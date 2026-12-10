@@ -577,6 +577,7 @@ class CleanupGitTests(unittest.TestCase):
             db = sqlite3.connect(file)
             try:
                 db.execute('CREATE TABLE files2(path TEXT UNIQUE NOT NULL, mtime REAL, data BLOB)')
+                db.execute('CREATE INDEX path_idx ON files2(path)')
             finally:
                 db.close()
         elif file.name.endswith('.meta.json'):
@@ -651,7 +652,7 @@ class CleanupGitTests(unittest.TestCase):
         self.assertTrue(first.is_file())
         self.assertTrue(keep.is_file())
 
-    def test_cache_replaced_during_staging_is_restored(self):
+    def test_cache_replaced_during_staging_is_preserved_without_overwrite(self):
         first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')
         last = self.cache_file(self.path, '.pytest_cache', 'v/cache/nodeids')
         rename = Path.rename
@@ -659,15 +660,38 @@ class CleanupGitTests(unittest.TestCase):
             if source == self.path / '.pytest_cache':
                 last.unlink()
                 last.write_text('local notes')
+                result = rename(source, target)
+                source.mkdir()
+                return result
             return rename(source, target)
 
         with patch.object(Path, 'rename', replace_then_move), self.assertRaises(failures.Blocked):
             self.invoke()
 
-        self.assertTrue(first.is_file())
-        self.assertEqual(last.read_text(), 'local notes')
-        self.assertEqual(list(self.root.glob('cleanup-caches-*')), [])
+        staging, = self.root.glob('cleanup-caches-*')
+        base = self.root / 'worktrees'
+        self.assertEqual((staging / first.relative_to(base)).read_text(), '["test_example.py::test_cache"]')
+        self.assertEqual((staging / last.relative_to(base)).read_text(), 'local notes')
+        self.assertEqual(list((self.path / '.pytest_cache').iterdir()), [])
         self.assertEqual(self.pushes, [])
+
+    def test_mypy_cache_db_with_local_table_is_preserved(self):
+        first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')
+        data = self.cache_file(self.path, '.mypy_cache', '3.13/cache.0.db')
+        db = sqlite3.connect(data)
+        try:
+            db.execute('CREATE TABLE local_notes (note TEXT)')
+            db.execute("INSERT INTO local_notes VALUES ('keep')")
+            db.commit()
+
+            with self.assertRaises(failures.Blocked):
+                self.invoke()
+
+            self.assertTrue(first.is_file())
+            self.assertEqual(db.execute('SELECT note FROM local_notes').fetchall(), [('keep',)])
+            self.assertTrue(data.is_file())
+        finally:
+            db.close()
 
     def test_hidden_index_change_blocks_the_first_deletion(self):
         first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')

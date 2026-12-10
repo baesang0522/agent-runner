@@ -1,10 +1,12 @@
 """병합 확인 후 전용 Worktree·브랜치 보존 조건 검사와 정리."""
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tempfile
@@ -48,6 +50,23 @@ def cache_entry_allowed(cache, entry, directory):
             and all(part.isidentifier() for part in parts[:-1]))
 
 
+def mypy_database(path):
+    try:
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True)) as db:
+            db.execute('PRAGMA trusted_schema = OFF')
+            objects = set(db.execute('SELECT type, name, tbl_name FROM sqlite_schema'))
+            for table in ('files', 'files2'):
+                required = {('table', table, table), ('index', f'sqlite_autoindex_{table}_1', table)}
+                if objects in (required, required | {('index', 'path_idx', table)}):
+                    columns = db.execute(f'PRAGMA table_xinfo({table})').fetchall()
+                    return (columns == [(0, 'path', 'TEXT', 1, None, 0, 0), (1, 'mtime', 'REAL', 0, None, 0, 0),
+                                        (2, 'data', 'BLOB', 0, None, 0, 0)]
+                            and db.execute('PRAGMA index_info(path_idx)').fetchall() in ([], [(0, 0, 'path')]))
+    except sqlite3.Error:
+        return False
+    return False
+
+
 def cache_data_allowed(cache, entry, stream):
     if entry == 'CACHEDIR.TAG':
         lines = stream.read(1024).splitlines()
@@ -60,15 +79,12 @@ def cache_data_allowed(cache, entry, stream):
                     b'# https://bford.info/cachedir/',
                 )) for line in lines[1:]))
     if entry == '.gitignore':
-        comment = b'# Created by pytest automatically.' if cache == '.pytest_cache' else b'# Automatically created by mypy'
+        comment = b'# Created by pytest automatically.' if cache.name == '.pytest_cache' else b'# Automatically created by mypy'
         return stream.read(128).splitlines() == [comment, b'*']
     if entry == 'README.md':
         return hashlib.sha256(stream.read(4096)).hexdigest() == PYTEST_README
     if entry.endswith('.db'):
-        header = stream.read(65536)
-        return (header.startswith(b'SQLite format 3\0')
-                and bool(re.search(rb'CREATE TABLE files2? *\(\s*path TEXT UNIQUE NOT NULL,\s*mtime REAL,\s*data BLOB\s*\)',
-                                   header)))
+        return stream.read(16) == b'SQLite format 3\0' and mypy_database(cache / entry)
     if entry == 'missing_stubs':
         packages = stream.read().splitlines()
         return bool(packages) and all(re.fullmatch(rb'(?:types-[\w.-]+|[\w.-]+-stubs)', name, re.I) for name in packages)
@@ -125,7 +141,7 @@ def cache_entries(cache):
                 data_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                 with os.fdopen(data_fd, 'rb') as stream:
                     if (cache_entry_identity(os.fstat(data_fd)) != entries[entry]
-                            or not cache_data_allowed(cache.name, entry, stream)):
+                            or not cache_data_allowed(cache, entry, stream)):
                         raise failures.Blocked('cleanup', f'생성된 테스트 캐시 파일인지 확인할 수 없습니다. {cache / entry}')
     if 'CACHEDIR.TAG' not in entries:
         raise failures.Blocked('cleanup', f'테스트 캐시 표식이 없습니다. {cache}')
@@ -150,16 +166,16 @@ def stage_caches(root, checked):
     if not any(checked.values()):
         return
     staging = Path(tempfile.mkdtemp(prefix='cleanup-caches-', dir=root))
-    moved = {}
+    moved = False
     try:
         for path, caches in checked.items():
             if cleanup_caches(path) != caches:
                 raise failures.Blocked('cleanup', f'검사 뒤 워크트리 상태가 변경됐습니다. {path}')
             for cache, entries in caches.items():
-                holding = staging / str(len(moved)) / cache.name
-                holding.parent.mkdir()
+                holding = staging / path.name / cache.name
+                holding.parent.mkdir(exist_ok=True)
                 cache.rename(holding)
-                moved[cache] = holding
+                moved = True
                 # Verify what was actually moved before deleting anything in the private directory.
                 if cache_entries(holding) != entries:
                     raise failures.Blocked('cleanup', f'검사 뒤 테스트 캐시가 변경됐습니다. {cache}')
@@ -167,14 +183,8 @@ def stage_caches(root, checked):
             if cleanup_caches(path):
                 raise failures.Blocked('cleanup', f'검사 뒤 테스트 캐시가 다시 생성됐습니다. {path}')
     except BaseException as error:
-        for cache, holding in reversed(list(moved.items())):
-            try:
-                if cache.parent.resolve() == cache.parent and not os.path.lexists(cache):
-                    holding.rename(cache)
-            except OSError:
-                pass
-        if any(os.path.lexists(holding) for holding in moved.values()):
-            raise failures.Blocked('cleanup', f'원래 위치에 캐시를 복구하지 못해 다음 경로에 보관했습니다. {staging}') from error
+        if moved:
+            raise failures.Blocked('cleanup', f'{error} 이동한 항목은 삭제하지 않고 다음 경로에 보관했습니다. {staging}') from error
         shutil.rmtree(staging)
         raise
     shutil.rmtree(staging)
