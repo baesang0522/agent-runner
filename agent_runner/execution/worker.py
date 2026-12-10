@@ -64,6 +64,19 @@ def archive(root, key, record):
     storage.save(history / f'{key}-{time.time_ns()}.json', record)
 
 
+def recovery_summary(record, state):
+    source = state.get(record.get('source_key'), {})
+    tx = record.get('transaction', {})
+    head = (record.get('local_candidate') or record.get('repair_from') or tx.get('commit')
+            or record.get('checkpoint', {}).get('head') or record.get('head'))
+    stage = record.get('stage', 'prepare')
+    record['recovery_summary'] = dict(
+        stage=stage, preserved_head=head, checks=record.get('runner_checks', {}).get('report_dir'),
+        edits=record.get('used_rework_attempts', source.get('used_rework_attempts')),
+        base_recoveries=record.get('base_recoveries', 0), action=failures.REASONS.get(record['reason']),
+        resume='병합 상태 확인' if record.get('review_verified') else tx.get('phase', stage))
+
+
 def check_review_retry(key, state):
     record = state[key]
     if record.get('rework'):
@@ -201,7 +214,16 @@ def next_base_recovery(record):
 
 
 def recover_base(root, key, record, state):
-    if record['role'] == 'reviewer':
+    if record.get('local_candidate') and not record.get('rework'):
+        selection.validate(record, state)
+        rework.publication_remote(record)
+        base = selection.current_base()
+        if base == record.get('initial_base'):
+            raise failures.Blocked('sha', '원격 기준 반영을 확인하지 못했습니다. 확인 후 retry하세요.')
+        archive(root, key, dict(record, reason='base_changed'))
+        runner_checks.discard_dry_run(root, key, record)
+        record.update(initial_base=base, base_recoveries=next_base_recovery(record), status='retry_pending')
+    elif record['role'] == 'reviewer':
         archive(root, key, dict(record, reason='base_changed'))
         record.update(obsolete_base=True, verdict='incomplete', review_verified=False, review_completed=False)
         record.pop('coverage', None)
@@ -293,7 +315,10 @@ def publish_rework(root, key, record):
     if checked_push_ref(path, pr, head) != head:
         if record['checkpoint'].get('push_hook') != rework.push_hook_state(path):
             raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
-        verification.push_head(path, pr['head']['ref'], head)
+        branch, remote = pr['head']['ref'], pr['head']['sha']
+        # Keep the update fast-forward only, even if the branch is deleted or rewound before push.
+        system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
+        verification.push_head(path, branch, head, f'--force-with-lease=refs/heads/{branch}:{remote}')
 
 
 def coder_file_state(path):
@@ -309,11 +334,32 @@ def resume_environment(record, path):
     previous = record.get('environment_failure')
     if previous and previous['probe'] == 'ps_exec' and not codex.sandbox_ps_available(path):
         raise failures.Blocked('environment', f"/bin/ps 실행이 계속 차단됐다. {previous['action']}")
-    if previous and record['role'] == 'coder' and not record.get('rework') and (
+    if previous and record['role'] == 'coder' and not (record.get('rework') or record.get('initial_merge')) and (
             not record.get('environment_tree') or coder_file_state(path) != record['environment_tree']):
         raise failures.Blocked('operation', '환경 중단 뒤 구현 파일·index·HEAD가 바뀌었다. 보존한 작업을 확인해 줘.')
     for field in ('environment_failure', 'environment_tree', 'environment_fix'):
         record.pop(field, None)
+
+
+def block_environment(record, path, result, *, editing=False):
+    failure = result.get('environment_failure')
+    if (not isinstance(failure, dict)
+            or not all(isinstance(failure.get(f), str) and failure[f].strip()
+                       for f in ('command', 'diagnostic', 'comparison', 'action'))
+            or failure.get('probe') not in ('ps_exec', 'manual')):
+        raise failures.Blocked('operation', '필수 검증의 환경 거부 진단·대조 근거·복구 조치가 필요하다.')
+    if failure['probe'] == 'ps_exec' and codex.sandbox_ps_available(path):
+        raise failures.Blocked('operation', '격리 대조에서 /bin/ps 실행 거부를 확인하지 못했다.')
+    if editing:
+        failure = dict(failure, changes=result.get('changes'))
+    if record['role'] == 'reviewer':
+        record['coverage'] = 'incomplete'
+    if record['role'] == 'coder' and not (record.get('rework') or record.get('initial_merge')):
+        record['environment_tree'] = coder_file_state(path)
+    record['environment_failure'] = failure
+    retry_hint = ('retry에서 /bin/ps 실행 가능 여부를 다시 확인해.'
+                  if failure['probe'] == 'ps_exec' else 'retry --environment-fix에 조치와 확인 결과를 적어 줘.')
+    raise failures.Blocked('environment', f"{failure['command']} — {failure['diagnostic']}\n{failure['action']}\n{retry_hint}")
 
 
 def agent_result(root, key, state, path, slot, **phase):
@@ -343,32 +389,127 @@ def agent_result(root, key, state, path, slot, **phase):
     if (result['outcome'] != 'done'
             or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
         if record['role'] == 'reviewer' and code == 'ci':
+            record['ci_only_incomplete'] = (
+                result['outcome'] == 'blocked' and record.get('coverage') == 'incomplete'
+                and not any(not evidence.follow_up(item) and item.get('status') != 'resolved'
+                            for item in record.get('findings', {}).values()))
             pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
             selection.validate_review(record, state, pr, live=True)
+            if context.REQUIRED_CHECKS and context.PROJECT.get('auto_merge'):
+                verification.ci_gate(record)
         if phase.get('report_only') and phase.get('rework_phase') == 'edit' and code == 'review':
             raise failures.Blocked('rework_limit', result['report'])
         if phase.get('rework_phase') == 'verify':
             record['failed_checks'] = result.get('checks')
         if code == 'environment':
-            if (not isinstance(failure, dict)
-                    or not all(isinstance(failure.get(f), str) and failure[f].strip()
-                               for f in ('command', 'diagnostic', 'comparison', 'action'))
-                    or failure.get('probe') not in ('ps_exec', 'manual')):
-                raise failures.Blocked('operation', '필수 검증의 환경 거부 진단·대조 근거·복구 조치가 필요하다.')
-            if failure['probe'] == 'ps_exec' and codex.sandbox_ps_available(path):
-                raise failures.Blocked('operation', '격리 대조에서 /bin/ps 실행 거부를 확인하지 못했다.')
-            if phase.get('rework_phase') == 'edit':
-                failure = dict(failure, changes=result.get('changes'))
-            if record['role'] == 'reviewer':
-                record['coverage'] = 'incomplete'
-            if record['role'] == 'coder' and not record.get('rework'):
-                record['environment_tree'] = coder_file_state(path)
-            record['environment_failure'] = failure
-            retry_hint = ('retry에서 /bin/ps 실행 가능 여부를 다시 확인해.'
-                          if failure['probe'] == 'ps_exec' else 'retry --environment-fix에 조치와 확인 결과를 적어 줘.')
-            raise failures.Blocked(code, f"{failure['command']} — {failure['diagnostic']}\n{failure['action']}\n{retry_hint}")
+            block_environment(record, path, result, editing=phase.get('rework_phase') == 'edit')
         raise failures.Blocked(code if code in failures.REASONS else 'agent', result.get('report'))
     return result
+
+
+class RepairQueued(Exception):
+    pass
+
+
+def schedule_repair(record):
+    record.update(status='retry_pending', repair_generation=record.get('repair_generation', 0) + 1)
+
+
+def check_initial_budget(record):
+    if record.get('used_rework_attempts', 0) >= selection.MAX_REWORK_ATTEMPTS:
+        raise failures.Blocked('rework_limit')
+
+
+def initial_repair(record, head):
+    check_initial_budget(record)
+    return dict(local_candidate=None, repair_from=head, repair_checks=record['failed_checks'])
+
+
+def diagnose_failure(root, key, state, slot, exc):
+    record = state[key]
+    reviewer = record['role'] == 'reviewer'
+    if record.get('rework') or (reviewer and not record.get('source_key')):
+        raise exc
+    head = record['head'] if reviewer else record['local_candidate']
+    path = Path(record['worktree'])
+    runner_checks.committed_tree(root, record, path, head)
+    selection.validate(record, state)
+    if reviewer:
+        source = state[record['source_key']]
+        if source.get('head') != head or source.get('status') != 'done':
+            raise failures.Blocked('sha')
+        verification.verify_result(record, path)
+    elif selection.current_base() != record['initial_base']:
+        raise failures.Blocked('base_changed')
+    failure = exc.evidence if isinstance(exc, verification.CheckFailure) else record['failed_checks']
+    archive(root, key, dict(record, failure=failure))
+    diagnosis = dict(record, role='coder', number=source['number'] if reviewer else record['number'],
+                     rework=True, rework_phase='diagnose', report_only=True,
+                     transaction=dict(commit=head, failure=failure))
+    result, folder = codex.execute(root, key, diagnosis, path, state, slot=slot)
+    proof = dict(head=head, failure=failure, diagnosis=result['report'], report_dir=folder, grant=record.get('grant'))
+    record['diagnosis'] = proof
+    if result.get('outcome') == 'blocked' and result.get('reason') == 'environment':
+        block_environment(record, path, result)
+    if isinstance(exc, verification.CheckFailure):
+        proof.update(ci_review=key, verified=bool(record.get('review_verified')))
+    if (result.get('outcome') != 'done' or result.get('reason') != 'none'
+            or result.get('code_defect') is not True or result.get('environment_failure') is not None):
+        code = result.get('reason')
+        raise failures.Blocked(code if code in failures.REASONS else exc.code, result['report'])
+    runner_checks.committed_tree(root, record, path, head)
+    if not reviewer:
+        selection.validate(record, state)
+        if selection.current_base() != record['initial_base']:
+            raise failures.Blocked('base_changed')
+        rework.publication_remote(record)
+        record.update(initial_repair(record, head))
+        schedule_repair(record)
+        return
+    with storage.locked(root, wait=True):
+        latest = storage.load_state(root)
+        latest[key] = record
+        selection.validate(record, latest)
+        if selection.current_base() != record['base']:
+            raise failures.Blocked('base_changed')
+        if selection.superseded_review(key, latest):
+            raise failures.Blocked('review')
+        followup = next(((k, t) for k, t in selection.candidates(latest, only_pr=record['number'], repair=proof)
+                         if t.get('repair_evidence') and t['source_key'] == record['source_key']
+                         and t['head'] == head), None)
+        if not followup:
+            raise failures.Blocked('review', '승인된 동일 PR의 자동 수정 대상을 확인하지 못했습니다.')
+        next_key, task = followup
+        refresh_handoff(root, next_key, task, latest)
+        queue_rework(latest, next_key, task)
+        record.update(status='done', repair_requested=True, review_verified=False)
+        record.pop('ci_retry_at', None)
+        storage.save(root / 'state.json', latest)
+
+
+def revisit_ci(root, key, task, state):
+    # A rerun can replace the failed job while its repair is queued. Only withdraw untouched work.
+    proof = task.get('repair_evidence', {})
+    review_key = proof.get('ci_review')
+    if not review_key or any(task.get(f) for f in ('transaction', 'checkpoint', 'rework_source', 'push_head')):
+        return None
+    review = state[review_key]
+    if selection.superseded_review(review_key, state):
+        raise failures.Blocked('review')
+    if task['base'] == review['base'] and selection.current_base() == review['base']:
+        try:
+            verification.ci_gate(review, previous=proof['failure'])
+        except verification.CheckFailure as current:
+            if current.evidence == proof['failure']:
+                return None
+        except verification.CIWaiting:
+            pass
+    archive(root, key, dict(task, reason='ci_changed'))
+    del state[key]
+    review.update(status='retry_pending', review_verified=proof['verified'], ci_retry_at=time.time())
+    review.pop('repair_requested', None)
+    storage.save(root / 'state.json', state)
+    return review_key
 
 
 def execute_rework(root, key, state, path, slot):
@@ -382,8 +523,9 @@ def execute_rework(root, key, state, path, slot):
     tx = record['transaction']
     if tx['phase'] == 'edit':
         changes = tx.get('edit_changes', [])
+        requested = record.get('review_report') or record.get('repair_evidence')
         needs_edit = (tx['conflicts'] or tx.get('repair_heads')
-                      or (record.get('review_report') and not (record.get('checkpoint') or record.get('rework_source'))))
+                      or (requested and not (record.get('checkpoint') or record.get('rework_source'))))
         if 'edit_changes' not in tx and needs_edit:
             if ((record.get('checkpoint') or record.get('rework_source'))
                     and 'used_rework_attempts' in record and not tx.get('edit_attempt')):
@@ -391,6 +533,10 @@ def execute_rework(root, key, state, path, slot):
             if record['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
                 raise failures.Blocked('rework_limit')
             report_only = record.get('used_rework_attempts', 0) >= selection.MAX_REWORK_ATTEMPTS
+            if record.get('repair_evidence') or tx.get('repair_heads'):
+                pr = selection.rework_pr(record, refresh_base=True)
+                checked_push_ref(path, pr, None)
+                selection.check_rework_review(record, storage.load_state(root))
             tx['edit_attempt'] = record['rework_attempt']
             try:
                 result = agent_result(root, key, state, path, slot, rework_phase='edit', report_only=report_only)
@@ -418,13 +564,18 @@ def execute_rework(root, key, state, path, slot):
         try:
             result = runner_checks.verify(root, key, state, path, slot, registered)
         except failures.Blocked as exc:
-            if exc.code != 'tests' or not tx.get('failure'):
+            if (exc.code != 'tests' or not tx.get('failure') or tx['failure']['kind'] == 'setup'
+                    or tx['failure']['exit_code'] in (126, 127)):
                 raise
             rework.check_transaction(root, key, record)
+            selection.rework_pr(record)
+            if tx['commit'] in tx.get('repair_heads', {}):
+                raise failures.Blocked('tests', '이전 수정과 같은 커밋에서 검증이 다시 실패했습니다.')
             diagnosis = agent_result(root, key, state, path, slot, rework_phase='diagnose', report_only=True)
             if diagnosis.get('code_defect') is True and diagnosis.get('reason') == 'none':
                 rework.prepare_repair(root, key, record)
-                raise failures.Blocked('tests', diagnosis['report'] + ' 재시도하면 보존한 커밋에서 수정한다.') from exc
+                schedule_repair(record)
+                raise RepairQueued from exc
             raise
         if rows is None:
             result = agent_result(root, key, state, path, slot, rework_phase='verify')
@@ -464,12 +615,73 @@ def rework_feedback(state, record):
     return current
 
 
+def integrate_initial(root, key, state, path, slot, base):
+    record = state[key]
+    head = record['local_candidate']
+    if not record.get('transaction'):
+        runner_checks.committed_tree(root, record, path, head)
+        if system.run('git', 'merge-base', base, head, cwd=path) == base:
+            return head
+        selection.validate(record, state)
+        repository.guard_config(root / 'repository')
+        record['implementation_report'] = record.get('report', '')
+        record.update(initial_merge=True, base=base)
+        record.setdefault('used_rework_attempts', 0)
+        record['rework_attempt'] = record['used_rework_attempts'] + 1
+        rework.begin(root, key, record, path)
+    tx = record['transaction']
+    if tx['phase'] in rework.STAGED_HOOK_PHASES:
+        resume_environment(record, path)
+        rework.finish_staged(root, key, record)
+    rework.check_transaction(root, key, record)
+    if tx['phase'] == 'edit':
+        changes = tx.get('edit_changes', [])
+        if tx['conflicts'] and 'edit_changes' not in tx:
+            if record['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
+                raise failures.Blocked('rework_limit')
+            rework.validate_edit(record)
+            try:
+                result = agent_result(root, key, state, path, slot, rework=True, rework_phase='edit',
+                                      report_only=record['used_rework_attempts'] >= selection.MAX_REWORK_ATTEMPTS)
+            except Exception:
+                rework.remember_progress(root, key, record)
+                raise
+            changes = result['changes']
+        rework.commit(root, key, record, changes)
+    head = repository.tested_commit(root, record, tx['commit'])['head']
+    archive(root, key, record)
+    if record.get('implementation_report') and record['implementation_report'] != record.get('report'):
+        record['report'] = record['implementation_report'] + '\n\n' + record['report']
+    record.update(local_candidate=head)
+    for field in ('transaction', 'initial_merge', 'rework_attempt', 'runner_checks'):
+        record.pop(field, None)
+    storage.save_task(root, key, record)
+    if tx['base'] != base:
+        return integrate_initial(root, key, state, path, slot, base)
+    return head
+
+
 def verify_initial_coder(root, key, state, path, slot):
     record = state[key]
     head = record.get('local_candidate')
     if not runner_checks.enabled():
         raise failures.Blocked('requirements', '이 구현의 등록된 필수 검증 명령을 복구해 주세요.')
+    branch = f'codex/issue-{record["number"]}-local-agent'
+    fetched = system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=path)
+    record.setdefault('initial_base', fetched)
+    if 'initial_remote' not in record:
+        remote = verification.remote_branch_head(path, branch)
+        if remote and remote not in (head, record.get('repair_from')):
+            raise failures.Blocked('sha', '기존 원격 브랜치의 소유권을 확인할 수 없습니다.')
+        record['initial_remote'] = remote
+        storage.save_task(root, key, record)
     if head is None:
+        if record.get('repair_from'):
+            record.setdefault('implementation_report', record.get('report', ''))
+            check_initial_budget(record)
+            selection.validate(record, state)
+            rework.publication_remote(record)
+            runner_checks.committed_tree(root, record, path, record['repair_from'])
         record['stage'] = 'prepare'
         runner_checks.preflight(root, key, state, path, slot)
         record['stage'] = 'coder'
@@ -483,21 +695,43 @@ def verify_initial_coder(root, key, state, path, slot):
             if repair_from == head:
                 raise failures.Blocked('tests', '실패를 수정한 후속 커밋이 필요합니다.')
             system.run('git', 'merge-base', '--is-ancestor', repair_from, head, cwd=path)
+            if not system.run('git', 'diff', '--name-only', repair_from, head, cwd=path):
+                raise failures.Blocked('tests', '수정 전과 코드가 같습니다.')
+            record['used_rework_attempts'] = record.get('used_rework_attempts', 0) + 1
             record.pop('repair_from')
             record.pop('repair_checks', None)
+            record['report'] = record['implementation_report'] + '\n\n' + record['report']
+        if 'initial_title' not in record:
+            record['initial_title'] = system.run('git', 'show', '-s', '--format=%s', head, cwd=path)
         record['local_candidate'] = head
         storage.save_task(root, key, record)
     record['stage'] = 'verify'
+    if record.get('environment_failure') and not record.get('initial_merge'):
+        resume_environment(record, path)
     with timings.timed_stage(root, record, 'verify'):
         base = selection.current_base()
-        branch = f'codex/issue-{record["number"]}-local-agent'
-        remote = verification.remote_branch_head(path, branch)
+        remote = rework.publication_remote(record)
+        if remote and record.get('publication_head'):
+            existing = publication.open_pr(record, branch)
+            if existing and existing['head']['sha'] != remote:
+                raise failures.Blocked('sha', '기존 PR과 원격 head가 다릅니다.')
+        if fetched != base or record['initial_base'] != base:
+            raise failures.Blocked('base_changed')
+        head = integrate_initial(root, key, state, path, slot, base)
         push_ref = f'{head}:refs/heads/{branch}' if remote != head else None
         if push_ref and remote:
             system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
         runner_checks.registered(root, key, state, path, slot, head, base, push_ref=push_ref,
                                  push_remote=remote if push_ref else None)
-        record.update(publication.publish(root, record, path, head, base, remote))
+        record.update(initial_remote=remote, publication_head=head)
+        storage.save_task(root, key, record)
+        published = publication.publish(root, key, record, path, head, base, remote)
+        if selection.current_base() != base:
+            raise failures.Blocked('base_changed')
+        if published['base'] != base:
+            raise failures.Blocked('sha', 'PR 기준 반영 지연입니다. 게시부터 retry하세요.')
+        selection.validate(record, state)
+        record.update(published)
 
 
 def verify_review_commands(root, key, state, path, slot):
@@ -658,8 +892,20 @@ def once(root, queue_id=None):
                         try:
                             if task.get('status') == 'retry_pending':
                                 check_review_retry(key, state)
-                            if queued is not None or task.get('re_review') or task.get('network_retry_at'):
+                            if task.get('repair_evidence') and (prior := revisit_ci(root, key, task, state)):
+                                if queued is not None:
+                                    queued.update(key=prior, task=dict(state[prior]), status='pending', reason='')
+                                return
+                            if (queued is not None or task.get('re_review') or task.get('network_retry_at')
+                                    or task.get('ci_retry_at') or task.get('repair_evidence')):
                                 selection.validate(task, state)
+                                if task.get('closed_without_merge'):
+                                    task.pop('ci_retry_at', None)
+                                    state[key] = task
+                                    storage.save(root / 'state.json', state)
+                                    if queued is not None:
+                                        queued.update(task=dict(task), status='done', reason='')
+                                    return
                         except failures.GitHubConnectionError as exc:
                             record = state.setdefault(key, task)
                             defer_network(record, exc, stage=record.get('network_stage', 'prepare'))
@@ -698,6 +944,7 @@ def once(root, queue_id=None):
                             if key in state:
                                 runner_checks.discard_dry_run(root, key, state[key])
                                 state[key].update(status='blocked', reason=exc.code, error=str(exc))
+                                recovery_summary(state[key], state)
                                 for field in NETWORK_FIELDS:
                                     state[key].pop(field, None)
                                 mail.notice(root, key, state[key])
@@ -758,7 +1005,7 @@ def once(root, queue_id=None):
                 record['coder_started'] = False
             if task['role'] == 'reviewer' and task.get('status') == 'retry_pending':
                 record['review_started_at'] = evidence.review_time(task)
-            for field in ('reason', 'error', 'finished_at', 'codex_pid', 'codex_pid_started_at'):
+            for field in ('reason', 'error', 'recovery_summary', 'finished_at', 'codex_pid', 'codex_pid_started_at'):
                 record.pop(field, None)
             record.setdefault('stage', 'review' if task['role'] == 'reviewer' else 'coder')
             timing_started = timings.start_timing(root, key, record)
@@ -767,6 +1014,11 @@ def once(root, queue_id=None):
                 queued.update(status='running', reason='')
         print(f'시작: {key}', flush=True)
         try:
+            if record.get('ci_retry_at') and not resume:
+                # An incomplete review can only be retried once the CI blocker clears.
+                lifecycle.check_gate(record, verification.ci_gate)
+                record.pop('ci_retry_at', None)
+                record.pop('ci_wait_started', None)
             if resume and not record.get('merge_commit'):
                 pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
                 if not pr.get('merged'):
@@ -793,6 +1045,7 @@ def once(root, queue_id=None):
                         source = state.get(record.get('source_key'))
                         record.update(selection.reviewer_handoff(task_for_review, source, state))
                     finally:
+                        record.pop('ci_only_incomplete', None)
                         record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)
@@ -846,6 +1099,23 @@ def once(root, queue_id=None):
                             latest[key] = record
                             storage.save(root / 'state.json', latest)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
+            if isinstance(exc, RepairQueued):
+                return
+            if isinstance(exc, (runner_checks.RegisteredFailure, verification.CheckFailure)):
+                try:
+                    diagnose_failure(root, key, state, slot, exc)
+                    return
+                except Exception as diagnosis_error:
+                    exc = diagnosis_error
+            if isinstance(exc, verification.CIWaiting):
+                now = time.time()
+                start = record.setdefault('ci_wait_started', now)
+                limit = context.PROJECT.get('ci_timeout_seconds', context.PROJECT.get('task_timeout_seconds', 3600))
+                if now < start + limit:
+                    record.update(status='retry_pending', stage='ci', ci_detail=str(exc),
+                                  ci_retry_at=min(now + 60, start + limit))
+                    return
+                exc = failures.Blocked('ci', f'CI 대기 {limit}초 초과. {exc}. GitHub 확인 후 retry로 병합 검사를 재개하세요.')
             if getattr(exc, 'code', None) == 'base_changed':
                 try:
                     recover_base(root, key, record, state)
@@ -861,6 +1131,7 @@ def once(root, queue_id=None):
             if reason not in failures.REASONS:
                 reason = {'ci': 'ci', 'merge': 'merge', 'cleanup': 'cleanup'}.get(record['stage'], 'operation')
             record.update(status='blocked', reason=reason, error=str(exc) or '종료 요청으로 중단')
+            recovery_summary(record, state)
             runner_checks.discard_dry_run(root, key, record)
             with storage.locked(root, wait=True):
                 mail.notice(root, key, record)
@@ -926,7 +1197,7 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
                                for check in record.get('failed_checks', []))):
                 raise failures.Blocked('requirements', '최초 구현의 등록 테스트가 실패한 경우에 코드 수정을 재개할 수 있습니다.')
             runner_checks.committed_tree(root, record, Path(record['worktree']), head)
-            updates.update(local_candidate=None, repair_from=head, repair_checks=record['failed_checks'])
+            updates.update(initial_repair(record, head))
         env_block = record.get('environment_failure') if record.get('reason') == 'environment' else None
         if environment_fix is not None and not env_block:
             raise ValueError('--environment-fix는 환경 중단 기록이 있는 작업에서만 사용할 수 있다.')
@@ -957,6 +1228,12 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
                 raise failures.Blocked('review')
             check_handoff(root, followup, state)
             updates = followup
+        elif record.get('initial_merge'):
+            if record.get('transaction'):
+                rework.check_transaction(root, key, record)
+            else:
+                repository.check_rework_tree(root, record, record['local_candidate'])
+            rework.validate_edit(record)
         elif record.get('transaction'):
             tx = record['transaction']
             used = record.get('used_rework_attempts', record['rework_attempt'])
@@ -989,6 +1266,8 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
         record.pop('external', None)
         for field in NETWORK_FIELDS:
             record.pop(field, None)
+        record.pop('ci_wait_started', None)
+        record.pop('ci_retry_at', None)
         record.update(updates, retry_requested_at=storage.stamp(), status='retry_pending')
         storage.save(root / 'state.json', state)
         if entry is not None:

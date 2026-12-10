@@ -19,7 +19,7 @@ REASONS = {
     'base_changed': '작업 중 기준 브랜치가 변경됐습니다.',
     'push_limit': '검증한 커밋의 전송 재시도 한도에 도달했습니다.',
     'base_limit': '이 재작업의 기준 변경 복구 한도에 도달했습니다.',
-    'rework_limit': f'재작업 한도 도달. PR당 최대 {MAX_REWORK_ATTEMPTS}회까지 수정할 수 있습니다. 작업 기록과 파일을 확인하세요.',
+    'rework_limit': f'재작업 한도 도달. 최초 구현 이후 최대 {MAX_REWORK_ATTEMPTS}회까지 수정할 수 있습니다. 작업 기록과 파일을 확인하세요.',
     'agent': 'Agent가 작업을 완료하지 못했습니다. 로컬 보고를 확인하세요.',
     'review': '독립 리뷰에서 수정 필요 또는 검증 미완료로 판정했습니다.',
     'sha': '검토 이후 PR 상태나 head/base 커밋이 변경됐습니다.',

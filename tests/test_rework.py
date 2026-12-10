@@ -971,15 +971,19 @@ class ReworkTests(unittest.TestCase):
                 self.assertNotIn('checkpoint', self.state[key])
                 return
             if failure in ('test', 'hook'):
-                self.assertEqual(self.state[key]['status'], 'blocked', self.state[key])
-                self.assertEqual(self.state[key]['reason'], 'tests')
+                if failure == 'test':
+                    self.assertEqual(self.state[key]['status'], 'retry_pending', self.state[key])
+                    self.assertFalse((self.root / 'notifications.json').exists())
+                else:
+                    self.assertEqual(self.state[key]['status'], 'blocked', self.state[key])
+                    self.assertEqual(self.state[key]['reason'], 'tests')
                 self.assertNotIn('network_retry_at', self.state[key])
                 self.assertFalse(getattr(self, 'pushes', 0))
                 self.assertNotIn('checkpoint', self.state[key])
                 if failure == 'hook':
                     hook.unlink()
-                with self.mocked_github():
-                    worker.retry(self.root, key)
+                    with self.mocked_github():
+                        worker.retry(self.root, key)
                 self.run_worker(execute)
         record = self.state[key]
         self.assertEqual(record['status'], 'done', record)
@@ -1918,6 +1922,9 @@ Path("too-late").touch()
                     self.behind = 0
                     self.pushes = getattr(self, 'pushes', 0) + 1
                     if getattr(self, 'lose_response', False):
+                        # Simulate process interruption before reconciliation for manual recovery tests.
+                        raise KeyboardInterrupt('interrupted after push')
+                    if getattr(self, 'transport_lost', False):
                         raise RuntimeError('push response lost')
                     return result
             return real_run(*args, **kwargs)
@@ -2155,6 +2162,29 @@ Path("too-late").touch()
             self.run_worker(self.merge_and_test)
         self.assertEqual(self.pushes, 1)
         self.assertEqual(self.candidate()[0][1]['role'], 'reviewer')
+
+    def test_rework_lost_response_reconciles_without_retry_or_notice(self):
+        key = self.start_third_rework()
+        self.transport_lost = True
+        with self.local_transport():
+            self.run_worker(self.merge_and_test, self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'done', self.state[key])
+        self.assertEqual(self.pushes, 1)
+        self.assertFalse((self.root / 'notifications.json').exists())
+
+    def test_rework_rejects_remote_rewind_between_validation_and_push(self):
+        key = self.start_third_rework()
+        original = verification.push_head
+        ancestor = self.state['coder']['base']
+
+        def rewind(path, branch, head, *options):
+            self.git('update-ref', 'refs/heads/' + branch, ancestor, cwd=self.remote)
+            original(path, branch, head, *options)
+
+        with self.local_transport(), patch.object(verification, 'push_head', side_effect=rewind):
+            self.run_worker(self.merge_and_test, self.queue_id)
+        self.assertEqual(self.state[key]['status'], 'blocked')
+        self.assertEqual(self.git('rev-parse', self.pr['head']['ref'], cwd=self.remote), ancestor)
 
     def test_lost_push_response_resumes_without_second_push_or_coder(self):
         key = self.start_third_rework()
@@ -3746,6 +3776,95 @@ Path("too-late").touch()
         self.assertEqual(len(reviews), 2)
         self.assertNotEqual(*reviews)
         self.assertEqual(reviews[-1], (self.pr['head']['sha'], self.pr['base']['sha']))
+        self.assertFalse((self.root / 'notifications.json').exists())
+
+    def test_reviewer_registered_failure_queues_only_managed_coder(self):
+        self.make_repo()
+        self.behind = 0
+        storage.save(self.root / 'state.json', self.state)
+
+        def fail(root, key, state, path, slot):
+            state[key]['failed_checks'] = [dict(id='test', head=self.pr['head']['sha'])]
+            raise checks.RegisteredFailure('tests')
+
+        def diagnose(root, key, task, *args, **kwargs):
+            self.assertEqual((task['role'], task['rework_phase'], task['report_only']), ('coder', 'diagnose', True))
+            return dict(outcome='done', reason='none', code_defect=True, report='regression'), 'logs'
+
+        with self.local_transport(), patch.object(worker, 'verify_review_commands', side_effect=fail):
+            self.run_worker(diagnose)
+        repair = list(self.state.values())[-1]
+        self.assertEqual((repair['role'], repair['status']), ('coder', 'retry_pending'))
+        self.assertEqual(repair['repair_evidence']['head'], self.pr['head']['sha'])
+        self.assertFalse((self.root / 'notifications.json').exists())
+
+    def test_successful_ci_rerun_withdraws_unstarted_repair(self):
+        self.make_repo()
+        self.behind = 0
+        storage.save(self.root / 'state.json', self.state)
+        clear = dict(outcome='done', verdict='clear', coverage='preserved',
+                     coverage_evidence='tested', report='clear')
+
+        def execute(root, key, task, *args, **kwargs):
+            if task.get('rework_phase') == 'diagnose':
+                return dict(outcome='done', reason='none', code_defect=True, report='failure'), 'logs'
+            return clear, 'logs'
+
+        with self.local_transport(), patch.object(verification, 'ci_gate',
+                side_effect=[verification.CheckFailure(dict(attempt=1)), None]):
+            self.run_worker(execute)
+            self.assertEqual(len(self.state), 3)
+            self.run_worker(lambda *a, **kw: self.fail('obsolete repair'))
+        self.assertEqual(len(self.state), 2)
+        review = list(self.state.values())[-1]
+        self.assertTrue(review['review_verified'])
+        self.assertEqual(review['status'], 'retry_pending')
+        self.assertFalse((self.root / 'notifications.json').exists())
+
+    def test_current_ci_defect_reaches_edit_and_fresh_review(self):
+        self.check_ci_repair(incomplete=False)
+
+    def test_ci_only_incomplete_can_repair_but_needs_new_independent_review(self):
+        self.check_ci_repair(incomplete=True)
+
+    def check_ci_repair(self, incomplete):
+        self.make_repo()
+        context.REQUIRED_CHECKS = {'build': 15368}
+        self.behind = 0
+        self.state['coder']['used_rework_attempts'] = 4
+        storage.save(self.root / 'state.json', self.state)
+        old = self.pr['head']['sha']
+        calls = []
+
+        def execute(root, key, task, path, state, **kwargs):
+            phase = task.get('rework_phase', 'review')
+            calls.append(phase)
+            if phase == 'diagnose':
+                self.assertTrue(task['report_only'])
+                return dict(outcome='done', reason='none', code_defect=True, report='regression'), 'logs'
+            if phase == 'edit':
+                (path / 'coder.txt').write_text('corrected\n')
+                return self.edit_result('coder.txt')
+            if phase == 'verify':
+                return self.verified(path, task)
+            if incomplete and task['head'] == old:
+                return dict(outcome='blocked', reason='ci', verdict='incomplete', coverage='incomplete',
+                            coverage_evidence='only CI failed', findings=[], report='CI failed'), 'logs'
+            return dict(outcome='done', verdict='clear', coverage='preserved',
+                        coverage_evidence='tested revision', report='clear'), 'logs'
+
+        with self.local_transport(), patch.object(verification, 'ci_gate',
+                side_effect=verification.CheckFailure(dict(head=old, failed_steps=[2]))):
+            self.run_worker(execute)
+            self.assertEqual(list(self.state.values())[-1]['status'], 'retry_pending', self.state)
+            self.run_worker(execute)
+            repaired = list(self.state.values())[-1]
+            self.assertEqual(repaired['status'], 'done', repaired)
+            self.assertEqual(repaired['used_rework_attempts'], 5)
+            context.PROJECT['auto_merge'] = False
+            self.run_worker(execute)
+        self.assertNotEqual(self.pr['head']['sha'], old)
+        self.assertEqual(calls, ['review', 'diagnose', 'edit', 'verify', 'review'])
         self.assertFalse((self.root / 'notifications.json').exists())
 
     def test_ci_retry_on_same_revision_preserves_review_and_code_budget(self):

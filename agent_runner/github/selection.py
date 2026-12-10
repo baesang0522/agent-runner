@@ -20,6 +20,9 @@ def current_base():
 
 def rework_pr(task, *, refresh_base=False):
     """재작업 직전에도 승인 이벤트·원격 PR의 정체성과 SHA를 고정한다."""
+    if (repair := task.get('repair_evidence')) and repair.get('grant'):
+        if label_authorization(task['pr'], context.LABELS['reviewer']) != repair['grant']:
+            raise failures.Blocked('permission')
     issue = github.api(f'repos/{context.REPO}/issues/{task["number"]}')
     if (not task.get('grant') or issue['state'] != 'open' or 'pull_request' in issue
             or label_authorization(task['number'], context.LABELS['coder']) != task['grant']):
@@ -78,7 +81,7 @@ def check_rework_budget(task, pr=None):
         raise failures.Blocked('base_limit')
     conflict = task.get('rework_reason') == 'conflict' and (pr is None or pr.get('mergeable') is False)
     if (task['rework_attempt'] > MAX_REWORK_ATTEMPTS
-            and (task.get('review_key') or conflict or 'used_rework_attempts' not in task)):
+            and (task.get('repair_evidence') or task.get('review_key') or conflict or 'used_rework_attempts' not in task)):
         raise failures.Blocked('rework_limit')
 
 
@@ -134,11 +137,18 @@ def blocked_feedback(record):
     return record.get('status') == 'blocked' and record.get('reason') == 'review' and evidence.review_feedback(record)
 
 
+def review_blocks_edit(key, review, repair):
+    if review.get('coverage') == 'incomplete':
+        # Only the matching CI diagnosis can authorize an edit. This never authorizes merging.
+        return not (key and review.get('ci_only_incomplete') and repair and repair.get('ci_review') == key)
+    return review.get('coverage') == 'approval_required'
+
+
 def stale_rework(task, state):
     if not task.get('rework'):
         return False
-    _, latest = latest_review(state, task.get('pr'), task.get('head'), task.get('base'))
-    if latest.get('coverage') in ('approval_required', 'incomplete'):
+    latest_key, latest = latest_review(state, task.get('pr'), task.get('head'), task.get('base'))
+    if review_blocks_edit(latest_key, latest, task.get('repair_evidence')):
         return True
     key = task.get('review_key')
     if not key:
@@ -166,7 +176,7 @@ def old_limit(record):
             and 'requested_model' not in record and not record.get('report_dir'))
 
 
-def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
+def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, repair=None):
     issues = [] if only_pr else github.pages(
         f'repos/{context.REPO}/issues?state=open&labels=agent%3Aimplement&per_page=100')
     for issue in issues:
@@ -190,7 +200,8 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
         n = pr['number']
         source_issue = re.fullmatch(r'codex/issue-(\d+)-local-agent', pr['head'].get('ref', ''))
         issue_number = int(source_issue[1]) if source_issue else None
-        if any(r.get('status') == 'running' and r.get('role') == 'coder'
+        if any((r.get('status') == 'running' or (r.get('publication_head') and r.get('status') != 'done'))
+               and r.get('role') == 'coder'
                and (r.get('pr') == n or r.get('number') == issue_number) for r in state.values()):
             continue
         timing = {}
@@ -237,7 +248,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
             head, base = latest['head']['sha'], current_base()
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
             review_base = latest['base']['sha']
-            _, review = latest_review(state, n, head, base)
+            latest_key, review = latest_review(state, n, head, base)
             if (feedback_review.get('reason') in ('rework_limit', 'base_limit')
                     or (feedback_review.get('grant') and not grant)):
                 continue
@@ -245,7 +256,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                     and review.get('reason') in ('review', 'requirements', 'rework_limit')
                     and (not grant or grant == review.get('grant'))):
                 continue
-            reason = 'review' if feedback else None
+            reason = 'review' if feedback else ('tests' if repair else None)
             if review_base == base and latest.get('mergeable') is False:
                 reason = 'conflict'
             elif comparison['behind_by'] > 0:
@@ -253,7 +264,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
             # An older runner may already have published this commit without itemized checks.
             if not reason and not review and managed.get('rework') and not managed.get('targets'):
                 reason = 'verify_history'
-            if reason and review.get('coverage') not in ('approval_required', 'incomplete'):
+            if reason and not review_blocks_edit(latest_key, review, repair):
                 key = f'rework-{n}-{head}-{base}-{managed["grant"]}'
                 if reason == 'verify_history':
                     key += '-history'
@@ -272,7 +283,10 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None):
                                 rework_attempt=attempt, used_rework_attempts=used,
                                 authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
                                 worktree=managed['worktree'], **feedback)
-                    if managed.get('rework') and managed['base'] != base and not recovering:
+                    if repair:
+                        task['repair_evidence'] = repair
+                    if ((managed.get('rework') or managed.get('initial_base'))
+                            and managed['base'] != base and not recovering):
                         recoveries += 1
                     task['base_recoveries'] = recoveries
                     if reason == 'verify_history':
@@ -327,11 +341,15 @@ def validate(task, state):
             raise failures.Blocked('permission')
         return
     pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
+    if (task.get('status') == 'retry_pending' and task.get('ci_retry_at')
+            and pr.get('state') == 'closed' and not pr.get('merged')):
+        task.update(status='done', closed_without_merge=True, review_verified=False)
+        return
     # A lost merge response must still reach finalize's merged-PR verification and cleanup.
     if pr.get('merged') and task.get('status') == 'retry_pending' and (
             task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')):
         return
-    validate_review(task, state, pr, live=bool(task.get('network_retry_at')))
+    validate_review(task, state, pr, live=bool(task.get('network_retry_at') or task.get('ci_retry_at')))
     if not (task.get('network_retry_at') and task.get('model_completed')):
         task.update(reviewer_handoff(task, state.get(task.get('source_key')), state))
 
@@ -343,6 +361,8 @@ def validate_review(task, state, pr, *, live=False):
         raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')
     source = state.get(task.get('source_key'))
     if source:
+        if source.get('head') and source['head'] != task['head']:
+            raise failures.Blocked('sha', '관리 중인 구현과 PR head가 다릅니다.')
         issue = github.api(f'repos/{context.REPO}/issues/{source["number"]}')
         if (issue['state'] != 'open' or not source.get('grant')
                 or label_authorization(source['number'], context.LABELS['coder']) != source['grant']):
