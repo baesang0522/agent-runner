@@ -1,4 +1,5 @@
 """러너가 작업 커밋의 필수 검증과 게시를 이어서 처리하는 경로."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -180,7 +181,7 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test'])
         self.assertNotIn('runner_checks', self.record)
 
-    def test_initial_push_dry_run_dns_failure_preserves_candidate_for_reverification(self):
+    def test_initial_push_dry_run_dns_retry_reuses_tests_and_environment(self):
         self.dry_run_failures = 3
         with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError) as raised:
             self.invoke()
@@ -188,10 +189,59 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'dry-run', 'dry-run'])
         self.assertNotIn('runner_checks', self.record)
         saved = self.record['local_candidate']
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        self.assertTrue((folder / 'environment' / 'uv-env' / 'prepared').is_file())
+        self.state = storage.load_state(self.root)
+        self.record = self.state[self.key]
+        self.events.clear()
+        self.invoke()
+        self.assertEqual(self.events, ['dry-run', 'push', 'pr'])
+        self.assertEqual(self.remote, saved)
+        self.assertNotIn('dry_run_resume', self.record)
+        self.assertFalse((folder / 'environment').exists())
+        self.assertEqual(Path(self.record['runner_checks']['report_dir']), folder)
+        proof = json.loads((folder / 'result.json').read_text())
+        self.assertEqual(proof['base'], self.base)
+        self.assertEqual([step['kind'] for step in proof['steps']],
+                         ['setup', 'test', 'push', 'push', 'push', 'push'])
+        self.assertEqual([step['exit_code'] for step in proof['steps']], [0, 0, 128, 128, 128, 0])
+
+    def assert_dns_retry_reverifies(self, change_config):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError):
+            self.invoke()
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        change_config()
         self.events.clear()
         self.invoke()
         self.assertEqual(self.events, ['setup', 'test', 'dry-run', 'push', 'pr'])
-        self.assertEqual(self.remote, saved)
+        self.assertFalse((folder / 'environment').exists())
+        self.assertEqual(self.record['runner_checks']['base'], self.base)
+
+    def test_dns_retry_still_rechecks_approval_before_dry_run(self):
+        self.dry_run_failures = 3
+        with patch.object(checks.time, 'sleep'), self.assertRaises(errors.GitHubConnectionError):
+            self.invoke()
+        folder = checks.dry_run_folder(self.root, self.key, self.record)
+        self.revoke_after_test = True
+
+        with self.assertRaises(errors.Blocked) as raised:
+            self.invoke()
+
+        self.assertEqual(raised.exception.code, 'permission')
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'dry-run', 'dry-run'])
+        self.assertFalse((folder / 'environment').exists())
+        self.assertFalse(self.remote)
+
+    def test_dns_retry_reverifies_after_base_changes(self):
+        self.assert_dns_retry_reverifies(lambda: setattr(self, 'base', 'f' * 40))
+
+    def test_dns_retry_reverifies_after_registered_command_changes(self):
+        def change_command():
+            self.test += ' && true'
+            context.PROJECT['test_commands'] = [self.test]
+
+        self.assert_dns_retry_reverifies(change_command)
 
     def test_explicit_repair_creates_and_verifies_a_successor(self):
         self.fail_test = True

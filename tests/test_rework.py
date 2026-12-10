@@ -953,12 +953,18 @@ class ReworkTests(unittest.TestCase):
                 self.assertNotIn('worker_pid', record)
                 self.assertNotIn('runner_checks', record)
                 self.assertNotIn('checkpoint', record)
+                folder = checks.dry_run_folder(self.root, key, record)
+                self.assertTrue((folder / 'environment').is_dir())
                 self.assertFalse(hook_runs.exists())
                 self.assertFalse(getattr(self, 'pushes', 0))
                 with patch('time.time', return_value=record['network_retry_at']):
                     self.run_worker(execute)
                 self.assertEqual(dry_runs, 4)
                 self.assertEqual(hook_runs.read_text(), 'x')
+                self.assertFalse((folder / 'environment').exists())
+                self.assertNotIn('dry_run_resume', self.state[key])
+                self.assertEqual(Path(self.state[key]['runner_checks']['report_dir']), folder)
+                self.assertEqual(commands.count(['/bin/bash', '-eo', 'pipefail', '-c', 'test -f shared.txt']), 1)
             if failure in ('sha', 'hook_changed'):
                 self.assertEqual(self.state[key]['reason'], 'sha' if failure == 'sha' else 'tests')
                 self.assertFalse(getattr(self, 'pushes', 0))
@@ -982,7 +988,7 @@ class ReworkTests(unittest.TestCase):
                                  'base_after_test': ['edit'], 'hook': ['edit', 'diagnose'],
                                  'test': ['edit', 'diagnose', 'edit']}[failure])
         self.assertEqual(commands.count(['/bin/bash', '-eo', 'pipefail', '-c', command]),
-                         2 if failure in ('test', 'hook', 'dns_exhausted', 'base_after_test') else 1)
+                         2 if failure in ('test', 'hook', 'base_after_test') else 1)
         self.assertEqual({row['head'] for row in record['checks']}, {record['head']})
         self.assertIn('finding-1', {row['id'] for row in record['checks']})
         self.assertTrue((Path(record['report_dir']) / 'result.json').exists())

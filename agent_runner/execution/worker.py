@@ -222,6 +222,7 @@ def recover_base(root, key, record, state):
                 if field in tx:
                     source[field] = tx[field]
             archive(root, key, dict(record, reason='base_changed'))
+            runner_checks.discard_dry_run(root, key, record)
             record.update(base=base, base_recoveries=count, rework_source=source, push_retries=0)
             for field in ('transaction', 'checkpoint', 'runner_checks', 'push_head'):
                 record.pop(field, None)
@@ -694,6 +695,7 @@ def once(root, queue_id=None):
                             if queued is not None:
                                 queued.update(status='blocked' if key in state else 'cancelled', reason=exc.code)
                             if key in state:
+                                runner_checks.discard_dry_run(root, key, state[key])
                                 state[key].update(status='blocked', reason=exc.code, error=str(exc))
                                 for field in NETWORK_FIELDS:
                                     state[key].pop(field, None)
@@ -858,6 +860,7 @@ def once(root, queue_id=None):
             if reason not in failures.REASONS:
                 reason = {'ci': 'ci', 'merge': 'merge', 'cleanup': 'cleanup'}.get(record['stage'], 'operation')
             record.update(status='blocked', reason=reason, error=str(exc) or '종료 요청으로 중단')
+            runner_checks.discard_dry_run(root, key, record)
             with storage.locked(root, wait=True):
                 mail.notice(root, key, record)
         finally:
