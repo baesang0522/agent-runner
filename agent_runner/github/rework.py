@@ -382,7 +382,7 @@ def commit(root, key, task, changes):
             if b'\0' in data or re.search(marker, data, re.M):
                 storage.save_task(root, key, task)
                 raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
-    tx['edit_changes'] = changes
+    tx['edit_changes'] = [dict(path=name, sha256=digest) for name, digest in manifest.items()]
     storage.save_task(root, key, task)
     validate_edit(task, refresh_base=True)
     check_transaction(root, key, task)

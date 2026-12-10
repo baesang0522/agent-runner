@@ -124,7 +124,7 @@ CI 통과를 위해 기존 테스트를 삭제·skip하거나 단언을 완화�
             return common + f"""PR 게시 전 Issue #{task['number']}의 기준 통합 충돌만 해결한다.
 기준 {task['base']}, 기존 구현 {task['local_candidate']}, 충돌 {task['transaction']['conflicts']}.
 양쪽 요구를 보존하고 불명확하면 중단한다. Git 메타데이터 변경·커밋·게시 금지.
-changes에 변경 경로와 최종 SHA-256(삭제는 deleted)을 기록한다. verification_plan은 null로 둔다.
+changes에 수정·삭제한 파일의 상대 경로 path만 기록한다. verification_plan은 null로 둔다.
 """
         if task.get('rework'):
             used = task.get('used_rework_attempts', task['rework_attempt'] - 1)
@@ -154,7 +154,7 @@ GitHub 댓글·리뷰를 게시하지 않는다. verdict는 not_applicable, merg
                 findings = {name: item for name, item in task.get('targets', {}).items() if name.startswith('finding-')}
                 if task.get('report_only'):
                     return common + f'''수정 한도에 도달한 뒤 중단된 작업이다. 보존된 파일과 충돌 index를 읽기 전용으로 대조한다.
-필수 지적 {json.dumps(findings, ensure_ascii=False)}과 충돌 해결이 완료됐으면 changes에 변경 경로와 SHA-256(삭제는 deleted)을 보고한다.
+필수 지적 {json.dumps(findings, ensure_ascii=False)}과 충돌 해결이 완료됐으면 changes에 수정·삭제한 파일의 상대 경로 path만 보고한다.
 추가 편집이 필요하면 blocked, reason=review와 남은 수정 내용을 보고한다. 실행기가 파일과 index를 확인하고 최종 커밋을 검증한다.
 '''
                 if tx.get('failure'):

@@ -1423,9 +1423,15 @@ class ReworkTests(unittest.TestCase):
         task['timing'] = {'run_id': 'test-run'}
         with self.mocked_github():
             rework.begin(self.root, key, task, self.path)
+            for options in ({}, dict(report_only=True), dict(initial_merge=True, local_candidate=task['head'])):
+                text = prompts.prompt(dict(task, rework_phase='edit', **options), self.path)
+                self.assertNotIn('SHA-256', text)
+                self.assertIn('path', text)
             content = b'both changes\n'
             (self.path / 'shared.txt').write_bytes(content)
             rework.commit(self.root, key, task, [{'path': 'shared.txt'}])
+            self.assertEqual(task['transaction']['edit_changes'],
+                             [dict(path='shared.txt', sha256=hashlib.sha256(content).hexdigest())])
         self.assertEqual(task['transaction']['phase'], 'verify')
         self.assertEqual(task['transaction']['changes'], {'shared.txt': hashlib.sha256(content).hexdigest()})
 
