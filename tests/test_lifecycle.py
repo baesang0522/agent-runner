@@ -477,7 +477,7 @@ class CleanupGitTests(unittest.TestCase):
         self.git('config', 'user.name', 'Test')
         self.git('config', 'user.email', 'test@example.com')
         self.git('remote', 'add', 'origin', f'https://github.com/{context.REPO}.git')
-        (self.repo / '.gitignore').write_text('private/\n.venv/\n')
+        (self.repo / '.gitignore').write_text('private/\n.venv/\n.pytest_cache/\n.mypy_cache/\n')
         self.git('add', '.gitignore')
         self.git('commit', '-qm', 'initial')
         self.head = self.git('rev-parse', 'HEAD')
@@ -560,6 +560,84 @@ class CleanupGitTests(unittest.TestCase):
             self.invoke()
         self.assertEqual(data.read_bytes(), b'local only')
         self.assertTrue(self.git('rev-parse', 'codex/issue-9-local-agent'))
+
+    def review_worktree(self):
+        path = self.root / 'worktrees' / 'pr-10-review'
+        self.git('worktree', 'add', '--detach', str(path), self.head)
+        self.state['reviewer'] = dict(role='reviewer', number=10, head=self.head, worktree=str(path))
+        return path
+
+    def cache_file(self, path, name, relative):
+        cache = path / name
+        file = cache / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        (cache / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+        file.write_text('test cache')
+        return file
+
+    def test_recognized_caches_in_coder_and_review_worktrees_are_removed(self):
+        review = self.review_worktree()
+        self.cache_file(review, '.pytest_cache', 'v/cache/nodeids')
+        self.cache_file(self.path, '.mypy_cache', '3.13/cache.0.db')
+        self.cache_file(self.path, '.mypy_cache', '3.13/package/module.meta.json')
+        self.remote = f'{self.head}\trefs/heads/codex/issue-9-local-agent'
+
+        self.invoke()
+
+        self.assertFalse(review.exists())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.remote, '')
+        self.assertEqual(self.git('branch', '--list', 'codex/issue-9-local-agent'), '')
+        self.invoke()
+
+    def test_later_blocker_preserves_every_worktree_cache_and_branch(self):
+        first = self.cache_file(self.review_worktree(), '.pytest_cache', 'v/cache/nodeids')
+        last = self.cache_file(self.path, '.mypy_cache', '3.13/cache.0.db')
+        target = self.root / 'external.txt'
+        target.write_text('keep')
+        self.remote = f'{self.head}\trefs/heads/codex/issue-9-local-agent'
+        for relative, symlink in (
+            ('private/local.txt', False),
+            ('notes.txt', False),
+            ('.mypy_cache/keep.txt', False),
+            ('.mypy_cache/3.13/module.data.json', True),
+            ('.pytest_cache', True),
+        ):
+            with self.subTest(relative=relative):
+                blocker = self.path / relative
+                blocker.parent.mkdir(parents=True, exist_ok=True)
+                if symlink:
+                    blocker.symlink_to(target)
+                else:
+                    blocker.write_text('keep')
+
+                with self.assertRaises(failures.Blocked):
+                    self.invoke()
+
+                self.assertEqual(first.read_text(), 'test cache')
+                self.assertEqual(last.read_text(), 'test cache')
+                self.assertEqual(blocker.read_text(), 'keep')
+                self.assertEqual(self.git('rev-parse', 'codex/issue-9-local-agent'), self.head)
+                self.assertEqual(self.pushes, [])
+                blocker.unlink()
+
+    def test_cache_name_without_tool_marker_is_preserved(self):
+        data = self.path / '.pytest_cache' / 'README.md'
+        data.parent.mkdir()
+        data.write_text('local notes')
+        with self.assertRaises(failures.Blocked):
+            self.invoke()
+        self.assertEqual(data.read_text(), 'local notes')
+
+    def test_tracked_contents_in_a_cache_directory_prevent_purge(self):
+        data = self.cache_file(self.path, '.pytest_cache', 'v/cache/nodeids')
+        subprocess.run(['git', '-C', str(self.path), 'add', '-f', str(data)], check=True)
+        subprocess.run(['git', '-C', str(self.path), 'commit', '-qm', 'keep cache fixture'], check=True)
+        head = self.git('rev-parse', 'codex/issue-9-local-agent')
+        self.state['coder']['head'] = self.task['head'] = self.pull['head']['sha'] = head
+        with self.assertRaises(failures.Blocked):
+            self.invoke()
+        self.assertEqual(data.read_text(), 'test cache')
 
     def test_dirty_or_new_commit_is_preserved(self):
         (self.path / 'work.txt').write_text('new')
