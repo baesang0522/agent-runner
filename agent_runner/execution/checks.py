@@ -4,7 +4,7 @@ import time
 import uuid
 
 from agent_runner.execution import codex, evidence
-from agent_runner.github import repository, selection
+from agent_runner.github import repository, rework, selection
 from agent_runner.projects import context, settings
 from agent_runner.runtime import errors as failures, state as storage, system
 
@@ -42,6 +42,24 @@ def sandbox(path):
             '-c', profile + '.network.enabled=true', '--']
 
 
+def dry_run(path, ref):
+    hooks = rework.hook_directory(path)
+    executable = 'yes' if os.access(hooks / 'pre-push', os.X_OK) else 'no'
+    guard = """url=$(git remote get-url --push --all origin)
+hooks=$(git rev-parse --path-format=absolute --git-path hooks)
+active=no
+if [ -x "$hooks/pre-push" ]; then active=yes; fi
+if [ "$url" != "$1" ] || [ "$hooks" != "$2" ] || [ "$active" != "$3" ]; then
+    echo 'Sandbox push URL or pre-push hook differs from host' >&2
+    exit 1
+fi
+shift 3
+exec git "$@"
+"""
+    return ['/bin/sh', '-ec', guard, 'dry-run', f'https://github.com/{context.REPO}.git', str(hooks),
+            executable, 'push', '--dry-run', '--no-follow-tags', 'origin', ref]
+
+
 def verify(root, key, state, path, slot, rows):
     record = state[key]
     tx = record['transaction']
@@ -55,12 +73,13 @@ def verify(root, key, state, path, slot, rows):
     steps = [('setup', ['/bin/bash', '-eo', 'pipefail', '-c', cmd]) for cmd in configured['setup']]
     steps.extend(('test', ['/bin/bash', '-eo', 'pipefail', '-c', cmd]) for cmd in dict.fromkeys(configured['tests']))
     ref = f"{head}:refs/heads/codex/issue-{record['number']}-local-agent"
-    steps.append(('push', ['git', 'push', '--dry-run', '--no-follow-tags', 'origin', ref]))
+    steps.append(('push', dry_run(path, ref)))
     push_retries = 0
     results = []
     logs = {}
     with codex.rework_environment(root, record) as source:
         env = {k: source[k] for k in ('HOME', 'CODEX_HOME', 'PATH', 'USER', 'LANG', 'LC_ALL', 'TMPDIR',
+               'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
                'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'GH_PROMPT_DISABLED', 'PYTHONDONTWRITEBYTECODE',
                'UV_PROJECT_ENVIRONMENT', 'UV_CACHE_DIR', 'RUFF_CACHE_DIR') if k in source}
         for index, (kind, argv) in enumerate(steps):

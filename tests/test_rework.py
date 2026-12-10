@@ -887,20 +887,23 @@ class ReworkTests(unittest.TestCase):
             self.assertNotIn('GH_TOKEN', env)
             argv = args[args.index('--') + 1:]
             commands.append(argv)
-            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
-            if argv[0] == 'git':
+            self.assertEqual(env['GIT_CONFIG_GLOBAL'], os.devnull)
+            if '--dry-run' in argv:
                 self.assertIn('--dry-run', argv)
                 if failure == 'network' and commands.count(argv) == 1:
                     print("fatal: unable to access 'https://github.com/example/project.git/': Could not resolve host: github.com", file=log)
                     return 128
                 argv = list(argv)
-                argv[1:1] = ['-c', f'url.{self.remote.as_uri()}.insteadOf=https://github.com/{context.REPO}.git']
+                self.assertEqual(argv[4], f'https://github.com/{context.REPO}.git')
+                argv[4] = self.remote.as_uri()
+                env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0=f'url.{self.remote.as_uri()}.insteadOf',
+                           GIT_CONFIG_VALUE_0=f'https://github.com/{context.REPO}.git')
             code = subprocess.run(argv, cwd=cwd, env=env, stdout=log, stderr=log).returncode
-            if failure == 'hook_changed' and argv[0] == 'git':
+            if failure == 'hook_changed' and '--dry-run' in argv:
                 hook = self.repo / '.git/hooks/pre-push'
                 hook.write_text('#!/bin/sh\nexit 1\n')
                 hook.chmod(0o755)
-            if failure == 'sha' and argv[0] == 'git':
+            if failure == 'sha' and '--dry-run' in argv:
                 self.git('commit', '--allow-empty', '-qm', 'unexpected', cwd=cwd)
             return code
 
@@ -933,6 +936,28 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual({row['head'] for row in record['checks']}, {record['head']})
         self.assertIn('finding-1', {row['id'] for row in record['checks']})
         self.assertTrue((Path(record['report_dir']) / 'result.json').exists())
+
+    def test_dry_run_rejects_different_sandbox_hooks_or_push_url(self):
+        self.make_repo()
+        config = self.root / 'global'
+        hooks = self.root / 'hooks'
+        hooks.mkdir()
+        hook = hooks / 'pre-push'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        self.git('config', '--file', str(config), 'core.hooksPath', str(hooks))
+        self.git('remote', 'set-url', 'origin', str(self.remote))
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(config)):
+            command = checks.dry_run(self.path, 'HEAD:refs/heads/test')
+        for mismatch in ('url', 'hooks'):
+            with self.subTest(mismatch=mismatch):
+                args = list(command)
+                if mismatch == 'hooks':
+                    args[4] = str(self.remote)
+                env = dict(os.environ, GIT_CONFIG_GLOBAL=str(config) if mismatch == 'url' else os.devnull)
+                result = subprocess.run(args, cwd=self.path, env=env, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('differs from host', result.stderr)
 
     def test_planned_verification_uses_one_coder(self):
         self.run_planned()
