@@ -1,7 +1,9 @@
 """Coder·Reviewer 결과와 최신 PR·CI·보호 규칙 검증."""
 import json
+import os
 import re
 import subprocess
+import tempfile
 import time
 from urllib.parse import quote
 
@@ -157,7 +159,28 @@ def action_for(task, check, runs):
     return action, run, job
 
 
-def failed_job(task, check, runs):
+def diagnostic_codes(text):
+    matches = re.findall(r'\b(?:AssertionError|TypeError|SyntaxError|ImportError|ModuleNotFoundError|'
+                         r'PermissionError|TimeoutError|TS\d{4}|[A-Z]{1,3}\d{3})\b', text)
+    return list(dict.fromkeys(matches))[:5]
+
+
+def failed_step_codes(job, attempt):
+    # gh can cache the run archive. Discard it and keep only recognized diagnostics.
+    with tempfile.TemporaryDirectory(prefix='runner-ci-') as cache:
+        try:
+            log = system.run('gh', 'run', 'view', '--repo', context.REPO, '--job', job,
+                             '--attempt', str(attempt), '--log-failed', env=dict(os.environ, XDG_CACHE_HOME=cache, TMPDIR=cache))
+        except failures.GitHubConnectionError:
+            raise failures.GitHubConnectionError('실패 단계 로그 조회 중 연결이 끊겼습니다.') from None
+        except failures.Blocked:
+            raise failures.Blocked('permission', '실패 단계 로그 조회 권한을 확인해 주세요.') from None
+        except RuntimeError:
+            raise failures.Blocked('ci', '현재 실패 단계 로그를 확인하지 못했습니다.') from None
+    return diagnostic_codes(log)
+
+
+def failed_job(task, check, runs, previous):
     action, run, job = action_for(task, check, runs)
     if action.get('status') != 'completed':
         raise CIWaiting('ci', 'Actions 재실행 또는 종료 대기')
@@ -167,21 +190,26 @@ def failed_job(task, check, runs):
             or data.get('head_sha') != task['head']
             or data.get('conclusion') != 'failure' or data.get('name') != check['name']):
         raise failures.Blocked('ci', '현재 실행의 실패 작업을 확인할 수 없습니다.')
-    # Never persist arbitrary log lines, credentials or commands from Actions.
-    annotations = github.api(f'repos/{context.REPO}/check-runs/{job}/annotations?per_page=30')
+    if (previous and previous.get('link') == check['link'] and previous.get('attempt') == action['run_attempt']
+            and previous.get('head') == task['head'] and previous.get('base') == task['base']):
+        return previous
+    check_url = data.get('check_run_url', f'https://api.github.com/repos/{context.REPO}/check-runs/{job}')
+    match = re.fullmatch(rf'https://api.github.com/repos/{re.escape(context.REPO)}/check-runs/(\d+)', check_url)
+    if not match:
+        raise failures.Blocked('ci', '실패한 작업의 검사 주소가 저장소와 일치하지 않습니다.')
+    annotations = github.api(f'repos/{context.REPO}/check-runs/{match[1]}/annotations?per_page=30')
     locations = []
     for row in annotations:
         path = row.get('path', '')
         if row.get('annotation_level') == 'failure' and re.fullmatch(r'[\w./-]{1,180}', path):
-            kinds = re.findall(r'\b(?:AssertionError|TypeError|SyntaxError|ImportError|ModuleNotFoundError|'
-                               r'PermissionError|TimeoutError|TS\d{4}|[A-Z]{1,3}\d{3})\b', row.get('message', ''))
-            locations.append(dict(path=path, line=row.get('start_line'), errors=kinds[:5]))
+            locations.append(dict(path=path, line=row.get('start_line'), errors=diagnostic_codes(row.get('message', ''))))
+    steps = [s['number'] for s in data.get('steps', []) if s.get('conclusion') == 'failure']
+    codes = failed_step_codes(job, action['run_attempt']) if steps and not any(r['errors'] for r in locations) else []
     return dict(link=check['link'], attempt=action['run_attempt'], head=task['head'], base=task['base'],
-                annotations=locations,
-                failed_steps=[s['number'] for s in data.get('steps', []) if s.get('conclusion') == 'failure'])
+                annotations=locations, failed_steps=steps, errors=codes)
 
 
-def ci_gate(task):
+def ci_gate(task, *, previous=None):
     args = ('gh', 'pr', 'checks', str(task['number']), '--repo', context.REPO)
     all_checks = json.loads(system.run(*args, '--json', 'name,bucket,link'))
     required = json.loads(system.run(*args, '--required', '--json', 'name,bucket,link'))
@@ -191,7 +219,7 @@ def ci_gate(task):
     runs = {}
     for check in rows:
         if check['bucket'] == 'fail':
-            raise CheckFailure(failed_job(task, check, runs))
+            raise CheckFailure(failed_job(task, check, runs, previous))
     for check in rows:
         bucket = check['bucket']
         if bucket == 'cancel':

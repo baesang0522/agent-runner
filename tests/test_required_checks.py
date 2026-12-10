@@ -115,6 +115,10 @@ class RequiredChecksTests(unittest.TestCase):
                 if self.fail_push:
                     raise RuntimeError('push failed')
                 self.remote = args[-1].split(':', 1)[0]
+                if getattr(self, 'advance_after_push', False):
+                    self.git(self.repo, 'commit', '--allow-empty', '-qm', 'parallel')
+                    self.base = self.git(self.repo, 'rev-parse', 'HEAD')
+                    self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
                 if self.lose_push_response:
                     raise errors.GitHubConnectionError('push response lost')
                 return ''
@@ -168,6 +172,17 @@ class RequiredChecksTests(unittest.TestCase):
         folder = Path(self.record['runner_checks']['report_dir'])
         self.assertEqual(sorted(path.name for path in folder.iterdir()),
                          ['0-setup.log', '1-test.log', '2-push.log', 'result.json'])
+
+    def test_confirmed_initial_push_cannot_recreate_deleted_branch_during_base_recovery(self):
+        self.advance_after_push = True
+        self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'retry_pending')
+        self.assertEqual(self.record['initial_remote'], self.remote)
+        self.remote = ''
+        self.invoke(once=True)
+        self.assertEqual((self.record['status'], self.record['reason']), ('blocked', 'sha'))
+        self.assertEqual(self.events.count('push'), 1)
+        self.assertIsNone(self.pull)
 
     def test_lost_create_response_reuses_existing_pr(self):
         self.lose_create_response = True

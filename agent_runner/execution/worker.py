@@ -389,6 +389,10 @@ def agent_result(root, key, state, path, slot, **phase):
     if (result['outcome'] != 'done'
             or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
         if record['role'] == 'reviewer' and code == 'ci':
+            record['ci_only_incomplete'] = (
+                result['outcome'] == 'blocked' and record.get('coverage') == 'incomplete'
+                and not any(not evidence.follow_up(item) and item.get('status') != 'resolved'
+                            for item in record.get('findings', {}).values()))
             pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
             selection.validate_review(record, state, pr, live=True)
             if context.REQUIRED_CHECKS and context.PROJECT.get('auto_merge'):
@@ -494,7 +498,7 @@ def revisit_ci(root, key, task, state):
         raise failures.Blocked('review')
     if task['base'] == review['base'] and selection.current_base() == review['base']:
         try:
-            verification.ci_gate(review)
+            verification.ci_gate(review, previous=proof['failure'])
         except verification.CheckFailure as current:
             if current.evidence == proof['failure']:
                 return None
@@ -721,7 +725,7 @@ def verify_initial_coder(root, key, state, path, slot):
                                  push_remote=remote if push_ref else None)
         record.update(initial_remote=remote, publication_head=head)
         storage.save_task(root, key, record)
-        published = publication.publish(root, record, path, head, base, remote)
+        published = publication.publish(root, key, record, path, head, base, remote)
         if selection.current_base() != base:
             raise failures.Blocked('base_changed')
         if published['base'] != base:
@@ -1041,6 +1045,7 @@ def once(root, queue_id=None):
                         source = state.get(record.get('source_key'))
                         record.update(selection.reviewer_handoff(task_for_review, source, state))
                     finally:
+                        record.pop('ci_only_incomplete', None)
                         record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
                             record.pop(field, None)

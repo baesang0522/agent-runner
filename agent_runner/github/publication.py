@@ -8,7 +8,7 @@ import time
 from agent_runner.execution import checks
 from agent_runner.github import client as github, rework, selection, verification
 from agent_runner.projects import context
-from agent_runner.runtime import errors as failures, system
+from agent_runner.runtime import errors as failures, state as storage, system
 
 
 def open_pr(task, branch):
@@ -26,7 +26,7 @@ def open_pr(task, branch):
     return pulls[0]
 
 
-def publish(root, task, path, head, base, previous_remote):
+def publish(root, key, task, path, head, base, previous_remote):
     branch = f'codex/issue-{task["number"]}-local-agent'
     ref = f'{head}:refs/heads/{branch}'
     checks.committed_tree(root, task, path, head)
@@ -60,6 +60,9 @@ def publish(root, task, path, head, base, previous_remote):
         verification.push_head(path, branch, head, lease)
     if verification.remote_branch_head(path, branch) != head:
         raise failures.Blocked('sha', '원격 브랜치가 검증한 커밋과 일치하지 않습니다.')
+    # Once delivery is confirmed, deletion or rewind is an external change, even before PR creation.
+    task['initial_remote'] = head
+    storage.save_task(root, key, task)
     if pr is None:
         pr = open_pr(task, branch)
         if pr is None:

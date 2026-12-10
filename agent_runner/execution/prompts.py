@@ -302,7 +302,7 @@ outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 �
 {instruction}
 명시적으로 거부된 완화가 남아 있으면 보류 대신 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
 대체 검증을 독립 확인하고 결정 적용 근거를 기록한다. 필수 CI·권한·병합 조건은 항상 확인한다.
-gh pr checks로 CI 상태도 별도로 기록한다. CI 진행 중이나 등록 대기만으로 독립 검토를 중단하지 않는다. 최종 CI 판정과 대기는 실행기가 맡는다. 문제 없음·수정 필요·검증 미완료를 구별한다.
+gh pr checks로 CI 상태도 별도로 기록한다. CI 진행 중이나 등록 대기만으로 독립 검토를 중단하지 않는다. 최종 CI 판정과 대기는 실행기가 맡는다. CI만 독립 검토의 남은 장애일 때만 blocked의 reason=ci를 사용한다. 다른 미검증·승인 문제가 있으면 그 사유를 우선한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
 문제가 없고 coverage=preserved이며 독립 검토·검증 근거가 충분할 때만 verdict=clear로 판정한다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.
 findings에는 새 지적만 한 번씩 기록한다. 최초 필수 항목은 initial, 선택적 개선은 follow_up으로 분류한다. 실행기가 영속 ID를 부여한다.

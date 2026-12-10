@@ -113,6 +113,15 @@ class LifecycleTests(unittest.TestCase):
             verification.ci_gate(task())
         self.assertEqual(denied.exception.code, 'permission')
 
+    def test_failed_step_log_keeps_only_codes_and_discards_cli_cache(self):
+        with patch.object(system, 'run', return_value='PRIVATE=secret $(unsafe) TypeError TS2322') as run:
+            self.assertEqual(verification.failed_step_codes('123', 2), ['TypeError', 'TS2322'])
+        self.assertIn('--log-failed', run.call_args.args)
+        self.assertFalse(Path(run.call_args.kwargs['env']['XDG_CACHE_HOME']).exists())
+        with patch.object(system, 'run', side_effect=RuntimeError('SECRET')), self.assertRaises(failures.Blocked) as error:
+            verification.failed_step_codes('123', 2)
+        self.assertNotIn('SECRET', str(error.exception))
+
     def test_failed_action_requires_current_attempt_and_keeps_only_diagnostic_fields(self):
         check = dict(name='build', bucket='fail', link=f'https://github.com/{context.REPO}/actions/runs/1/job/2')
         action = dict(head_sha=H, event='pull_request', status='completed', conclusion='failure', run_attempt=2,

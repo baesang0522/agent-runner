@@ -137,11 +137,18 @@ def blocked_feedback(record):
     return record.get('status') == 'blocked' and record.get('reason') == 'review' and evidence.review_feedback(record)
 
 
+def review_blocks_edit(key, review, repair):
+    if review.get('coverage') == 'incomplete':
+        # Only the matching CI diagnosis can authorize an edit. This never authorizes merging.
+        return not (key and review.get('ci_only_incomplete') and repair and repair.get('ci_review') == key)
+    return review.get('coverage') == 'approval_required'
+
+
 def stale_rework(task, state):
     if not task.get('rework'):
         return False
-    _, latest = latest_review(state, task.get('pr'), task.get('head'), task.get('base'))
-    if latest.get('coverage') in ('approval_required', 'incomplete'):
+    latest_key, latest = latest_review(state, task.get('pr'), task.get('head'), task.get('base'))
+    if review_blocks_edit(latest_key, latest, task.get('repair_evidence')):
         return True
     key = task.get('review_key')
     if not key:
@@ -241,7 +248,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
             head, base = latest['head']['sha'], current_base()
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
             review_base = latest['base']['sha']
-            _, review = latest_review(state, n, head, base)
+            latest_key, review = latest_review(state, n, head, base)
             if (feedback_review.get('reason') in ('rework_limit', 'base_limit')
                     or (feedback_review.get('grant') and not grant)):
                 continue
@@ -257,7 +264,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
             # An older runner may already have published this commit without itemized checks.
             if not reason and not review and managed.get('rework') and not managed.get('targets'):
                 reason = 'verify_history'
-            if reason and review.get('coverage') not in ('approval_required', 'incomplete'):
+            if reason and not review_blocks_edit(latest_key, review, repair):
                 key = f'rework-{n}-{head}-{base}-{managed["grant"]}'
                 if reason == 'verify_history':
                     key += '-history'

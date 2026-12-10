@@ -3810,7 +3810,14 @@ Path("too-late").touch()
         self.assertFalse((self.root / 'notifications.json').exists())
 
     def test_current_ci_defect_reaches_edit_and_fresh_review(self):
+        self.check_ci_repair(incomplete=False)
+
+    def test_ci_only_incomplete_can_repair_but_needs_new_independent_review(self):
+        self.check_ci_repair(incomplete=True)
+
+    def check_ci_repair(self, incomplete):
         self.make_repo()
+        context.REQUIRED_CHECKS = {'build': 15368}
         self.behind = 0
         self.state['coder']['used_rework_attempts'] = 4
         storage.save(self.root / 'state.json', self.state)
@@ -3828,6 +3835,9 @@ Path("too-late").touch()
                 return self.edit_result('coder.txt')
             if phase == 'verify':
                 return self.verified(path, task)
+            if incomplete and task['head'] == old:
+                return dict(outcome='blocked', reason='ci', verdict='incomplete', coverage='incomplete',
+                            coverage_evidence='only CI failed', findings=[], report='CI failed'), 'logs'
             return dict(outcome='done', verdict='clear', coverage='preserved',
                         coverage_evidence='tested revision', report='clear'), 'logs'
 
