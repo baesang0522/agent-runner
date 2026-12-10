@@ -14,6 +14,16 @@ from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, queue, state as storage, system
 
 
+NETWORK_RETRY_DELAY = 60
+NETWORK_FIELDS = ('network_retry_at', 'network_stage')
+
+
+def defer_network(record, exc, *, stage=None):
+    record.update(status='retry_pending', reason='network', error=str(exc),
+                  network_stage=stage or getattr(exc, 'stage', record.get('stage', 'prepare')),
+                  network_retry_at=time.time() + NETWORK_RETRY_DELAY)
+
+
 @contextmanager
 def queued_selection(root, identifier, *, claim=False):
     if identifier is None:
@@ -131,7 +141,7 @@ def discover(root, state, **options):
     retire_stale_reservations(root, state, check_grants=True)
     for key, record in state.items():
         if (record.get('status') == 'retry_pending' and not record.get('checkpoint')
-                and not record.get('transaction') and unstarted_rework(record)):
+                and not record.get('transaction') and not record.get('network_retry_at') and unstarted_rework(record)):
             try:
                 refresh_handoff(root, key, record, state)
             except failures.Blocked as exc:
@@ -263,8 +273,7 @@ def publish_rework(root, key, record):
     if checked_push_ref(path, pr, head) != head:
         if record['checkpoint'].get('push_hook') != rework.push_hook_state(path):
             raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
-        system.run('git', 'push', '--no-follow-tags', 'origin',
-                   f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
+        verification.push_head(path, pr['head']['ref'], head)
 
 
 def coder_file_state(path):
@@ -488,8 +497,12 @@ def execute_verified(root, key, state, slot):
         if record.get('review_key') and not feedback:
             raise failures.Blocked('review', '재작업을 요청한 리뷰가 더 이상 유효하지 않다.')
         record.update(feedback)
-    with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
-        path = repository.prepare(root, record)
+    if (record.get('network_retry_at') and record['role'] == 'reviewer' and record.get('worktree')
+            and (record.get('model_completed') or record.get('runner_checks'))):
+        path = Path(record['worktree'])
+    else:
+        with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
+            path = repository.prepare(root, record)
     record['worktree'] = str(path)
     storage.save_task(root, key, record)
     if record['role'] == 'coder' and not record.get('rework') and (
@@ -504,21 +517,25 @@ def execute_verified(root, key, state, slot):
     if checkpoint and checkpoint['base'] == record['base'] and checkpoint['head'] == record.get('push_head'):
         pr = selection.rework_pr(record)
         published = checked_push_ref(path, pr, checkpoint['head']) == checkpoint['head']
-    if (record.get('transaction') or not checkpoint or checkpoint['base'] != record['base'] or record.get('targets') != required
-            or (not published and (checkpoint.get('setup_commands', []) != context.PROJECT.get('setup_commands', [])
-                                   or checkpoint.get('push_hook') != rework.push_hook_state(path)))
-            or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):
-        published = False
-        if record.get('rework'):
-            record['targets'] = required
-            record.pop('checks', None)
-        with timings.timed_stage(root, record, record['role']):
-            if record.get('rework'):
-                if runner_checks.enabled() and record.get('transaction', {}).get('phase', 'edit') == 'edit':
-                    runner_checks.preflight(root, key, state, path, slot)
-                execute_rework(root, key, state, path, slot)
-            else:
+    if not record.get('rework'):
+        if not (record.get('network_retry_at') and record.get('model_completed')):
+            with timings.timed_stage(root, record, record['role']):
                 agent_result(root, key, state, path, slot)
+                record['model_completed'] = True
+                storage.save_task(root, key, record)
+    elif (record.get('transaction') or not checkpoint or checkpoint['base'] != record['base']
+          or record.get('targets') != required
+          or (record.get('runner_checks') and not runner_checks.same_result(record, checkpoint['head'], record['base']))
+          or (not published and (checkpoint.get('setup_commands', []) != context.PROJECT.get('setup_commands', [])
+                                 or checkpoint.get('push_hook') != rework.push_hook_state(path)))
+          or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):
+        published = False
+        record['targets'] = required
+        record.pop('checks', None)
+        with timings.timed_stage(root, record, record['role']):
+            if runner_checks.enabled() and record.get('transaction', {}).get('phase', 'edit') == 'edit':
+                runner_checks.preflight(root, key, state, path, slot)
+            execute_rework(root, key, state, path, slot)
     with timings.timed_stage(root, record, 'verify'):
         if record.get('rework'):
             latest = storage.load_state(root)
@@ -589,7 +606,8 @@ def once(root, queue_id=None):
                     retire_stale_reservations(root, state, check_grants=True)
                     if len(state) != count:
                         storage.save(root / 'state.json', state)
-                retries = ((k, r) for k, r in state.items() if r.get('status') == 'retry_pending')
+                retries = ((k, r) for k, r in state.items()
+                           if r.get('status') == 'retry_pending' and queue.retry_ready(r))
                 if queued is not None:
                     key = queued['key']
                     task = dict(state.get(key, queued['task']))
@@ -606,6 +624,8 @@ def once(root, queue_id=None):
                 else:
                     choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
+                    if not queue.retry_ready(task):
+                        return
                     if key not in state and selection.obsolete_candidate(task, state):
                         if queued is not None:
                             queued.update(status='cancelled', reason='review')
@@ -614,17 +634,35 @@ def once(root, queue_id=None):
                         try:
                             if task.get('status') == 'retry_pending':
                                 check_review_retry(key, state)
-                            if queued is not None or task.get('re_review'):
+                            if queued is not None or task.get('re_review') or task.get('network_retry_at'):
                                 selection.validate(task, state)
+                        except failures.GitHubConnectionError as exc:
+                            if key not in state:
+                                raise
+                            record = state[key]
+                            defer_network(record, exc, stage=record.get('network_stage', 'prepare'))
+                            storage.save(root / 'state.json', state)
+                            if queued is not None:
+                                queued.update(task=dict(record), status='pending', reason='network')
+                            return
                         except failures.Blocked as exc:
                             if exc.code == 'base_changed':
                                 record = dict(task, finished_at=storage.stamp())
                                 try:
                                     recover_base(root, key, record, state)
+                                except failures.GitHubConnectionError as recovery_error:
+                                    defer_network(record, recovery_error, stage='prepare')
+                                    state[key] = record
+                                    storage.save(root / 'state.json', state)
+                                    if queued is not None:
+                                        queued.update(task=dict(record), status='pending', reason='network')
+                                    return
                                 except failures.Blocked as recovery_error:
                                     state[key] = record
                                     exc = recovery_error
                                 else:
+                                    for field in NETWORK_FIELDS:
+                                        record.pop(field, None)
                                     state[key] = record
                                     storage.save(root / 'state.json', state)
                                     if queued is not None:
@@ -637,6 +675,8 @@ def once(root, queue_id=None):
                                 queued.update(status='blocked' if key in state else 'cancelled', reason=exc.code)
                             if key in state:
                                 state[key].update(status='blocked', reason=exc.code, error=str(exc))
+                                for field in NETWORK_FIELDS:
+                                    state[key].pop(field, None)
                                 mail.notice(root, key, state[key])
                                 storage.save(root / 'state.json', state)
                                 mail.flush_mail(root)
@@ -691,7 +731,7 @@ def once(root, queue_id=None):
             state[key] = dict(task, status='running', started_at=storage.stamp(),
                               **system.process_record(os.getpid(), 'worker_pid'))
             record = state[key]
-            if record.get('rework'):
+            if record.get('rework') and not task.get('network_retry_at'):
                 record['coder_started'] = False
             if task['role'] == 'reviewer' and task.get('status') == 'retry_pending':
                 record['review_started_at'] = evidence.review_time(task)
@@ -721,7 +761,10 @@ def once(root, queue_id=None):
                     lifecycle.finalize(root, key, latest)
             else:
                 record.pop('requested_model', None)
-                if task['role'] == 'reviewer':
+                if not (record.get('network_retry_at') and record.get('model_completed')):
+                    record.pop('model_completed', None)
+                    record.pop('model_head', None)
+                if task['role'] == 'reviewer' and not record.get('model_completed'):
                     try:
                         task_for_review = dict(record, review_verified=False)
                         source = state.get(record.get('source_key'))
@@ -740,7 +783,8 @@ def once(root, queue_id=None):
                     if record['coverage'] == 'incomplete':
                         record['verdict'] = 'incomplete'
                         raise failures.Blocked('review')
-                    record.update(review_completed=True, reviewed_at=storage.stamp())
+                    if not record.get('review_completed'):
+                        record.update(review_completed=True, reviewed_at=storage.stamp())
                     if evidence.review_feedback(record):
                         with storage.locked(root, wait=True):
                             latest = storage.load_state(root)
@@ -785,6 +829,9 @@ def once(root, queue_id=None):
                     return
                 except Exception as recovery_error:
                     exc = recovery_error
+            if isinstance(exc, failures.GitHubConnectionError):
+                defer_network(record, exc)
+                return
             if record['role'] == 'reviewer' and record.get('findings') and not record.get('review_completed'):
                 record['verdict'] = 'incomplete'
             reason = getattr(exc, 'code', None)
@@ -794,6 +841,9 @@ def once(root, queue_id=None):
             with storage.locked(root, wait=True):
                 mail.notice(root, key, record)
         finally:
+            if record.get('reason') != 'network':
+                for field in NETWORK_FIELDS:
+                    record.pop(field, None)
             record['finished_at'] = storage.stamp()
             timings.finish_timing(root, record, timing_started)
             with storage.locked(root, wait=True):
@@ -913,6 +963,8 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
             record.pop('review_verified', None)
             record.pop('review_completed', None)
         record.pop('external', None)
+        for field in NETWORK_FIELDS:
+            record.pop(field, None)
         record.update(updates, retry_requested_at=storage.stamp(), status='retry_pending')
         storage.save(root / 'state.json', state)
         if entry is not None:

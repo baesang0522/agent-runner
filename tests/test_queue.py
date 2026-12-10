@@ -506,6 +506,37 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
         self.assertEqual(starts, [('owner', 0), ('waiting', 0), ('waiting', 2)])
 
+    def test_scheduler_skips_network_backoff_and_dispatches_once_when_due(self):
+        waiting = self.task(status='retry_pending', reason='network', network_retry_at=1060)
+        self.sync({'a': [('other', self.task(2))]})
+        storage.save(self.root / 'a' / 'state.json', {'waiting': waiting})
+        starts = []
+
+        def start(command):
+            identifier = command[command.index('--queue-id') + 1]
+            key = next(e['key'] for e in queue.read(self.common)['entries'] if e['id'] == identifier)
+            starts.append(key)
+            child = MagicMock(pid=os.getpid())
+            def poll():
+                storage.save_task(self.root / 'a', key, self.task(status='done') if key == 'waiting'
+                                  else self.task(2, status='done'))
+                return 0
+            child.poll.side_effect = poll
+            return child
+
+        with (patch('time.time', return_value=1000) as clock, patch('time.sleep'),
+              patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(scheduler, 'scan', side_effect=lambda data, **kw: queue.synchronize(data)),
+              patch.object(scheduler.subprocess, 'Popen', side_effect=start)):
+            scheduler.schedule(self.root / 'config.json', self.data)
+            self.assertEqual(starts, ['other'])
+            entry = next(e for e in queue.read(self.common)['entries'] if e['key'] == 'waiting')
+            self.assertEqual((entry['status'], entry['reason']), ('pending', 'network'))
+            clock.return_value = 1060
+            scheduler.schedule(self.root / 'config.json', self.data)
+            scheduler.schedule(self.root / 'config.json', self.data)
+        self.assertEqual(starts, ['other', 'waiting'])
+
     def test_empty_or_offline_scan_is_bounded_and_does_not_cancel_saved_requests(self):
         for offline in (False, True):
             self.sync({'a': [('saved', self.task())]})

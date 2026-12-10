@@ -22,6 +22,15 @@ def remote_branch_head(path, branch):
     return system.run('git', 'ls-remote', '--heads', 'origin', ref, cwd=path).removesuffix(f'\t{ref}')
 
 
+def push_head(path, branch, head, *options):
+    try:
+        system.run('git', 'push', '--no-follow-tags', *options, 'origin',
+                   f'{head}:refs/heads/{branch}', cwd=path)
+    except failures.GitHubConnectionError:
+        if remote_branch_head(path, branch) != head:
+            raise
+
+
 def confirm_rework_head(task, path, branch, head, observed):
     checkpoint = task.get('checkpoint')
     if (observed['number'] != task['pr'] or observed['head']['ref'] != branch
@@ -51,11 +60,15 @@ def verify_result(task, path):
         expected = f'codex/issue-{task["number"]}-local-agent'
         if branch != expected or system.run('git', 'status', '--porcelain', cwd=path):
             raise RuntimeError('Coder 완료 후 브랜치가 다르거나 미커밋 변경이 남아 있다.')
+        if not task.get('rework') and task.get('model_completed') and 'model_head' not in task:
+            task['model_head'] = system.run('git', 'rev-parse', 'HEAD', cwd=path)
         prs = github.pages(f'repos/{context.REPO}/pulls?state=open&head={context.OWNER}:{branch}&per_page=100')
         if len(prs) != 1 or not selection.trusted_pr(prs[0]):
             raise RuntimeError('완료한 Coder 작업과 일치하는 열린 PR이 없다.')
         pr = prs[0]
         head = system.run('git', 'rev-parse', 'HEAD', cwd=path)
+        if head != task.get('model_head', head):
+            raise failures.Blocked('sha', '완료한 Coder의 로컬 커밋이 변경됐습니다.')
         if task.get('rework'):
             pr = confirm_rework_head(task, path, branch, head, pr)
             for ancestor in (task['head'], task['base']):

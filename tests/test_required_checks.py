@@ -43,6 +43,7 @@ class RequiredChecksTests(unittest.TestCase):
         self.fail_test = False
         self.move_head = False
         self.fail_push = False
+        self.lose_push_response = False
 
     def git(self, path, *args):
         return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
@@ -95,6 +96,8 @@ class RequiredChecksTests(unittest.TestCase):
                 if self.fail_push:
                     raise RuntimeError('push failed')
                 self.remote = args[-1].split(':', 1)[0]
+                if self.lose_push_response:
+                    raise errors.GitHubConnectionError('push response lost')
                 return ''
             if args[:3] == ('gh', 'pr', 'create'):
                 self.events.append('pr')
@@ -123,6 +126,13 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual(self.record['pr'], 12)
         self.assertIn('Closes #9', self.pull['body'])
         self.assertTrue(checks.same_result(self.record, self.remote, self.base))
+
+    def test_lost_push_response_is_reconciled_before_creating_pr(self):
+        self.lose_push_response = True
+        self.invoke()
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.record['head'], self.remote)
+        self.assertEqual(self.record['pr'], 12)
 
     def test_verifier_rejects_runner_state_in_the_sandbox_temporary_root(self):
         with self.assertRaises(errors.Blocked) as raised:

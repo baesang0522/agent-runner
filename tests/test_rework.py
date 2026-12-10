@@ -1049,12 +1049,10 @@ class ReworkTests(unittest.TestCase):
 
         with self.local_transport(), patch.object(selection, 'rework_pr', side_effect=check_pr):
             self.run_worker(edit)
-        self.assertEqual(self.state[key]['status'], 'blocked')
+        self.assertEqual(self.state[key]['status'], 'retry_pending')
         self.assertIn('connection interrupted', self.state[key]['error'])
         self.assertEqual(self.state[key]['used_rework_attempts'], 1)
-        with self.mocked_github():
-            worker.retry(self.root, key)
-        with self.local_transport():
+        with self.local_transport(), patch('time.time', return_value=self.state[key]['network_retry_at']):
             self.run_worker(lambda root, key, task, path, state, **kw: self.verified(path, task))
         self.assertEqual(self.state[key]['status'], 'done')
         self.assertEqual(self.state[key]['used_rework_attempts'], 1)

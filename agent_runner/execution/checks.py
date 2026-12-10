@@ -8,7 +8,7 @@ import time
 import uuid
 
 from agent_runner.execution import codex, evidence
-from agent_runner.github import repository, rework, selection
+from agent_runner.github import repository, rework
 from agent_runner.projects import context, settings
 from agent_runner.runtime import errors as failures, state as storage, system
 
@@ -102,7 +102,7 @@ def configured_steps(configured):
             for command in commands_for_step]
 
 
-def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None, before_push=None):
+def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None):
     record = state[key]
     folder = root / 'reports' / key / str(time.time_ns())
     folder.mkdir(parents=True)
@@ -116,8 +116,6 @@ def run_steps(root, key, state, path, slot, head, steps, *, check_tree=None, bef
                 raise failures.Blocked('power')
             if time.monotonic() >= deadline:
                 raise failures.Blocked('timeout')
-            if kind == 'push' and before_push:
-                before_push()
             if check_tree:
                 check_tree()
             log_path = folder / f'{index}-{kind}.log'
@@ -223,8 +221,7 @@ def verify(root, key, state, path, slot, rows):
     ref = f"{head}:refs/heads/codex/issue-{record['number']}-local-agent"
     steps = configured_steps(commands()) + [('push', dry_run(path, ref))]
     folder, results = run_steps(root, key, state, path, slot, head, steps,
-                                check_tree=lambda: repository.check_rework_tree(root, record, head),
-                                before_push=lambda: selection.rework_pr(record, refresh_base=True))
+                                check_tree=lambda: repository.check_rework_tree(root, record, head))
     logs = {step['argv'][-1]: step['log'] for step in results if step['kind'] == 'test'}
     for row in rows:
         row['result'] += f" / 최종 검사 exit 0 ({logs[row['command']]})"

@@ -216,12 +216,13 @@ class LifecycleTests(unittest.TestCase):
             with self.subTest(merged=merged):
                 state = {'review': task(grant=7)}
                 responses = [pr(), pr(), {'object': {'sha': B}}, pr(merged)]
-                responses.append(pr(True) if merged else {'object': {'sha': B}})
+                if merged:
+                    responses.append(pr(True))
                 with patch.object(github, 'api', side_effect=responses), \
                         patch.object(selection, 'label_authorization', return_value=7), \
                         patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \
                         patch.object(verification, 'review_gate'), patch.object(system, 'on_ac_power', return_value=True), \
-                        patch.object(system, 'run', side_effect=RuntimeError('merge response failed')) as merge, \
+                        patch.object(system, 'run', side_effect=failures.GitHubConnectionError('merge response failed')) as merge, \
                         patch.object(worktrees, 'cleanup') as clean:
                     if merged:
                         lifecycle.finalize(self.root, 'review', state)
@@ -232,6 +233,82 @@ class LifecycleTests(unittest.TestCase):
                             lifecycle.finalize(self.root, 'review', state)
                         clean.assert_not_called()
                     merge.assert_called_once()
+
+    def test_completed_review_resumes_ci_and_revalidates_remote_revision(self):
+        original = pr()
+        context.PROJECT['test_commands'] = ['test command']
+        expected_checks = dict(head=H, base=B, commands={'setup': [], 'tests': ['test command']})
+        candidate = task(grant=7, review_verified=False, runner_checks=expected_checks)
+        result = dict(outcome='done', verdict='clear', coverage='preserved', coverage_evidence='evidence',
+                      report='review done', merge_title='fix: 오류 처리 보완')
+        for remote_change in (None, 'head', 'base', 'permission', 'commands'):
+            with self.subTest(remote_change=remote_change):
+                storage.save(self.root / 'state.json', {})
+                context.PROJECT['test_commands'] = ['test command']
+                remote = pr()
+                if remote_change in ('head', 'base'):
+                    remote[remote_change]['sha'] = 'd' * 40
+
+                def api(path):
+                    if '/git/ref/' in path:
+                        return {'object': {'sha': current['base']['sha']}}
+                    return current
+
+                current = original
+                with (patch('time.time', return_value=1000) as clock,
+                      patch.object(system, 'on_ac_power', return_value=True),
+                      patch.object(repository, 'prerequisites'),
+                      patch.object(selection, 'candidates', side_effect=lambda state: [] if state else [('review', candidate)]),
+                      patch.object(selection, 'label_authorization', return_value=7) as grant,
+                      patch.object(github, 'api', side_effect=api),
+                      patch.object(repository, 'prepare', return_value=self.root) as prepare,
+                      patch.object(worker.runner_checks, 'run_steps', return_value=(self.root, [])) as run_checks,
+                      patch.object(worker.runner_checks, 'committed_tree'),
+                      patch.object(codex, 'execute', return_value=(result, 'logs')) as agent,
+                      patch.object(verification, 'verify_result', return_value={}),
+                      patch.object(verification, 'ci_gate', side_effect=[
+                          failures.GitHubConnectionError('offline'), None]) as ci,
+                      patch.object(verification, 'review_gate') as review_gate,
+                      patch.object(system, 'run') as merge,
+                      patch.object(verification, 'merged_pr', return_value=pr(True)),
+                      patch.object(worktrees, 'cleanup')):
+                    worker.once(self.root)
+                    waiting = storage.load_state(self.root)['review']
+                    self.assertEqual((waiting['status'], waiting['network_stage']), ('retry_pending', 'ci'))
+                    self.assertTrue(waiting['review_completed'])
+                    self.assertEqual(waiting['runner_checks'], expected_checks)
+                    ci.assert_called_once()
+                    current = remote
+                    if remote_change == 'permission':
+                        grant.return_value = None
+                    elif remote_change == 'commands':
+                        context.PROJECT['test_commands'] = ['new test command']
+                    clock.return_value = waiting['network_retry_at']
+                    worker.once(self.root)
+                    saved = storage.load_state(self.root)['review']
+                    if remote_change in (None, 'commands'):
+                        self.assertEqual(saved['status'], 'done')
+                        self.assertEqual(ci.call_count, 2)
+                        review_gate.assert_called_once()
+                        merge.assert_called_once()
+                    else:
+                        if remote_change == 'base':
+                            self.assertTrue(saved['obsolete_base'])
+                            self.assertFalse(saved['review_verified'])
+                        else:
+                            self.assertEqual((saved['status'], saved['reason']),
+                                             ('blocked', 'sha' if remote_change == 'head' else 'permission'))
+                        ci.assert_called_once()
+                        review_gate.assert_not_called()
+                        merge.assert_not_called()
+                    self.assertEqual(saved['review_started_at'], waiting['review_started_at'])
+                    agent.assert_called_once()
+                    prepare.assert_called_once()
+                    if remote_change == 'commands':
+                        self.assertEqual(run_checks.call_count, 2)  # preflight and registered checks
+                        self.assertEqual(saved['runner_checks']['commands']['tests'], ['new test command'])
+                    else:
+                        run_checks.assert_not_called()
 
     def test_lost_merge_response_retry_only_cleans(self):
         state = {'review': task(status='blocked', merge_attempted=True, coverage=None, coverage_evidence=None)}
