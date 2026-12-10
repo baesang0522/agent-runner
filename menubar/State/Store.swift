@@ -18,6 +18,12 @@ import SwiftUI
 
     @Published var draftModels = RoleModels(coder: "", reviewer: "")
     @Published var savedModels: RoleModels?
+    @Published var draftEffort = ""
+    @Published var savedEffort = ""
+    @Published var efforts: [String: [String]] = [:]
+    @Published var defaultEfforts: [String] = []
+    var effortChoices: [String] { efforts[draftModels.coder] ?? defaultEfforts }
+    var modelsChanged: Bool { draftModels != savedModels || draftEffort != savedEffort }
     @Published var modelChoices: [String] = []
     @Published var catalogError: String?
     @Published var modelError: String?
@@ -26,7 +32,7 @@ import SwiftUI
     @Published var didSaveModels = false
 
     func loadModels() {
-        guard !loadingModels, !savingModels, savedModels == nil || draftModels == savedModels else { return }
+        guard !loadingModels, !savingModels, savedModels == nil || !modelsChanged else { return }
         loadingModels = true
         modelError = nil
         didSaveModels = false
@@ -37,6 +43,10 @@ import SwiftUI
                 let response = try Backend.decode(ModelSettings.self, from: data)
                 savedModels = response.models
                 draftModels = response.models
+                savedEffort = response.effort
+                draftEffort = response.effort
+                efforts = response.efforts
+                defaultEfforts = response.defaultEfforts
                 modelChoices = response.choices
                 catalogError = response.catalogError
                 modelError = response.modelError
@@ -48,8 +58,9 @@ import SwiftUI
     }
 
     func saveModels() {
-        guard savedModels != nil, !loadingModels, !savingModels, draftModels != savedModels else { return }
+        guard savedModels != nil, !loadingModels, !savingModels, modelsChanged else { return }
         let models = draftModels
+        let effort = draftEffort
         savingModels = true
         didSaveModels = false
         modelError = nil
@@ -57,9 +68,11 @@ import SwiftUI
             defer { savingModels = false }
             do {
                 let data = try await Task.detached {
-                    try Backend.request(["save-models", "--coder=" + models.coder, "--reviewer=" + models.reviewer])
+                    try Backend.request(["save-models", "--coder=" + models.coder, "--reviewer=" + models.reviewer,
+                                         "--effort=" + effort])
                 }.value
                 savedModels = try Backend.decode(RoleModels.self, from: data)
+                savedEffort = effort
                 didSaveModels = true
             } catch {
                 modelError = error.localizedDescription

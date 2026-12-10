@@ -175,10 +175,12 @@ def register_project(path, config_path, name):
 
 
 def model_settings(root):
-    saved = settings.read(root).get('role_models', {})
+    config = settings.read(root)
+    saved = config.get('role_models', {})
     if not isinstance(saved, dict):
         raise ValueError('Coder·Reviewer 역할별 모델 설정이 필요해.')
-    result = {'models': {}, 'choices': []}
+    result = {'models': {}, 'choices': [], 'effort': settings.coder_effort(config),
+              'efforts': {}, 'default_efforts': settings.EFFORTS}
     errors = []
     for role in ('coder', 'reviewer'):
         try:
@@ -196,6 +198,14 @@ def model_settings(root):
         catalog = json.loads(response.stdout)['models']
         choices = [m['slug'] for m in catalog
                    if m['visibility'] == 'list' and settings.MODEL_ID.fullmatch(m['slug'])]
+        for model in catalog:
+            levels = [level['effort'] for level in model.get('supported_reasoning_levels', [])
+                      if level.get('effort') in settings.EFFORTS]
+            if levels:
+                result['efforts'][model['slug']] = levels
+        if result['efforts']:
+            result['default_efforts'] = [value for value in settings.EFFORTS
+                                         if any(value in levels for levels in result['efforts'].values())]
         if not choices:
             raise ValueError('빈 모델 목록')
         result['choices'] = list(dict.fromkeys(choices))
@@ -214,6 +224,7 @@ def main():
     parser.add_argument('--path', type=Path)
     parser.add_argument('--coder')
     parser.add_argument('--reviewer')
+    parser.add_argument('--effort')
     parser.add_argument('--id')
     parser.add_argument('--direction', choices=['front', 'up', 'down'])
     args = parser.parse_args()
@@ -225,7 +236,7 @@ def main():
             elif args.command in ('models', 'save-models'):
                 root = Path(configuration(args.config)['mail_root'])
                 result = (model_settings(root) if args.command == 'models'
-                          else settings.save_models(root, args.coder, args.reviewer))
+                          else settings.save_models(root, args.coder, args.reviewer, args.effort))
             elif args.command == 'decide':
                 if not args.id or not args.decision:
                     raise ValueError('작업과 결정을 선택해 줘.')

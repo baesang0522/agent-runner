@@ -46,6 +46,29 @@ class RoleModelTests(unittest.TestCase):
         self.assertFalse(result.get('catalog_error'))
         self.assertFalse((self.root / 'settings.json').exists())
 
+    def test_cli_usage_precedes_large_final_json(self):
+        result = json.dumps({'report': 'x' * 20000})
+        (self.root / 'result.json').write_text(result)
+        (self.root / 'execution.log').write_text('model: actual\nreasoning effort: medium\ntokens used\n80,970\n' + result)
+        codex.launch_summary(self.root, 'verify', '검증', 0)
+        summary = json.loads((self.root / 'launch.json').read_text())
+        self.assertEqual((summary['tokens'], summary['prompt_bytes']), (80970, 6))
+
+    def test_coder_effort_round_trip_and_legacy_save(self):
+        self.request('save-models', '--coder=a', '--reviewer=b', '--effort=medium')
+        self.save('a', 'b')
+        catalog = {'models': [dict(slug='a', visibility='list', supported_reasoning_levels=[dict(effort='medium')])]}
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(catalog), '')):
+            result = self.request('models')
+        self.assertEqual(result['effort'], 'medium')
+        self.assertEqual(result['efforts'], {'a': ['medium']})
+        self.request('save-models', '--coder=a', '--reviewer=b', '--effort=invalid', code=1)
+        self.assertEqual(settings.coder_effort(settings.read(self.root)), 'medium')
+        self.request('save-models', '--coder=a', '--reviewer=b', '--effort=')
+        self.assertEqual(settings.coder_effort(settings.read(self.root)), '')
+        args = codex.codex_command(self.root, 'out', 'schema', 'gpt-6.2-astra')
+        self.assertFalse(any('reasoning_effort' in arg for arg in args))
+
     def test_catalog_failure_keeps_saved_models_editable(self):
         self.save('model-a', '')
         for failure in [FileNotFoundError(), subprocess.TimeoutExpired('codex', 10), ValueError()]:
@@ -144,6 +167,7 @@ class RoleModelTests(unittest.TestCase):
             def finish():
                 if role == 'reviewer' and model == 'model-b':
                     self.save('new-model', '')
+                    settings.save_models(self.root, 'new-model', '', 'medium')
                 if rework:
                     env = start.call_args_list[0].kwargs['env']
                     scratch = Path(env['UV_PROJECT_ENVIRONMENT']).parent
@@ -152,6 +176,7 @@ class RoleModelTests(unittest.TestCase):
                     self.assertEqual(Path(env['RUFF_CACHE_DIR']).parent, scratch)
                     scratch.joinpath('fixture').write_text('test scratch')
                 log = start.call_args_list[0].kwargs['stderr']
+                print('model: reported-model\nreasoning effort: high', file=log)
                 print('ERROR: model_not_found', file=log, flush=True)
                 return 1
 
@@ -177,8 +202,13 @@ class RoleModelTests(unittest.TestCase):
                 self.assertEqual(args[args.index('--model') + 1], model)
             else:
                 self.assertNotIn('--model', args)
-            self.assertFalse(any('reasoning_effort' in arg for arg in args))
+            if role == 'coder' and rework:
+                self.assertIn('model_reasoning_effort="medium"', args)
+            else:
+                self.assertFalse(any('reasoning_effort' in arg for arg in args))
             self.assertEqual(storage.load_state(self.project)['key']['requested_model'], model)
             log = (Path(record['report_dir']) / 'execution.log').read_text()
+            summary = json.loads((Path(record['report_dir']) / 'launch.json').read_text())
+            self.assertEqual((summary['model'], summary['effort'], summary['prompt_bytes']), ('reported-model', 'high', 4))
             self.assertIn(role, log)
             self.assertIn(model or '기본 설정', log)

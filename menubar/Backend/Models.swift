@@ -88,6 +88,9 @@ struct RoleModels: Decodable, Equatable, Sendable {
 struct ModelSettings: Decodable, Sendable {
     let models: RoleModels
     let choices: [String]
+    let effort: String
+    let efforts: [String: [String]]
+    let defaultEfforts: [String]
     let catalogError: String?
     let modelError: String?
 }

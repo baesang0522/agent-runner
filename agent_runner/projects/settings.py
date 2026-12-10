@@ -6,6 +6,7 @@ import re
 from agent_runner.runtime import state as storage
 
 
+EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
 MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 
 
@@ -31,10 +32,19 @@ def role_model(models, role):
     return model
 
 
-def save_models(root, coder, reviewer):
+def coder_effort(config):
+    value = config.get('coder_effort', '')
+    if value not in ('', *EFFORTS):
+        raise ValueError('지원하는 Coder 추론 강도를 선택해 줘.')
+    return value
+
+
+def save_models(root, coder, reviewer, effort=None):
     models = {'coder': coder, 'reviewer': reviewer}
     for role in models:
         role_model(models, role)
     with edit(root) as config:
         config['role_models'] = models
+        if effort is not None:
+            config['coder_effort'] = coder_effort({'coder_effort': effort})
     return models

@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -48,12 +49,13 @@ def rework_environment(root, task):
         yield env
 
 
-def codex_command(path, output, schema, model='', *, rework=False, report_only=False):
+def codex_command(path, output, schema, model='', *, effort='', rework=False, report_only=False):
     permissions = ['--approve-for-me']
     if rework:
         permissions = ['--sandbox', 'read-only' if report_only else 'workspace-write', '-c', 'approval_policy="never"']
     return ['codex', 'exec', *permissions,
             *AUTH_OPTIONS, *(['--model', model] if model else []),
+            *(['-c', f'model_reasoning_effort={json.dumps(effort)}'] if effort else []),
             '-c', 'sandbox_workspace_write.network_access=true',
             '--cd', str(path), '--output-schema', str(schema),
             '--output-last-message', str(output), '--color', 'never', '-']
@@ -95,6 +97,83 @@ def stop_process(process):
     process.wait()
 
 
+def supervised(root, key, state, slot, command, env, log, deadline, prompt=None):
+    process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                               stdout=log, stderr=log, text=True, env=env, start_new_session=True,
+                               pass_fds=(slot[1],) if slot else ())
+    awake = None
+    try:
+        codex_process = system.process_record(process.pid, 'codex_pid')
+        state[key].update(codex_process)
+        if prompt is not None and state[key].get('rework'):
+            state[key]['coder_started'] = True
+        if slot:
+            storage.save(slot[0] / 'process.json',
+                         {**system.process_record(os.getpid(), 'worker_pid'), **codex_process})
+        storage.save_task(root, key, state[key])
+        awake = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-s', '-w', str(process.pid)])
+        if prompt is not None:
+            process.stdin.write(prompt)
+        process.stdin.close()
+        while process.poll() is None:
+            if not system.on_ac_power():
+                raise failures.Blocked('power')
+            if time.monotonic() >= deadline:
+                raise failures.Blocked('timeout')
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        return process.returncode
+    finally:
+        stop_process(process)
+        for field in ('codex_pid', 'codex_pid_started_at'):
+            state[key].pop(field, None)
+        if awake is not None:
+            awake.terminate()
+            awake.wait()
+
+
+def launch_summary(folder, phase, prompt, started):
+    with (folder / 'execution.log').open('rb') as log:
+        header = log.read(4096).decode(errors='replace').split('\nuser\n', 1)[0]
+        # The CLI prints its token count immediately before echoing the final JSON.
+        output = folder / 'result.json'
+        size = output.stat().st_size if output.exists() else 0
+        log.seek(max(0, os.fstat(log.fileno()).st_size - size - 4096))
+        tail = log.read(8192).decode(errors='replace')
+    summary = dict(phase=phase, seconds=time.monotonic() - started, prompt_bytes=len(prompt.encode()))
+    for label, field in (('model', 'model'), ('reasoning effort', 'effort')):
+        match = re.search(rf'(?m)^{label}: ([\w.-]+)$', header)
+        if match:
+            summary[field] = match[1]
+    tokens = re.search(r'(?m)^tokens used\s+([\d,]+)\s*(?=\{|\Z)', tail)
+    if tokens and tokens[1].replace(',', '').isdigit():
+        summary['tokens'] = int(tokens[1].replace(',', ''))
+    storage.save(folder / 'launch.json', summary)
+
+
+def prompt_context(task, folder):
+    findings = [item for name, item in task.get('targets', {}).items() if name.startswith('finding-')]
+    structured = findings and all(isinstance(item, dict) for item in findings)
+    if task.get('review_report') and (task['rework_phase'] == 'verify' or structured):
+        original = folder / 'review.txt'
+        original.write_text(task['review_report'] + '\n' + (task.get('review_coverage_evidence') or ''))
+        task = dict(task, review_report=f'원본과 검증 근거는 {original}에 있다. 아래 대상과 수정 기록을 먼저 읽고 '
+                    '추가 조건·검증 범위가 불명확하면 원본을 확인한다. 필요한 근거를 읽을 수 없으면 blocked로 보고한다.',
+                    review_coverage_evidence='')
+    targets = task.get('targets', {})
+    prior = {key: item for key, item in targets.items() if key.startswith('prior-') and isinstance(item, dict)}
+    if prior and (task['rework_phase'] == 'verify' or context.PROJECT.get('test_commands')):
+        original = folder / 'prior.json'
+        storage.save(original, prior)
+        compact = dict(targets)
+        for key, item in prior.items():
+            compact[key] = {field: item.get(field) for field in ('finding', 'fix', 'command')}
+        task = dict(task, targets=compact, prior_path=str(original))
+    return task
+
+
 def execute(root, key, task, path, state, slot=None):
     folder = root / 'reports' / key / str(time.time_ns())
     folder.mkdir(parents=True)
@@ -104,8 +183,15 @@ def execute(root, key, task, path, state, slot=None):
         result_schema = prompts.RE_REVIEW_SCHEMA
     if task.get('rework'):
         result_schema = prompts.EDIT_SCHEMA if task.get('rework_phase') == 'edit' else prompts.REWORK_SCHEMA
+    if task.get('rework_phase') == 'diagnose':
+        result_schema = prompts.DIAGNOSIS_SCHEMA
+    if result_schema is prompts.EDIT_SCHEMA and context.PROJECT.get('test_commands') and not task.get('report_only'):
+        result_schema = prompts.PLANNED_EDIT_SCHEMA
     storage.save(schema, result_schema)
-    (folder / 'prompt.txt').write_text(prompts.prompt(task, path))
+    if task.get('rework_phase') in ('edit', 'verify'):
+        task = prompt_context(task, folder)
+    prompt = prompts.prompt(task, path)
+    (folder / 'prompt.txt').write_text(prompt)
     rework = task.get('rework', False)
     environment = rework_environment(root, task) if rework else nullcontext(task_env(root, task))
     if not system.on_ac_power():
@@ -113,53 +199,29 @@ def execute(root, key, task, path, state, slot=None):
     config = settings.read(context.MAIL_ROOT or root)
     role = task['role']
     model = settings.role_model(config.get('role_models', {}), role)
+    effort = settings.coder_effort(config) if role == 'coder' else ''
     requested = model or 'Codex 기본 설정 사용'
     timeout = context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
     started = time.monotonic()
     with environment as env, (folder / 'execution.log').open('w') as log:
         print(f'{role} 요청 모델: {requested}', file=log, flush=True)
-        state[key].update(requested_model=model, report_dir=str(folder))
-        command = codex_command(path, output, schema, model, rework=rework, report_only=task.get('report_only', False))
-        process = subprocess.Popen(command, stdin=subprocess.PIPE,
-                                   stdout=log, stderr=log, text=True, env=env, start_new_session=True,
-                                   pass_fds=(slot[1],) if slot else ())
-        awake = None
-        try:
-            codex_process = system.process_record(process.pid, 'codex_pid')
-            state[key].update(codex_process)
-            if task.get('rework'):
-                state[key]['coder_started'] = True
-            if slot:
-                storage.save(slot[0] / 'process.json',
-                             {**system.process_record(os.getpid(), 'worker_pid'), **codex_process})
-            storage.save_task(root, key, state[key])
-            awake = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-s', '-w', str(process.pid)])
-            process.stdin.write(prompts.prompt(task, path))
-            process.stdin.close()
-            while process.poll() is None:
-                if not system.on_ac_power():
-                    raise failures.Blocked('power')
-                if time.monotonic() - started >= timeout:
-                    raise failures.Blocked('timeout')
-                time.sleep(2)
-            if process.returncode:
-                # Only classify known CLI diagnostics; keep arbitrary log contents in the local report.
-                with (folder / 'execution.log').open('rb') as stream:
-                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 8192))
-                    errors = b' '.join(line.lower() for line in stream if line.startswith(b'ERROR:'))
-                unavailable = any(marker in errors for marker in (
-                    b'model_not_found', b'unsupported_model', b'is not supported when using codex',
-                ))
-                cause = '선택한 모델을 사용할 수 없어. ' if unavailable else ''
-                raise RuntimeError(f'{role} 실행 실패 (요청 모델: {requested}, Codex 종료 코드 {process.returncode}). '
-                                   f'{cause}CLI 오류 확인: {folder / "execution.log"}')
-        finally:
-            stop_process(process)
-            for field in ('codex_pid', 'codex_pid_started_at'):
-                state[key].pop(field, None)
-            if awake is not None:
-                awake.terminate()
-                awake.wait()
+        print(f'요청 추론 강도: {effort or "Codex 기본 설정 사용"}', file=log, flush=True)
+        state[key].update(requested_model=model, requested_effort=effort, report_dir=str(folder))
+        command = codex_command(path, output, schema, model, effort=effort, rework=rework, report_only=task.get('report_only', False))
+        code = supervised(root, key, state, slot, command, env, log, started + timeout, prompt)
+        log.flush()
+        launch_summary(folder, task.get('rework_phase', role), prompt, started)
+        if code:
+            # Only classify known CLI diagnostics; keep arbitrary log contents in the local report.
+            with (folder / 'execution.log').open('rb') as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 8192))
+                errors = b' '.join(line.lower() for line in stream if line.startswith(b'ERROR:'))
+            unavailable = any(marker in errors for marker in (
+                b'model_not_found', b'unsupported_model', b'is not supported when using codex',
+            ))
+            cause = '선택한 모델을 사용할 수 없어. ' if unavailable else ''
+            raise RuntimeError(f'{role} 실행 실패 (요청 모델: {requested}, Codex 종료 코드 {code}). '
+                               f'{cause}CLI 오류 확인: {folder / "execution.log"}')
     result = json.loads(output.read_text())
     if result.get('outcome') not in ('done', 'blocked') or not result.get('report'):
         raise RuntimeError(f'유효한 결과 보고 없음: {folder}')

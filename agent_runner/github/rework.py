@@ -16,15 +16,46 @@ from agent_runner.runtime import errors as failures, state as storage
 
 
 STAGED_HOOK_PHASES = ('merge_hooks', 'commit_hooks')
+WRITE_HOOKS = ('post-index-change', 'reference-transaction', 'pre-merge-commit', 'pre-commit',
+               'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-merge')
+
+
+def installed_hooks(directory):
+    names = set()
+    for name in WRITE_HOOKS:
+        try:
+            (directory / name).lstat()
+        except FileNotFoundError:
+            continue
+        names.add(name)
+    return names
+
+
+def hook_directory(path):
+    # Host Git writes override hooksPath, so resolve the project's effective path separately.
+    return Path(subprocess.check_output(
+        ['git', 'rev-parse', '--path-format=absolute', '--git-path', 'hooks'], cwd=path, text=True).strip())
+
+
+def push_hook_state(path):
+    hook = hook_directory(path) / 'pre-push'
+    try:
+        info = hook.stat()
+    except FileNotFoundError:
+        return None
+    return [str(hook.resolve()), info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mode]
 
 
 @contextmanager
 def sandboxed_hooks(root, path, task):
-    # Ask Git for the effective project hook directory before overriding it for host writes.
-    directory = Path(subprocess.check_output(
-        ['git', 'rev-parse', '--path-format=absolute', '--git-path', 'hooks'], cwd=path, text=True).strip())
+    directory = hook_directory(path)
     with codex.rework_environment(root, task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
         proxy = Path(tmp)
+        # Only the private Git directory is stable across a merge. Tracked hooks can appear mid-merge.
+        native = root / 'repository' / '.git' / 'hooks'
+        installed = None
+        if directory == native and not native.is_symlink() and native.is_dir():
+            installed = installed_hooks(native)
         failed = proxy / 'failed'
         executable = shutil.which('codex')
         sandbox = str(Path(executable).resolve()) if executable else '/usr/bin/false'
@@ -33,8 +64,9 @@ def sandboxed_hooks(root, path, task):
                         '--', '/usr/bin/env', '-u', 'GIT_CONFIG_PARAMETERS', '-u', 'GIT_LITERAL_PATHSPECS']
         output = shlex.quote(str(proxy / 'output'))
         diagnostic = shlex.quote(str(proxy / 'diagnostic'))
-        for name in ('post-index-change', 'reference-transaction', 'pre-merge-commit', 'pre-commit',
-                     'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-merge'):
+        for name in WRITE_HOOKS:
+            if installed is not None and name not in installed:
+                continue
             hook = shlex.quote(str(directory / name))
             command = f'{shlex.join(sandbox_args)} {hook} "$@"'
             if name in ('prepare-commit-msg', 'commit-msg'):
@@ -62,6 +94,8 @@ message=$scratch/COMMIT_EDITMSG
             script.chmod(0o700)
         try:
             yield proxy, env
+            if installed is not None and installed != installed_hooks(native):
+                raise failures.Blocked('operation', 'Git 작업 중 훅 목록이 바뀌었다.')
         finally:
             if failed.exists():
                 raise hook_failure(root, path, task, failed.read_text().strip(), proxy / 'diagnostic')
@@ -243,6 +277,25 @@ def begin(root, key, task, path):
         finish_staged(root, key, task)
 
 
+def prepare_repair(root, key, task):
+    tx = task['transaction']
+    head = tx['commit']
+    repository.tested_commit(root, task, head)
+    selection.rework_pr(task, refresh_base=True)
+    used = task.setdefault('used_rework_attempts', task['rework_attempt'])
+    if used >= selection.MAX_REWORK_ATTEMPTS:
+        raise failures.Blocked('rework_limit')
+    history = tx.setdefault('repair_heads', {})
+    history[head] = dict(changes=tx['changes'], conflicts=tx['conflicts'], failure=tx['failure'],
+                         report=tx['edit_report'], diagnosis=task['report'])
+    for field in ('commit', 'edit_changes', 'edit_attempt', 'verification_plan', 'verification_commands', 'plan_targets'):
+        tx.pop(field, None)
+    task['rework_attempt'] = used + 1
+    tx.update(phase='edit', edit_head=head, merging=False, conflicts=[], marker_sizes={}, files={},
+              index=index_hash(Path(task['worktree'])))
+    storage.save_task(root, key, task)
+
+
 def checked_manifest(path, names, required, changes):
     if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
                                             for c in changes):
@@ -343,13 +396,13 @@ def finish_staged(root, key, task):
         if clean_merge:
             index = git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'index').stdout
             merge_env = dict(env, GIT_INDEX_FILE=os.fsdecode(index).strip(), GIT_EDITOR=':')
-            git(path, 'hook', 'run', 'pre-merge-commit', hooks=hooks, env=merge_env)
+            git(path, 'hook', 'run', '--ignore-missing', 'pre-merge-commit', hooks=hooks, env=merge_env)
             # Native clean merges leave pre-commit delegation to pre-merge-commit.
-            (hooks / 'pre-commit').unlink()
+            (hooks / 'pre-commit').unlink(missing_ok=True)
         message = ['--no-edit'] if tx['merging'] else ['-m', f"fix: PR #{task['pr']} 재작업 반영"]
         git(path, 'commit', '--no-gpg-sign', *message, hooks=hooks, env=env)
         if clean_merge:
-            git(path, 'hook', 'run', 'post-merge', '--', '0', hooks=hooks, env=env)
+            git(path, 'hook', 'run', '--ignore-missing', 'post-merge', '--', '0', hooks=hooks, env=env)
         head = check_commit(path, tree, parents, existing)
     repository.check_rework_tree(root, task, head)
     if clean_merge:
