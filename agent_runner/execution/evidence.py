@@ -85,8 +85,8 @@ def prior_review(state, pr):
             continue
         incomplete_items = review.get('verdict') == 'incomplete' and (
             review.get('findings') or (review.get('findings') == {} and review.get('criteria')))
-        if (review_feedback(review) or (review.get('review_verified') and review.get('verdict') == 'clear')
-                or incomplete_items):
+        prior_clear = review.get('verdict') == 'clear' and (review.get('review_verified') or review.get('repair_requested'))
+        if review_feedback(review) or prior_clear or incomplete_items:
             # An interrupted first pass can have findings before the full scope is known.
             parent = review.get('prior_review') or {}
             pending = bool(incomplete_items and 'criterion_checks' in review
@@ -339,17 +339,23 @@ def problems(required, checks, head, *, published=False):
                                    for field in ANALYSIS_FIELDS)
     errors = []
     seen = set()
+    registered = [command for name, command in required.items() if name.startswith('command-')]
     for check in checks:
         name = check.get('id') if isinstance(check, dict) else None
         if not isinstance(name, str) or name not in required or name in seen:
             errors.append(f'알 수 없거나 중복된 항목 {name}')
             continue
         seen.add(name)
+        command = check.get('command')
+        target = required[name]
+        changed_command = isinstance(target, dict) and 'command' in target and command != target['command']
         fields = ['command', 'result']
         if name.startswith('finding-'):
             fields.extend(['reproduction', 'fix'])
             if not legacy:
                 fields.extend(ANALYSIS_FIELDS)
+        elif name.startswith('prior-') and (not published or changed_command):
+            fields.append('reproduction')
         missing = [f for f in fields if not isinstance(check.get(f), str) or not check[f].strip()]
         if missing:
             errors.append(f"{name} 누락 {', '.join(missing)}")
@@ -357,9 +363,12 @@ def problems(required, checks, head, *, published=False):
             errors.append(f'{name} 검증 SHA 불일치')
         if check.get('status') != 'passed':
             errors.append(f"{name} 미해결 {check.get('result', '')}")
-        if (isinstance(required[name], dict) and 'command' in required[name]
-                and check.get('command') != required[name]['command']):
-            errors.append(f'{name} 이전 회귀 명령 불일치')
+        if changed_command:
+            # Registered commands have their own required result rows for this SHA.
+            covered_by_suite = name.startswith('prior-') and isinstance(command, str) and any(
+                f'\n{registered_command}\n' in f'\n{command}\n' for registered_command in registered)
+            if not covered_by_suite:
+                errors.append(f'{name} 이전 회귀 명령 불일치')
         if name.startswith('command-') and check.get('command') != required[name]:
             errors.append(f'{name} 필수 명령 불일치')
     errors.extend(f'{name} 결과 누락' for name in required if name not in seen)

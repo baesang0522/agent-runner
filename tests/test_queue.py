@@ -330,6 +330,66 @@ class QueueTests(unittest.TestCase):
         saved = queue.read(self.common)['entries'][0]
         self.assertEqual((saved['status'], saved['reason']), ('pending', 'network'))
         self.assertEqual(self.sync({})['entries'][0]['id'], entry['id'])
+        state = storage.load_state(self.root / 'a')
+        self.assertEqual(state['one']['status'], 'retry_pending')
+        self.assertNotIn('_service', state)
+
+    def test_new_rereview_lookup_waits_without_delaying_other_project_work(self):
+        root = self.root / 'a'
+        review = dict(role='reviewer', number=10, grant=7, authorized_at='2026-11-30T00:00:00Z',
+                      head='head', base='base', re_review=True)
+        entries = self.sync({'a': [('review', review), ('other', self.task(2))]})['entries']
+        keys = {entry['id']: entry['key'] for entry in entries}
+        dispatched, started = [], []
+
+        def api(endpoint):
+            if endpoint.endswith('/pulls/10'):
+                if clock.return_value == 1000:
+                    raise failures.GitHubConnectionError('PR detail unavailable')
+                return {'head': {'sha': 'head'}, 'base': {'sha': 'base'}}
+            if '/git/ref/' in endpoint:
+                return {'object': {'sha': 'base'}}
+            return {'state': 'open'}
+
+        def execute(root, key, state, slot):
+            started.append(key)
+            state[key].update(coverage='preserved', verdict='clear', coverage_evidence='regression verified')
+
+        def spawn(command):
+            queue_id = command[command.index('--queue-id') + 1]
+            dispatched.append(keys[queue_id])
+            child = MagicMock(pid=os.getpid())
+
+            def poll():
+                worker.once(root, queue_id)
+                return 0
+
+            child.poll.side_effect = poll
+            return child
+
+        with (self.worker_mocks(), patch('time.time', return_value=1000) as clock, patch('time.sleep'),
+              patch.object(github, 'api', side_effect=api),
+              patch.object(selection, 'label_authorization', side_effect=lambda n, label: 7 if n == 10 else n),
+              patch.object(selection, 'trusted_pr', return_value=True),
+              patch.object(selection, 'reviewer_handoff', return_value={}),
+              patch.object(worker, 'execute_verified', side_effect=execute),
+              patch.object(scheduler, 'scan', side_effect=lambda data, **kw: queue.synchronize(data)),
+              patch.object(scheduler.subprocess, 'Popen', side_effect=spawn)):
+            scheduler.schedule(self.root / 'config.json', self.data)
+            state = storage.load_state(root)
+            self.assertNotIn('_service', state)
+            self.assertEqual(dispatched, ['review', 'other'])
+            self.assertEqual(started, ['other'])
+            pending = state['review']
+            self.assertEqual((pending['status'], pending['network_stage'], pending['network_retry_at']),
+                             ('retry_pending', 'prepare', 1060))
+            self.assertNotIn('worker_pid', pending)
+            clock.return_value = 1060
+            scheduler.schedule(self.root / 'config.json', self.data)
+            scheduler.schedule(self.root / 'config.json', self.data)
+        self.assertEqual(started, ['other', 'review'])
+        self.assertEqual(dispatched, ['review', 'other', 'review'])
+        self.assertEqual(storage.load_state(root)['review']['status'], 'done')
 
     def test_locked_item_does_not_prevent_next_independent_item_and_move_cannot_interrupt(self):
         entries = self.sync({'a': [('locked', self.task()), ('next', self.task(2)), ('last', self.task(3))]})['entries']
@@ -505,6 +565,44 @@ class QueueTests(unittest.TestCase):
                 patch.object(scheduler.time, 'sleep', side_effect=lambda _: ticks.__setitem__(0, ticks[0] + 1)):
             self.assertEqual(scheduler.schedule(self.root / 'config.json', self.data), 0)
         self.assertEqual(starts, [('owner', 0), ('waiting', 0), ('waiting', 2)])
+
+    def test_scheduler_skips_network_backoff_and_dispatches_once_when_due(self):
+        self.check_delayed_dispatch(self.task(status='retry_pending', reason='network', network_retry_at=1060), 'network')
+
+    def test_scheduler_runs_other_issue_during_persisted_ci_wait(self):
+        waiting = dict(self.task(status='retry_pending'), role='reviewer', head='head', base='base',
+                       review_verified=True, ci_wait_started=1000, ci_retry_at=1060)
+        self.check_delayed_dispatch(waiting, '')
+
+    def check_delayed_dispatch(self, waiting, reason):
+        self.sync({'a': [('other', self.task(2))]})
+        storage.save(self.root / 'a' / 'state.json', {'waiting': waiting})
+        starts = []
+
+        def start(command):
+            identifier = command[command.index('--queue-id') + 1]
+            key = next(e['key'] for e in queue.read(self.common)['entries'] if e['id'] == identifier)
+            starts.append(key)
+            child = MagicMock(pid=os.getpid())
+            def poll():
+                storage.save_task(self.root / 'a', key, dict(waiting, status='done') if key == 'waiting'
+                                  else self.task(2, status='done'))
+                return 0
+            child.poll.side_effect = poll
+            return child
+
+        with (patch('time.time', return_value=1000) as clock, patch('time.sleep'),
+              patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(scheduler, 'scan', side_effect=lambda data, **kw: queue.synchronize(data)),
+              patch.object(scheduler.subprocess, 'Popen', side_effect=start)):
+            scheduler.schedule(self.root / 'config.json', self.data)
+            self.assertEqual(starts, ['other'])
+            entry = next(e for e in queue.read(self.common)['entries'] if e['key'] == 'waiting')
+            self.assertEqual((entry['status'], entry['reason']), ('pending', reason))
+            clock.return_value = 1060
+            scheduler.schedule(self.root / 'config.json', self.data)
+            scheduler.schedule(self.root / 'config.json', self.data)
+        self.assertEqual(starts, ['other', 'waiting'])
 
     def test_empty_or_offline_scan_is_bounded_and_does_not_cancel_saved_requests(self):
         for offline in (False, True):

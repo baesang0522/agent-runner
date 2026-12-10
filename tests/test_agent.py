@@ -94,7 +94,7 @@ class LocalAgentTests(unittest.TestCase):
                        'dial tcp: lookup api.example.test: no such host',
                        'net/http: TLS handshake timeout', 'read tcp: connection reset by peer'):
             result = subprocess.CompletedProcess([], 1, '', f'Get "https://api.example.test/user": {detail}')
-            with self.subTest(detail=detail), patch.object(system.subprocess, 'run', return_value=result):
+            with self.subTest(detail=detail), patch('time.sleep'), patch.object(system.subprocess, 'run', return_value=result):
                 with self.assertRaises(failures.GitHubConnectionError):
                     github.api('user')
                 with self.assertRaises(failures.GitHubConnectionError):
@@ -105,11 +105,11 @@ class LocalAgentTests(unittest.TestCase):
         for detail in ('gh: Bad credentials (HTTP 401)', 'gh: Forbidden (HTTP 403)',
                        'gh: timeout (HTTP 500)', 'Get "https://api.example.test/user": x509: certificate expired'):
             result = subprocess.CompletedProcess([], 1, '', detail)
-            with self.subTest(detail=detail), patch.object(system.subprocess, 'run', return_value=result):
+            with self.subTest(detail=detail), patch('time.sleep'), patch.object(system.subprocess, 'run', return_value=result):
                 with self.assertRaises(RuntimeError) as error:
                     github.api('user')
                 self.assertNotIsInstance(error.exception, failures.GitHubConnectionError)
-        with patch.object(system.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['gh', 'api'], 120)):
+        with patch('time.sleep'), patch.object(system.subprocess, 'run', side_effect=subprocess.TimeoutExpired(['gh', 'api'], 120)):
             with self.assertRaises(failures.GitHubConnectionError):
                 github.api('user')
             with self.assertRaises(subprocess.TimeoutExpired):
@@ -150,18 +150,64 @@ class LocalAgentTests(unittest.TestCase):
         self.assertNotEqual(record['started_at'], 'old')
         notice.assert_called_once()
 
-    def test_network_error_after_task_selection_is_still_a_task_failure(self):
-        with patch.object(system, 'on_ac_power', return_value=True), \
-                patch.object(repository, 'prerequisites'), \
-                patch.object(selection, 'candidates', return_value=[
-                    ('issue-9-1', {'role': 'coder', 'number': 9, 'grant': 1})]), \
-                patch.object(repository, 'prepare', side_effect=failures.GitHubConnectionError('no route to host')), \
-                patch.object(worker.mail, 'notice') as notice:
+    def test_gh_queries_retry_transient_errors_but_not_permission_errors(self):
+        offline = subprocess.CompletedProcess([], 1, '', 'error connecting to api.github.com\n'
+                                              'check your internet connection or https://githubstatus.com')
+        success = subprocess.CompletedProcess([], 0, '{}', '')
+        for command in (('gh', 'api', 'user'), ('gh', 'pr', 'view', '1'), ('gh', 'pr', 'checks', '1')):
+            with self.subTest(command=command), patch('time.sleep') as delay, \
+                    patch.object(system.subprocess, 'run', side_effect=[
+                        offline, subprocess.TimeoutExpired(command, 120), success]) as run:
+                self.assertEqual(system.run(*command), '{}')
+                self.assertEqual([c.args[0] for c in run.call_args_list], [command] * 3)
+                self.assertEqual([c.args[0] for c in delay.call_args_list], [1, 2])
+            with self.subTest(command=command), patch('time.sleep') as delay, \
+                    patch.object(system.subprocess, 'run', return_value=offline) as run:
+                with self.assertRaises(failures.GitHubConnectionError):
+                    system.run(*command)
+                self.assertEqual(run.call_count, 3)
+                self.assertEqual(delay.call_count, 2)
+            denied = subprocess.CompletedProcess([], 1, '', 'gh: Forbidden (HTTP 403)')
+            with self.subTest(command=command), patch('time.sleep') as delay, \
+                    patch.object(system.subprocess, 'run', return_value=denied) as run:
+                with self.assertRaises(failures.Blocked) as caught:
+                    system.run(*command)
+                self.assertEqual(caught.exception.code, 'permission')
+                self.assertIn('403', str(caught.exception))
+                run.assert_called_once()
+                delay.assert_not_called()
+
+    def test_network_error_after_task_selection_defers_then_resumes(self):
+        key = 'issue-9-1'
+        task = {'role': 'coder', 'number': 9, 'grant': 1}
+        offline = failures.GitHubConnectionError('no route to host')
+        with (patch('time.time', return_value=1000) as clock,
+              patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(repository, 'prerequisites'),
+              patch.object(selection, 'candidates', side_effect=lambda state: [] if key in state else [(key, task)]),
+              patch.object(selection, 'validate'),
+              patch.object(repository, 'prepare', return_value=self.root),
+              patch.object(verification, 'verify_result', side_effect=[offline, {'pr': 1}]) as verify,
+              patch.object(codex, 'execute', return_value=({'outcome': 'done', 'report': 'done'}, 'logs')) as agent,
+              patch.object(worker.mail, 'notice') as notice):
             worker.once(self.root)
-        state = storage.load_state(self.root)
-        self.assertEqual(state['issue-9-1']['status'], 'blocked')
-        self.assertNotIn('_service', state)
-        notice.assert_called_once()
+            state = storage.load_state(self.root)
+            record = state[key]
+            self.assertEqual((record['status'], record['reason'], record['network_stage']),
+                             ('retry_pending', 'network', 'verify'))
+            self.assertGreater(record['network_retry_at'], 1000)
+            self.assertNotIn('worker_pid', record)
+            self.assertNotIn('_service', state)
+            worker.once(self.root)
+            verify.assert_called_once()
+            clock.return_value = record['network_retry_at']
+            worker.once(self.root)
+            saved = storage.load_state(self.root)[key]
+            self.assertEqual(saved['status'], 'done')
+            self.assertNotIn('network_retry_at', saved)
+            agent.assert_called_once()
+            self.assertEqual(verify.call_count, 2)
+            notice.assert_not_called()
 
     def test_lock_prevents_two_runners(self):
         with storage.locked(self.root):
@@ -226,6 +272,19 @@ class LocalAgentTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '원격 HEAD'):
                 verification.verify_result(task, self.root)
 
+    def test_legacy_coder_resume_cannot_use_a_new_head_with_an_old_model_result(self):
+        task = dict(role='coder', number=9, model_completed=True)
+        branch = 'codex/issue-9-local-agent'
+        with (patch.object(github, 'pages', side_effect=failures.GitHubConnectionError('offline')),
+              patch.object(system, 'run', side_effect=[branch, '', 'a' * 40]),
+              self.assertRaises(failures.GitHubConnectionError)):
+            verification.verify_result(task, self.root)
+        with (patch.object(github, 'pages', return_value=[pull(head='c' * 40)]),
+              patch.object(system, 'run', side_effect=[branch, '', 'c' * 40]),
+              self.assertRaises(failures.Blocked) as caught):
+            verification.verify_result(task, self.root)
+        self.assertEqual(caught.exception.code, 'sha')
+
     def test_power_disconnect_stops_codex_and_caffeinate_without_api_key(self):
         process, awake = MagicMock(), MagicMock()
         process.poll.return_value = None
@@ -263,6 +322,7 @@ class LocalAgentTests(unittest.TestCase):
                        + ('sys.exit()' if parent_exits else 'time.sleep(60)'))
         process = subprocess.Popen([sys.executable, '-c', parent_code], start_new_session=True,
                                    stdout=subprocess.PIPE, text=True)
+        stopped = False
         try:
             self.assertTrue(select.select([process.stdout], [], [], 5)[0], 'child did not start')
             child_pid = int(process.stdout.readline().strip())
@@ -275,13 +335,18 @@ class LocalAgentTests(unittest.TestCase):
                             'SIGTERM을 무시하는 자식이 부모 종료 후 계속 실행 중이다')
             self.assertEqual(process.stdout.read(1), '')
             self.assertIsNotNone(process.poll())
+            stopped = True
         finally:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=5)
-            process.stdout.close()
+                # EOF and the reaped parent already prove shutdown. Only signal on an incomplete check.
+                if not stopped:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                process.wait(timeout=5)
+            finally:
+                process.stdout.close()
 
     def test_child_stops_when_parent_exits_on_sigterm(self):
         self.assert_child_stops(parent_exits=False)

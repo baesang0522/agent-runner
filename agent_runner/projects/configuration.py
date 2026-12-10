@@ -47,8 +47,11 @@ def load_config(path):
             raise ValueError('auto_merge는 true 또는 false여야 한다.')
         for field in ('setup_commands', 'test_commands', 'tools'):
             values = project.get(field, [])
-            if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+            if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
                 raise ValueError(f'{field}는 문자열 목록이어야 한다.')
+        timeout = project.get('ci_timeout_seconds', 3600)
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError('ci_timeout_seconds는 양수여야 합니다.')
         if project.get('task_timeout_seconds', 3600) <= 0:
             raise ValueError('작업 제한 시간은 양수여야 한다.')
     return data

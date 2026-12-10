@@ -337,8 +337,12 @@ class ParallelTests(unittest.TestCase):
             codex.execute(self.project, 'one', dict(role='coder', number=1), self.project, {'one': {}}, slot)
         options = popen.call_args_list[0].kwargs
         self.assertEqual(options['pass_fds'], (slot[1],))
-        self.assertEqual(options['env']['UV_PROJECT_ENVIRONMENT'], str(self.project / 'python-envs' / 'coder-1'))
-        self.assertEqual(options['env']['RUFF_CACHE_DIR'], str(self.project / 'caches' / 'ruff' / 'coder-1'))
+        env = options['env']
+        scratch = Path(env['UV_PROJECT_ENVIRONMENT']).parent
+        self.assertFalse(scratch.is_relative_to(self.project))
+        self.assertEqual(Path(env['UV_CACHE_DIR']), scratch / 'uv-cache')
+        self.assertEqual(Path(env['RUFF_CACHE_DIR']), scratch / 'ruff-cache')
+        self.assertFalse(scratch.exists())
 
     def test_labeled_pr_waits_for_running_coder_before_handoff_is_saved(self):
         pull = dict(number=10, head={'ref': 'codex/issue-1-local-agent', 'sha': 'head'}, base={'sha': 'base'})

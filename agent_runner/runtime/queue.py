@@ -2,6 +2,7 @@
 from datetime import datetime
 import json
 from pathlib import Path
+import time
 
 from agent_runner.github import external, selection
 from agent_runner.runtime import errors as failures, state as storage, system
@@ -53,6 +54,10 @@ def identity(repo, key, task, state):
     return f'{repo.lower()}:{kind}-{task["number"]}:{task.get("grant") or key}', task
 
 
+def retry_ready(task):
+    return max(task.get('network_retry_at', 0), task.get('ci_retry_at', 0)) <= time.time()
+
+
 def record_status(record, repo):
     closed = external.display_status(record, repo)
     if closed:
@@ -61,7 +66,7 @@ def record_status(record, repo):
     if status == 'running' and not any(system.recorded_pid_alive(record, p) for p in ('worker_pid', 'codex_pid')):
         return 'blocked', 'interrupted'
     if status == 'retry_pending':
-        return 'pending', ''
+        return 'pending', 'network' if record.get('network_retry_at', 0) > time.time() else ''
     if status == 'done' and (record.get('obsolete_base') or (record['role'] == 'coder' and record.get('pr'))):
         return 'awaiting', ''
     return status, record.get('reason', '')
@@ -73,7 +78,10 @@ def pending_reservations(repo, state):
         if (task.get('status') != 'retry_pending' or task.get('role') not in ('coder', 'reviewer')
                 or not task.get('number')):
             continue
-        if selection.stale_rework(task, state) or (not task.get('merge_commit') and selection.superseded_review(key, state)):
+        if selection.stale_rework(task, state):
+            continue
+        if (not (task.get('merge_attempted') or task.get('merge_commit'))
+                and selection.superseded_review(key, state)):
             continue
         if record_status(task, repo)[0] != 'pending':
             continue
@@ -84,6 +92,11 @@ def pending_reservations(repo, state):
 
 
 def progress(task, status):
+    if status in ('pending', 'retry_pending', 'starting'):
+        if task.get('ci_retry_at') and task.get('reason') != 'network':
+            return 'CI 대기'
+        if task.get('repair_from'):
+            return '검증 실패 수정 대기'
     if task.get('rework') and task.get('rework_attempt'):
         attempt = task['rework_attempt']
         if status in ('retry_pending', 'pending', 'starting', 'running'):
@@ -240,7 +253,7 @@ def reconcile(queue, data, discovered=None, observations=None):
                 service = state.get('_service', {})
                 if service.get('status') in ('network_wait', 'blocked'):
                     entry['reason'] = service.get('reason', 'service')
-                elif entry['reason'] in ('network', 'service'):
+                elif entry['reason'] in ('network', 'service') and retry_ready(entry['task']):
                     entry['reason'] = ''
     order = lambda e: (approval_time(e['requested_at']) if approval_time(e['requested_at']) is not None
                        else float('inf'), e['id'])

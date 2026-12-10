@@ -26,7 +26,7 @@ def codex_env():
     return env
 
 
-def task_env(root, task):
+def task_env(task):
     env = codex_env()
     if task.get('rework'):
         env['GIT_OPTIONAL_LOCKS'] = '0'
@@ -34,18 +34,19 @@ def task_env(root, task):
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['GH_PROMPT_DISABLED'] = '1'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    env['UV_PROJECT_ENVIRONMENT'] = str(root / 'python-envs' / f'{task["role"]}-{task["number"]}')
-    env['RUFF_CACHE_DIR'] = str(root / 'caches' / 'ruff' / f'{task["role"]}-{task["number"]}')
     return env
 
 
 @contextmanager
-def rework_environment(root, task):
-    with tempfile.TemporaryDirectory(prefix='agent-runner-rework-') as scratch:
-        env = task_env(root, task)
-        env.update(UV_PROJECT_ENVIRONMENT=str(Path(scratch) / 'uv-env'),
-                   UV_CACHE_DIR=str(Path(scratch) / 'uv-cache'),
-                   RUFF_CACHE_DIR=str(Path(scratch) / 'ruff-cache'))
+def task_environment(task, scratch=None):
+    location = nullcontext(scratch) if scratch is not None else tempfile.TemporaryDirectory(prefix='agent-runner-env-')
+    with location as directory:
+        directory = Path(directory)
+        env = task_env(task)
+        env.update(UV_PROJECT_ENVIRONMENT=str(directory / 'uv-env'),
+                   UV_CACHE_DIR=str(directory / 'uv-cache'),
+                   RUFF_CACHE_DIR=str(directory / 'ruff-cache'),
+                   XDG_CACHE_HOME=str(directory / 'cache'))
         yield env
 
 
@@ -207,7 +208,7 @@ def execute(root, key, task, path, state, slot=None):
     prompt = prompts.prompt(task, path)
     (folder / 'prompt.txt').write_text(prompt)
     rework = task.get('rework', False)
-    environment = rework_environment(root, task) if rework else nullcontext(task_env(root, task))
+    environment = task_environment(task)
     if not system.on_ac_power():
         raise RuntimeError('작업 시작 전 전원 연결이 해제됐다.')
     config = settings.read(context.MAIL_ROOT or root)

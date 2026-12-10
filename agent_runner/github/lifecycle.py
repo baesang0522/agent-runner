@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from agent_runner.execution import evidence
+from agent_runner.execution import checks, evidence
 from agent_runner.github import cleanup as worktrees, client as github, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import context
@@ -13,7 +13,11 @@ from agent_runner.runtime import errors as failures, state as storage, system
 def check_gate(task, gate):
     try:
         gate(task)
-    except RuntimeError:
+    except failures.GitHubConnectionError:
+        raise
+    except RuntimeError as exc:
+        if getattr(exc, 'code', None) == 'permission':
+            raise
         # CI and mergeability can already describe the new base while the PR response is cached.
         pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
         selection.check_review_revision(task, pr, live=True)
@@ -37,6 +41,8 @@ def finalize(root, key, state):
             raise failures.Blocked('review')
         if not task.get('review_verified') or not verification.review_has_coverage(task):
             raise failures.Blocked('review')
+        if checks.enabled() and not checks.same_result(task, task['head'], task['base']):
+            raise failures.Blocked('tests', '현재 head·base SHA의 러너 필수 검증 결과가 필요합니다.')
         if selection.superseded_review(key, state):
             raise failures.Blocked('review', '같은 PR과 SHA에 더 최근의 독립 검토가 있어 이전 판정으로 병합할 수 없다.')
         if evidence.missing_finding_review(task, state):
@@ -50,6 +56,8 @@ def finalize(root, key, state):
             verification.verify_result(task, Path(task['worktree']))
         with timings.timed_stage(root, task, 'ci'):
             check_gate(task, verification.ci_gate)
+        task.pop('ci_retry_at', None)
+        task.pop('ci_wait_started', None)
         task['stage'] = 'merge'
         storage.save(root / 'state.json', state)
         with timings.timed_stage(root, task, 'merge'):
@@ -73,9 +81,14 @@ def finalize(root, key, state):
                 command += ['--subject', title, '--body', '']
             try:
                 system.run(*command)
-            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                if getattr(exc, 'code', None) == 'permission':
+                    raise
                 latest = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
                 if not latest.get('merged'):
+                    # Re-enter the merge gates after a confirmed or ambiguous transport failure.
+                    if isinstance(exc, failures.GitHubConnectionError):
+                        raise
                     selection.validate_review(task, state, latest, live=True)
                     raise
             pr = verification.merged_pr(task)

@@ -132,9 +132,16 @@ def existing_commits(path):
     return {line.removeprefix('commit ') for line in objects.splitlines() if line.startswith('commit ')}
 
 
+def rework_start(task):
+    if task.get('initial_merge'):
+        return task['local_candidate']
+    source = task.get('rework_source') or task.get('checkpoint')
+    return source['head'] if source else task['head']
+
+
 def tested_commit(root, task, head):
-    start = task.get('checkpoint', {}).get('head', task['head'])
-    if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head) or head == task['previous_head']:
+    start = rework_start(task)
+    if not isinstance(head, str) or not re.fullmatch(r'[0-9a-f]{40}', head) or head == task.get('previous_head', task.get('local_candidate')):
         raise failures.Blocked('sha', '재작업에서 검증한 새 커밋 SHA가 필요하다.')
     tx = task['transaction']
     if tx['phase'] != 'verify' or tx['commit'] != head:
@@ -180,7 +187,7 @@ def prepare(root, task):
             if str(path) != task['worktree']:
                 raise failures.Blocked('operation', '기록된 전용 Worktree 경로가 다르다.')
             if not task.get('transaction'):
-                check_rework_tree(root, task, task.get('checkpoint', {}).get('head', task['head']))
+                check_rework_tree(root, task, rework_start(task))
                 if system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=repo) != task['base']:
                     raise failures.Blocked('base_changed')
             selection.rework_pr(task, refresh_base=bool(task.get('transaction')))

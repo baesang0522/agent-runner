@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from agent_runner.execution import codex
-from agent_runner.github import repository, selection
+from agent_runner.github import repository, selection, verification
 from agent_runner.github.repository import entries, local_git as git
 from agent_runner.runtime import errors as failures, state as storage
 
@@ -49,7 +49,7 @@ def push_hook_state(path):
 @contextmanager
 def sandboxed_hooks(root, path, task):
     directory = hook_directory(path)
-    with codex.rework_environment(root, task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
+    with codex.task_environment(task) as env, tempfile.TemporaryDirectory(prefix='rework-hooks-', dir=root) as tmp:
         proxy = Path(tmp)
         # Only the private Git directory is stable across a merge. Tracked hooks can appear mid-merge.
         native = root / 'repository' / '.git' / 'hooks'
@@ -177,10 +177,26 @@ def index_hash(path):
     return hashlib.sha256(git(path, 'ls-files', '--stage', '-z').stdout).hexdigest()
 
 
+def validate_edit(task, *, refresh_base=False):
+    if task.get('initial_merge'):
+        selection.validate(task, {})
+        publication_remote(task)
+    else:
+        selection.rework_pr(task, refresh_base=refresh_base)
+
+
+def publication_remote(task):
+    branch = f'codex/issue-{task["number"]}-local-agent'
+    remote = verification.remote_branch_head(Path(task['worktree']), branch)
+    if remote not in (task.get('initial_remote', ''), task.get('publication_head')):
+        raise failures.Blocked('sha', '최초 게시 중 출처가 확인되지 않은 원격 변경입니다.')
+    return remote
+
+
 def identity(key, task):
     return dict(key=key, issue=task['number'], worktree=task['worktree'],
-                start=task.get('checkpoint', {}).get('head', task['head']),
-                remote=task['head'], base=task['base'], grant=task['grant'], pr=task['pr'])
+                start=repository.rework_start(task),
+                remote=task.get('head', task.get('initial_remote')), base=task['base'], grant=task['grant'], pr=task.get('pr'))
 
 
 def check_transaction(root, key, task, *, files=True):
@@ -210,8 +226,12 @@ def check_transaction(root, key, task, *, files=True):
 def begin(root, key, task, path):
     start = identity(key, task)
     repository.check_rework_tree(root, task, start['start'])
-    selection.rework_pr(task)
+    validate_edit(task)
     tx = dict(start, run_id=task['timing']['run_id'], phase='preparing')
+    source = task.get('rework_source', {})
+    for field in ('edit_report', 'edit_report_dir', 'verification_plan', 'verification_commands', 'plan_targets'):
+        if field in source:
+            tx[field] = source[field]
     ancestor = git(path, 'merge-base', '--is-ancestor', tx['base'], 'HEAD', check=False)
     if ancestor.returncode not in (0, 1):
         raise failures.Blocked('operation', os.fsdecode(ancestor.stderr))
@@ -281,13 +301,13 @@ def prepare_repair(root, key, task):
     tx = task['transaction']
     head = tx['commit']
     repository.tested_commit(root, task, head)
-    selection.rework_pr(task, refresh_base=True)
+    validate_edit(task, refresh_base=True)
     used = task.setdefault('used_rework_attempts', task['rework_attempt'])
     if used >= selection.MAX_REWORK_ATTEMPTS:
         raise failures.Blocked('rework_limit')
     history = tx.setdefault('repair_heads', {})
     history[head] = dict(changes=tx['changes'], conflicts=tx['conflicts'], failure=tx['failure'],
-                         report=tx['edit_report'], diagnosis=task['report'])
+                         report=tx.get('edit_report', ''), diagnosis=task['report'])
     for field in ('commit', 'edit_changes', 'edit_attempt', 'verification_plan', 'verification_commands', 'plan_targets'):
         tx.pop(field, None)
     task['rework_attempt'] = used + 1
@@ -300,13 +320,14 @@ def checked_manifest(path, names, required, changes):
     if not isinstance(changes, list) or any(not isinstance(c, dict) or not isinstance(c.get('path'), str)
                                             for c in changes):
         raise failures.Blocked('operation', 'Coder의 변경 파일 목록이 필요하다.')
-    manifest = {c['path']: c.get('sha256') for c in changes}
-    if len(manifest) != len(changes) or not required <= manifest.keys() <= names:
+    reported = {c['path']: c for c in changes}
+    if len(reported) != len(changes) or not required <= reported.keys() <= names:
         raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
     files = file_state(path, names)
-    if any(files[n][0] != digest for n, digest in manifest.items()):
+    # Existing handoffs can still carry a digest that was used to guard a previous snapshot.
+    if any('sha256' in change and files[name][0] != change['sha256'] for name, change in reported.items()):
         raise failures.Blocked('operation', '보고된 파일 목록·내용과 실제 변경이 다르다.')
-    return manifest, files
+    return {name: files[name][0] for name in reported}, files
 
 
 def record_files(task, files):
@@ -320,7 +341,7 @@ def record_files(task, files):
 
 
 def remember_progress(root, key, task):
-    """충돌 파일과 환경 중단 시 Coder가 내용까지 보고한 변경만 재개한다."""
+    """충돌 파일과 환경 중단 시 Coder가 보고한 변경의 실제 파일을 보존한다."""
     path = check_transaction(root, key, task, files=False)
     tx = task['transaction']
     names = working_paths(path)
@@ -361,9 +382,9 @@ def commit(root, key, task, changes):
             if b'\0' in data or re.search(marker, data, re.M):
                 storage.save_task(root, key, task)
                 raise failures.Blocked('requirements', f'해결되지 않은 충돌 내용: {name!r}')
-    tx['edit_changes'] = changes
+    tx['edit_changes'] = [dict(path=name, sha256=digest) for name, digest in manifest.items()]
     storage.save_task(root, key, task)
-    selection.rework_pr(task, refresh_base=True)
+    validate_edit(task, refresh_base=True)
     check_transaction(root, key, task)
     tx.update(phase='committing', changes=manifest)
     storage.save_task(root, key, task)
@@ -386,7 +407,7 @@ def commit(root, key, task, changes):
 def finish_staged(root, key, task):
     tx = task['transaction']
     path = check_transaction(root, key, task)
-    selection.rework_pr(task, refresh_base=True)
+    validate_edit(task, refresh_base=True)
     clean_merge = tx['phase'] == 'merge_hooks'
     existing = repository.existing_commits(path)
     tree = git(path, 'write-tree').stdout.strip()

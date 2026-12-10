@@ -8,7 +8,7 @@ import time
 import uuid
 
 from agent_runner.projects import context
-from agent_runner.runtime import state as storage, system
+from agent_runner.runtime import errors as failures, state as storage, system
 
 
 def metrics_dir(root):
@@ -64,6 +64,8 @@ def timed_stage(root, record, name):
     try:
         yield
     except BaseException as exc:
+        if isinstance(exc, failures.GitHubConnectionError) and not hasattr(exc, 'stage'):
+            exc.stage = name
         stage['status'] = 'awaiting' if getattr(exc, 'code', None) == 'base_changed' else 'blocked'
         raise
     else:
@@ -76,6 +78,10 @@ def timed_stage(root, record, name):
 def finish_timing(root, record, started):
     record['timing'].update(finished_at=record['finished_at'],
                             duration_seconds=time.monotonic() - started)
+    if record.get('status') == 'retry_pending':
+        for stage in record['timing']['stages']:
+            if stage['status'] == 'blocked':
+                stage['status'] = 'awaiting'
     save_timing(root, record)
 
 
