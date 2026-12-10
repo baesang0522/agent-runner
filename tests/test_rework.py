@@ -1042,9 +1042,10 @@ class ReworkTests(unittest.TestCase):
             self.run_planned('revoke_after_dns')
 
     def test_plan_resumes_after_dry_run_dns_retries_are_exhausted(self):
-        with patch.object(checks.time, 'sleep') as sleep:
+        with patch.object(checks, 'time', wraps=checks.time) as clock:
+            clock.sleep.return_value = None
             self.run_planned('dns_exhausted')
-        self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
+        self.assertEqual([call.args for call in clock.sleep.call_args_list], [(1,), (2,)])
 
     def test_planned_failure_preserves_commit_for_repair(self):
         self.run_planned('test')
