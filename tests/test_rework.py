@@ -2635,6 +2635,31 @@ Path("too-late").touch()
     def test_old_regression_failure_stops_before_push(self):
         self.assert_handoff_stopped(lambda rows: rows[1].update(status='failed', result='regression'), '미해결 regression')
 
+    def test_structured_prior_regression_accepts_a_suite_with_case_evidence(self):
+        prior = 'prior-old-finding-1'
+        head, stale = 'a' * 40, 'b' * 40
+        configured = 'uv run --locked pytest'
+        required = {prior: dict(finding=finding('old regression'), command='pytest tests/test_old.py'),
+                    'command-1': configured}
+        rows = [
+            dict(id=prior, command=configured, head=head, status='passed',
+                 reproduction='test_old.py::test_empty_input exercises the original empty input',
+                 result='test_empty_input passed with no output files'),
+            dict(id='command-1', command=configured, head=head, status='passed', result='exit 0'),
+        ]
+        self.assertEqual(evidence.problems(required, rows, head), [])
+        for change, message in (
+                (dict(reproduction=''), '누락 reproduction'),
+                (dict(head=stale), '검증 SHA 불일치'),
+                (dict(status='failed'), '미해결')):
+            with self.subTest(change=change):
+                self.assertTrue(any(message in error for error in evidence.problems(
+                    required, [dict(rows[0], **change), rows[1]], head)))
+        self.assertEqual(evidence.problems(required, [rows[0], dict(rows[1], command='pytest')], head),
+                         ['command-1 필수 명령 불일치'])
+        self.assertEqual(evidence.problems(required, [dict(rows[0], reproduction=''), rows[1]], head, published=True),
+                         [])
+
     def test_unrelated_passing_command_cannot_replace_previous_regression(self):
         self.assert_handoff_stopped(lambda rows: rows[1].update(command='pytest unrelated.py'), '이전 회귀 명령 불일치')
 

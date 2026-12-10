@@ -276,6 +276,8 @@ def problems(required, checks, head, *, published=False):
             fields.extend(['reproduction', 'fix'])
             if not legacy:
                 fields.extend(ANALYSIS_FIELDS)
+        elif name.startswith('prior-') and not published:
+            fields.append('reproduction')
         missing = [f for f in fields if not isinstance(check.get(f), str) or not check[f].strip()]
         if missing:
             errors.append(f"{name} 누락 {', '.join(missing)}")
@@ -283,7 +285,8 @@ def problems(required, checks, head, *, published=False):
             errors.append(f'{name} 검증 SHA 불일치')
         if check.get('status') != 'passed':
             errors.append(f"{name} 미해결 {check.get('result', '')}")
-        if (isinstance(required[name], dict) and 'command' in required[name]
+        # Structured prior findings retain the old command as context for identifying the case.
+        if (name.startswith('legacy-') and isinstance(required[name], dict) and 'command' in required[name]
                 and check.get('command') != required[name]['command']):
             errors.append(f'{name} 이전 회귀 명령 불일치')
         if name.startswith('command-') and check.get('command') != required[name]:
