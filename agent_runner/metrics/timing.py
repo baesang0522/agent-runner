@@ -78,6 +78,10 @@ def timed_stage(root, record, name):
 def finish_timing(root, record, started):
     record['timing'].update(finished_at=record['finished_at'],
                             duration_seconds=time.monotonic() - started)
+    if record.get('status') == 'retry_pending':
+        for stage in record['timing']['stages']:
+            if stage['status'] == 'blocked':
+                stage['status'] = 'awaiting'
     save_timing(root, record)
 
 

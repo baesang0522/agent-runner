@@ -83,8 +83,8 @@ def prior_review(state, pr):
                 or not key.startswith(f"pr-{pr}-{review.get('head')}-{review.get('base')}-")):
             continue
         incomplete_items = review.get('verdict') == 'incomplete' and review.get('findings')
-        if (review_feedback(review) or (review.get('review_verified') and review.get('verdict') == 'clear')
-                or incomplete_items):
+        prior_clear = review.get('verdict') == 'clear' and (review.get('review_verified') or review.get('repair_requested'))
+        if review_feedback(review) or prior_clear or incomplete_items:
             previous.append(dict(review_key=key, head=review['head'], base=review['base'],
                                  review_time=review_time(review), findings=findings(review),
                                  review_report=review.get('report', ''),

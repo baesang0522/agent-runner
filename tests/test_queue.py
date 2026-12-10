@@ -567,7 +567,14 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(starts, [('owner', 0), ('waiting', 0), ('waiting', 2)])
 
     def test_scheduler_skips_network_backoff_and_dispatches_once_when_due(self):
-        waiting = self.task(status='retry_pending', reason='network', network_retry_at=1060)
+        self.check_delayed_dispatch(self.task(status='retry_pending', reason='network', network_retry_at=1060), 'network')
+
+    def test_scheduler_runs_other_issue_during_persisted_ci_wait(self):
+        waiting = dict(self.task(status='retry_pending'), role='reviewer', head='head', base='base',
+                       review_verified=True, ci_wait_started=1000, ci_retry_at=1060)
+        self.check_delayed_dispatch(waiting, '')
+
+    def check_delayed_dispatch(self, waiting, reason):
         self.sync({'a': [('other', self.task(2))]})
         storage.save(self.root / 'a' / 'state.json', {'waiting': waiting})
         starts = []
@@ -578,7 +585,7 @@ class QueueTests(unittest.TestCase):
             starts.append(key)
             child = MagicMock(pid=os.getpid())
             def poll():
-                storage.save_task(self.root / 'a', key, self.task(status='done') if key == 'waiting'
+                storage.save_task(self.root / 'a', key, dict(waiting, status='done') if key == 'waiting'
                                   else self.task(2, status='done'))
                 return 0
             child.poll.side_effect = poll
@@ -591,7 +598,7 @@ class QueueTests(unittest.TestCase):
             scheduler.schedule(self.root / 'config.json', self.data)
             self.assertEqual(starts, ['other'])
             entry = next(e for e in queue.read(self.common)['entries'] if e['key'] == 'waiting')
-            self.assertEqual((entry['status'], entry['reason']), ('pending', 'network'))
+            self.assertEqual((entry['status'], entry['reason']), ('pending', reason))
             clock.return_value = 1060
             scheduler.schedule(self.root / 'config.json', self.data)
             scheduler.schedule(self.root / 'config.json', self.data)

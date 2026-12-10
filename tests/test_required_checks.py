@@ -1,5 +1,6 @@
 """러너가 작업 커밋의 필수 검증과 게시를 이어서 처리하는 경로."""
 from contextlib import nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,9 @@ from agent_runner.runtime import errors, state as storage, system
 
 class RequiredChecksTests(unittest.TestCase):
     def setUp(self):
+        git_config = patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        git_config.start()
+        self.addCleanup(git_config.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -52,7 +56,13 @@ class RequiredChecksTests(unittest.TestCase):
     def git(self, path, *args):
         return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
 
-    def agent(self, root, key, state, path, slot):
+    def agent(self, root, key, state, path, slot, **phase):
+        if phase.get('rework_phase') == 'edit':
+            self.events.append('resolve')
+            self.assertEqual(state[key]['transaction']['conflicts'], ['code.py'])
+            (path / 'code.py').write_text('print("both")\n')
+            return dict(changes=[dict(path='code.py', sha256=hashlib.sha256((path / 'code.py').read_bytes()).hexdigest())])
+        self.record = state[key]
         self.events.append('agent')
         if self.record['role'] == 'coder':
             text = 'print("repaired")\n' if self.record.get('repair_from') else 'print("test")\n'
@@ -92,7 +102,7 @@ class RequiredChecksTests(unittest.TestCase):
             self.git(self.path, 'commit', '--allow-empty', '-qm', 'unexpected')
         return code
 
-    def invoke(self):
+    def invoke(self, *, once=False):
         run = system.run
 
         def validate(task, state):
@@ -108,6 +118,10 @@ class RequiredChecksTests(unittest.TestCase):
                 if self.fail_push:
                     raise RuntimeError('push failed')
                 self.remote = args[-1].split(':', 1)[0]
+                if getattr(self, 'advance_after_push', False):
+                    self.git(self.repo, 'commit', '--allow-empty', '-qm', 'parallel')
+                    self.base = self.git(self.repo, 'rev-parse', 'HEAD')
+                    self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
                 if self.lose_push_response:
                     raise errors.GitHubConnectionError('push response lost')
                 return ''
@@ -116,20 +130,29 @@ class RequiredChecksTests(unittest.TestCase):
                 self.pull = dict(number=12, state='open', draft=False, user={'login': 'example'},
                                  body=Path(args[-1]).read_text(), base={'ref': 'main', 'sha': self.base},
                                  head={'ref': self.branch, 'sha': self.remote, 'repo': {'full_name': context.REPO}})
+                if getattr(self, 'lose_create_response', False):
+                    raise errors.GitHubConnectionError('PR response lost')
                 return ''
             return run(*args, **kwargs)
 
         with (patch.object(repository, 'check_state_location'),
               patch.object(repository, 'prepare', return_value=self.path),
               patch.object(selection, 'validate', side_effect=validate),
-              patch.object(selection, 'current_base', return_value=self.base),
+              patch.object(selection, 'current_base', side_effect=lambda: self.base),
               patch.object(client, 'pages', side_effect=lambda query: [self.pull] if self.pull else []),
               patch.object(worker, 'agent_result', side_effect=self.agent),
               patch.object(system, 'on_ac_power', return_value=True),
               patch.object(system, 'run', side_effect=transport),
               patch.object(codex, 'supervised', side_effect=self.supervised),
               patch.dict(os.environ, GH_TOKEN='test')):
-            worker.execute_verified(self.root, self.key, self.state, None)
+            if once:
+                with (patch.object(repository, 'prerequisites'), patch.object(worker.mail, 'flush_mail'),
+                      patch.object(selection, 'candidates', return_value=[(self.key, self.record)])):
+                    worker.once(self.root)
+                self.state = storage.load_state(self.root)
+                self.record = self.state[self.key]
+            else:
+                worker.execute_verified(self.root, self.key, self.state, None)
 
     def test_local_commit_is_verified_before_push_and_pr(self):
         self.invoke()
@@ -152,6 +175,24 @@ class RequiredChecksTests(unittest.TestCase):
         folder = Path(self.record['runner_checks']['report_dir'])
         self.assertEqual(sorted(path.name for path in folder.iterdir()),
                          ['0-setup.log', '1-test.log', '2-push.log', 'result.json'])
+
+    def test_confirmed_initial_push_cannot_recreate_deleted_branch_during_base_recovery(self):
+        self.advance_after_push = True
+        self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'retry_pending')
+        self.assertEqual(self.record['initial_remote'], self.remote)
+        self.remote = ''
+        self.invoke(once=True)
+        self.assertEqual((self.record['status'], self.record['reason']), ('blocked', 'sha'))
+        self.assertEqual(self.events.count('push'), 1)
+        self.assertIsNone(self.pull)
+
+    def test_lost_create_response_reuses_existing_pr(self):
+        self.lose_create_response = True
+        self.invoke()
+        self.assertEqual(self.record['pr'], 12)
+        self.assertEqual(self.events.count('pr'), 1)
+        self.assertEqual(self.events.count('push'), 1)
 
     def test_lost_push_response_is_reconciled_before_creating_pr(self):
         self.lose_push_response = True
@@ -277,7 +318,21 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertFalse(self.remote)
 
     def test_dns_retry_reverifies_after_base_changes(self):
-        self.assert_dns_retry_reverifies(lambda: setattr(self, 'base', 'f' * 40))
+        def advance():
+            self.git(self.repo, 'commit', '--allow-empty', '-qm', 'parallel change')
+            self.base = self.git(self.repo, 'rev-parse', 'HEAD')
+            self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
+            self.record['timing'] = dict(run_id='1' * 32, stages=[])
+            with self.assertRaises(errors.Blocked) as changed:
+                self.invoke()
+            self.assertEqual(changed.exception.code, 'base_changed')
+            with (patch.object(selection, 'validate'), patch.object(selection, 'current_base', return_value=self.base),
+                  patch.object(verification, 'remote_branch_head', return_value='')):
+                worker.recover_base(self.root, self.key, self.record, self.state)
+        self.assert_dns_retry_reverifies(advance)
+        self.git(self.path, 'merge-base', '--is-ancestor', self.base, self.remote)
+        self.assertEqual(self.record['base_recoveries'], 1)
+        self.assertEqual(self.record['used_rework_attempts'], 0)
 
     def test_dns_retry_reverifies_after_registered_command_changes(self):
         def change_command():
@@ -285,6 +340,109 @@ class RequiredChecksTests(unittest.TestCase):
             context.PROJECT['test_commands'] = [self.test]
 
         self.assert_dns_retry_reverifies(change_command)
+
+    def test_initial_failure_automatically_repairs_and_spends_last_attempt(self):
+        self.record['used_rework_attempts'] = 4
+        self.fail_test = True
+        result = dict(outcome='done', reason='none', code_defect=True, report='regression')
+        with patch.object(codex, 'execute', return_value=(result, 'logs')) as diagnose:
+            self.invoke(once=True)
+            self.assertEqual(self.record['status'], 'retry_pending', self.record)
+            rejected = self.record['repair_from']
+            self.assertTrue(diagnose.call_args.args[2]['report_only'])
+            self.assertFalse((self.root / 'notifications.json').exists())
+            self.fail_test = False
+            self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'done', self.record)
+        self.assertEqual(self.record['used_rework_attempts'], 5)
+        self.assertEqual(self.git(self.path, 'rev-parse', 'HEAD^'), rejected)
+        self.assertEqual(self.events.count('test'), 2)
+        self.assertEqual(self.record['pr'], 12)
+
+    def test_parallel_base_moves_during_first_test_and_preparation_can_resume(self):
+        original = self.supervised
+
+        def parallel(*args):
+            code = original(*args)
+            if self.events[-1] == 'test' and self.events.count('test') == 1:
+                (self.repo / 'parallel.txt').write_text('other issue')
+                self.git(self.repo, 'add', 'parallel.txt')
+                self.git(self.repo, 'commit', '-qm', 'parallel')
+                self.base = self.git(self.repo, 'rev-parse', 'HEAD')
+                self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
+            return code
+
+        self.supervised = parallel
+        self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'retry_pending', self.record)
+        self.assertFalse(self.remote)
+        self.assertFalse((self.root / 'notifications.json').exists())
+        original_head = self.record['local_candidate']
+        with patch.object(worker.rework, 'begin', side_effect=errors.Blocked('operation')):
+            self.invoke(once=True)
+        self.assertNotIn('transaction', self.record)
+        with (patch.object(repository, 'check_state_location'), patch.object(selection, 'validate'),
+              patch.object(verification, 'remote_branch_head', return_value='')):
+            worker.retry(self.root, self.key)
+        self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'done', self.record)
+        self.assertEqual(self.record['base_recoveries'], 1)
+        self.assertEqual(self.record['used_rework_attempts'], 0)
+        self.assertEqual(self.events.count('agent'), 1)
+        self.assertEqual(self.events.count('test'), 2)
+        self.assertEqual(self.events.count('push'), 1)
+        self.assertEqual(self.events.count('pr'), 1)
+        self.git(self.path, 'merge-base', '--is-ancestor', original_head, self.remote)
+        self.git(self.path, 'merge-base', '--is-ancestor', self.base, self.remote)
+
+    def test_initial_conflict_preserves_implementation_and_charges_one_edit(self):
+        self.fail_push = True
+        self.invoke(once=True)
+        old = self.record['local_candidate']
+        (self.repo / 'code.py').write_text('print("parallel")\n')
+        self.git(self.repo, 'add', 'code.py')
+        self.git(self.repo, 'commit', '-qm', 'parallel')
+        self.base = self.git(self.repo, 'rev-parse', 'HEAD')
+        self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', self.base)
+        self.fail_push = False
+        worker.retry(self.root, self.key)
+        self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'retry_pending', self.record)
+        self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'done', self.record)
+        self.assertEqual(self.record['used_rework_attempts'], 1)
+        self.assertEqual(self.events.count('agent'), 1)
+        self.assertEqual(self.events.count('resolve'), 1)
+        self.assertEqual(self.git(self.path, 'rev-parse', 'HEAD^1'), old)
+        self.assertEqual(self.git(self.path, 'rev-parse', 'HEAD^2'), self.base)
+
+    def test_diagnosed_environment_preserves_manual_recovery_without_edit(self):
+        self.fail_test = True
+        failure = dict(probe='manual', command='test', diagnostic='denied',
+                       comparison='isolated control denied', action='restore tool')
+        result = dict(outcome='blocked', reason='environment', code_defect=False,
+                      environment_failure=failure, report='environment')
+        with patch.object(codex, 'execute', return_value=(result, 'logs')):
+            self.invoke(once=True)
+        self.assertEqual(self.record['environment_failure'], failure)
+        with self.assertRaises(errors.Blocked):
+            worker.retry(self.root, self.key)
+        worker.retry(self.root, self.key, environment_fix='restored and checked')
+        self.fail_test = False
+        self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'done')
+        self.assertEqual(self.events.count('agent'), 1)
+        self.assertEqual(self.record.get('used_rework_attempts', 0), 0)
+
+    def test_initial_limit_never_starts_sixth_edit(self):
+        self.record['used_rework_attempts'] = 5
+        self.fail_test = True
+        result = dict(outcome='done', reason='none', code_defect=True, report='regression')
+        with patch.object(codex, 'execute', return_value=(result, 'logs')):
+            self.invoke(once=True)
+        self.assertEqual(self.record['reason'], 'rework_limit')
+        self.assertEqual(self.events.count('agent'), 1)
+        self.assertFalse(self.remote)
 
     def test_explicit_repair_creates_and_verifies_a_successor(self):
         self.fail_test = True
@@ -308,7 +466,7 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual(self.git(self.path, 'rev-parse', 'HEAD^'), rejected)
         self.assertTrue(checks.same_result(self.record, self.remote, self.base))
 
-    def test_remote_tip_change_requires_new_hook_evidence(self):
+    def test_unknown_remote_tip_change_blocks_even_when_ancestor(self):
         self.fail_push = True
         with self.assertRaisesRegex(RuntimeError, 'push failed'):
             self.invoke()
@@ -317,10 +475,10 @@ class RequiredChecksTests(unittest.TestCase):
         self.fail_push = False
         self.events.clear()
 
-        self.invoke()
-
-        self.assertEqual(self.events, ['setup', 'test', 'dry-run', 'push', 'pr'])
-        self.assertEqual(self.record['runner_checks']['push_remote'], self.base)
+        with self.assertRaises(errors.Blocked) as changed:
+            self.invoke()
+        self.assertEqual(changed.exception.code, 'sha')
+        self.assertEqual(self.events, [])
 
     def test_head_changed_by_test_cannot_be_published(self):
         self.move_head = True
