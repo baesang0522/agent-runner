@@ -82,15 +82,17 @@ def rework_location(root, task, expected, *, merging=False):
     check_state_location(root)
     path = root / 'worktrees' / f'issue-{task["number"]}'
     branch = f'codex/issue-{task["number"]}-local-agent'
-    if (str(path) != task['worktree'] or path.parent.is_symlink() or path.is_symlink() or not path.is_dir()
-            or system.run('git', 'rev-parse', '--show-toplevel', cwd=path) != str(path.resolve())
-            or Path(system.run('git', 'rev-parse', '--path-format=absolute', '--git-common-dir', cwd=path))
-            != (root / 'repository' / '.git').resolve()
+    if str(path) != task['worktree'] or path.parent.is_symlink() or path.is_symlink() or not path.is_dir():
+        raise failures.Blocked('operation', '재작업 Worktree 경로가 다르다.')
+    info = system.run('git', 'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir',
+                      '--absolute-git-dir', 'HEAD', cwd=path).splitlines()
+    if (len(info) != 4 or info[0] != str(path.resolve())
+            or Path(info[1]) != (root / 'repository' / '.git').resolve()
             or system.run('git', 'branch', '--show-current', cwd=path) != branch):
         raise failures.Blocked('operation', '재작업 Worktree의 경로·저장소·브랜치가 다르다.')
-    if system.run('git', 'rev-parse', 'HEAD', cwd=path) != expected:
+    if info[3] != expected:
         raise failures.Blocked('sha', '로컬 HEAD가 실행 기록과 다르다.')
-    git_dir = Path(system.run('git', 'rev-parse', '--absolute-git-dir', cwd=path))
+    git_dir = Path(info[2])
     if (git_dir.parent != root.resolve() / 'repository' / '.git' / 'worktrees'
             or git_dir.resolve() != git_dir
             or (git_dir / (git_dir / 'gitdir').read_text().strip()).resolve() != path.resolve() / '.git'):
@@ -145,13 +147,16 @@ def tested_commit(root, task, head):
                          cwd=path).splitlines()
     run_id = tx['run_id']
     reflog = system.run('git', 'reflog', 'show', '--format=%H%x09%gs', 'HEAD', cwd=path)
-    allowed = {tx['commit'], tx.get('clean_merge')}
+    allowed = {tx['commit'], tx.get('clean_merge'), *tx.get('repair_heads', [])}
     for commit in commits:
         sha, _, subject = commit.split('\t', 2)
         if sha not in allowed or f'{sha}\t{run_id}: {subject}' not in reflog.splitlines():
             raise failures.Blocked('sha', '이번 실행기 작업으로 출처를 확인할 수 없는 로컬 커밋이 있다.')
-    return dict(head=head, start=start, base=task['base'], run_id=run_id,
-                conflicts=tx['conflicts'], changes=tx['changes'])
+    checkpoint = dict(head=head, start=start, base=task['base'], run_id=run_id,
+                      conflicts=tx['conflicts'], changes=tx['changes'])
+    if tx.get('repair_heads'):
+        checkpoint['repair_heads'] = tx['repair_heads']
+    return checkpoint
 
 
 def prepare(root, task):

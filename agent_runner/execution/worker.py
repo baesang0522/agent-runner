@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import time
 
-from agent_runner.execution import codex, evidence
+from agent_runner.execution import checks as runner_checks, codex, evidence
 from agent_runner.github import client as github, lifecycle, repository, rework, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
@@ -261,7 +261,8 @@ def publish_rework(root, key, record):
     check_push_target(path)
     pr = selection.rework_pr(record)
     if checked_push_ref(path, pr, head) != head:
-        # The Coder already ran a dry-run with project hooks enabled inside its sandbox.
+        if record['checkpoint'].get('push_hook') != rework.push_hook_state(path):
+            raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
         system.run('git', 'push', '--no-follow-tags', 'origin',
                    f'{head}:refs/heads/{pr["head"]["ref"]}', cwd=path)
 
@@ -315,7 +316,7 @@ def agent_result(root, key, state, path, slot, **phase):
         if record['role'] == 'reviewer' and code == 'ci':
             pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
             selection.validate_review(record, state, pr, live=True)
-        if phase.get('report_only') and code == 'review':
+        if phase.get('report_only') and phase.get('rework_phase') == 'edit' and code == 'review':
             raise failures.Blocked('rework_limit', result['report'])
         if phase.get('rework_phase') == 'verify':
             record['failed_checks'] = result.get('checks')
@@ -352,7 +353,8 @@ def execute_rework(root, key, state, path, slot):
     tx = record['transaction']
     if tx['phase'] == 'edit':
         changes = tx.get('edit_changes', [])
-        if 'edit_changes' not in tx and (tx['conflicts'] or (record.get('review_report') and not record.get('checkpoint'))):
+        needs_edit = tx['conflicts'] or tx.get('repair_heads') or (record.get('review_report') and not record.get('checkpoint'))
+        if 'edit_changes' not in tx and needs_edit:
             if record.get('checkpoint') and 'used_rework_attempts' in record and not tx.get('edit_attempt'):
                 record['rework_attempt'] = max(record['rework_attempt'], record['used_rework_attempts'] + 1)
             if record['rework_attempt'] > selection.MAX_REWORK_ATTEMPTS:
@@ -365,11 +367,33 @@ def execute_rework(root, key, state, path, slot):
                 rework.remember_progress(root, key, record)
                 raise
             tx.update(edit_report=result['report'], edit_report_dir=record['report_dir'])
+            tx.pop('verification_plan', None)
+            if result.get('verification_plan') is not None:
+                tx.update(verification_plan=result['verification_plan'], verification_commands=runner_checks.commands(),
+                          plan_targets=record['targets'])
             changes = result.get('changes')
         rework.commit(root, key, record, changes)
     rework.check_transaction(root, key, record)
     selection.rework_pr(record, refresh_base=True)
-    result = agent_result(root, key, state, path, slot, rework_phase='verify')
+    hook = rework.push_hook_state(path)
+    rows = runner_checks.planned_rows(record)
+    if rows is None:
+        result = agent_result(root, key, state, path, slot, rework_phase='verify')
+    else:
+        resume_environment(record, path)
+        check_push_target(path)
+        tx.pop('failure', None)
+        try:
+            result = runner_checks.verify(root, key, state, path, slot, rows)
+        except failures.Blocked as exc:
+            if exc.code != 'tests' or not tx.get('failure'):
+                raise
+            rework.check_transaction(root, key, record)
+            diagnosis = agent_result(root, key, state, path, slot, rework_phase='diagnose', report_only=True)
+            if diagnosis.get('code_defect') is True and diagnosis.get('reason') == 'none':
+                rework.prepare_repair(root, key, record)
+                raise failures.Blocked('tests', diagnosis['report'] + ' 재시도하면 보존한 커밋에서 수정한다.') from exc
+            raise
     if result.get('tests_passed') is not True or result.get('push_dry_run_passed') is not True:
         record['failed_checks'] = result.get('checks')
         raise failures.Blocked('tests', '최종 커밋의 필수 검증과 git push --dry-run 성공 기록이 필요하다.')
@@ -380,6 +404,9 @@ def execute_rework(root, key, state, path, slot):
     if problems:
         record['failed_checks'] = checks
         raise failures.Blocked('tests', '\n'.join(problems))
+    if rework.push_hook_state(path) != hook:
+        raise failures.Blocked('tests', '검증 도중 pre-push 훅이 변경됐다.')
+    checkpoint.update(setup_commands=context.PROJECT.get('setup_commands', []), push_hook=hook)
     record['checkpoint'] = checkpoint
     record['checks'] = checks
     if 'edit_report' in tx:
@@ -417,7 +444,9 @@ def execute_verified(root, key, state, slot):
     if checkpoint and checkpoint['base'] == record['base'] and checkpoint['head'] == record.get('push_head'):
         pr = selection.rework_pr(record)
         published = checked_push_ref(path, pr, checkpoint['head']) == checkpoint['head']
-    if (not checkpoint or checkpoint['base'] != record['base'] or record.get('targets') != required
+    if (record.get('transaction') or not checkpoint or checkpoint['base'] != record['base'] or record.get('targets') != required
+            or (not published and (checkpoint.get('setup_commands', []) != context.PROJECT.get('setup_commands', [])
+                                   or checkpoint.get('push_hook') != rework.push_hook_state(path)))
             or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):
         published = False
         if record.get('rework'):

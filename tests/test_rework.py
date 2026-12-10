@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent_runner.execution import codex, evidence, prompts, worker
+from agent_runner.execution import checks, codex, evidence, prompts, worker
 from agent_runner.github import client as github, lifecycle, repository, rework, selection, verification
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -856,6 +856,128 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(storage.task_resources(dict(role='reviewer', number=10), self.state),
                          ['pr-10', 'issue-9'])
 
+    def run_planned(self, failure=None):
+        self.make_repo(conflict=True)
+        self.add_feedback()
+        command = 'grep -q resolved shared.txt'
+        context.PROJECT.update(test_commands=[command], setup_commands=['test -f shared.txt'])
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        calls, commands = [], []
+
+        def execute(root, key, task, path, state, slot=None):
+            phase = task['rework_phase']
+            calls.append(phase)
+            if phase == 'diagnose':
+                self.assertTrue(task['report_only'])
+                return dict(outcome='done', reason='none', code_defect=failure == 'test', report='diagnosis'), 'logs'
+            self.assertEqual(phase, 'edit')
+            broken = failure == 'test' and len(calls) == 1
+            (path / 'shared.txt').write_text('broken\n' if broken else 'resolved\n')
+            result, folder = self.edit_result('shared.txt')
+            result['verification_plan'] = [dict(row, command=command) for row in self.passed(task, '')
+                                           if not row['id'].startswith('command-')]
+            return result, folder
+
+        def run(root, key, state, slot, args, env, log, deadline):
+            cwd = Path(args[args.index('-C') + 1])
+            self.assertEqual(cwd, self.path)
+            self.assertEqual(args[:2], ['codex', 'sandbox'])
+            self.assertIn('--include-managed-config', args)
+            self.assertNotIn('GH_TOKEN', env)
+            argv = args[args.index('--') + 1:]
+            commands.append(argv)
+            env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+            if argv[0] == 'git':
+                self.assertIn('--dry-run', argv)
+                if failure == 'network' and commands.count(argv) == 1:
+                    print("fatal: unable to access 'https://github.com/example/project.git/': Could not resolve host: github.com", file=log)
+                    return 128
+                argv = list(argv)
+                argv[1:1] = ['-c', f'url.{self.remote.as_uri()}.insteadOf=https://github.com/{context.REPO}.git']
+            code = subprocess.run(argv, cwd=cwd, env=env, stdout=log, stderr=log).returncode
+            if failure == 'hook_changed' and argv[0] == 'git':
+                hook = self.repo / '.git/hooks/pre-push'
+                hook.write_text('#!/bin/sh\nexit 1\n')
+                hook.chmod(0o755)
+            if failure == 'sha' and argv[0] == 'git':
+                self.git('commit', '--allow-empty', '-qm', 'unexpected', cwd=cwd)
+            return code
+
+        if failure == 'hook':
+            hook = self.repo / '.git/hooks/pre-push'
+            hook.write_text('#!/bin/sh\nexit 1\n')
+            hook.chmod(0o755)
+        with self.local_transport(), patch.object(codex, 'supervised', side_effect=run), patch.dict(os.environ, GH_TOKEN='test'):
+            self.run_worker(execute)
+            if failure in ('sha', 'hook_changed'):
+                self.assertEqual(self.state[key]['reason'], 'sha' if failure == 'sha' else 'tests')
+                self.assertFalse(getattr(self, 'pushes', 0))
+                self.assertNotIn('checkpoint', self.state[key])
+                return
+            if failure in ('test', 'hook'):
+                self.assertEqual(self.state[key]['status'], 'blocked', self.state[key])
+                self.assertFalse(getattr(self, 'pushes', 0))
+                self.assertNotIn('checkpoint', self.state[key])
+                if failure == 'hook':
+                    hook.unlink()
+                with self.mocked_github():
+                    worker.retry(self.root, key)
+                self.run_worker(execute)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'done', record)
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(calls, {None: ['edit'], 'network': ['edit'], 'hook': ['edit', 'diagnose'],
+                                 'test': ['edit', 'diagnose', 'edit']}[failure])
+        self.assertEqual(commands.count(['/bin/bash', '-eo', 'pipefail', '-c', command]), 2 if failure in ('test', 'hook') else 1)
+        self.assertEqual({row['head'] for row in record['checks']}, {record['head']})
+        self.assertIn('finding-1', {row['id'] for row in record['checks']})
+        self.assertTrue((Path(record['report_dir']) / 'result.json').exists())
+
+    def test_planned_verification_uses_one_coder(self):
+        self.run_planned()
+
+    def test_planned_result_rejects_changed_hook_after_dry_run(self):
+        self.run_planned('hook_changed')
+
+    def test_planned_result_rejects_changed_sha_after_dry_run(self):
+        self.run_planned('sha')
+
+    def test_planned_transport_retry_only_repeats_dry_run(self):
+        with patch.object(checks.time, 'sleep'):
+            self.run_planned('network')
+
+    def test_planned_failure_preserves_commit_for_repair(self):
+        self.run_planned('test')
+
+    def test_planned_hook_failure_resumes_verification(self):
+        self.run_planned('hook')
+
+    def test_compact_context_keeps_original_review_and_prior_evidence(self):
+        prior = dict(finding=finding('old'), fix='regression location', command='make test', result='full log')
+        task = dict(rework_phase='verify', review_report='original', review_coverage_evidence='coverage',
+                    targets={'prior-1': prior, 'finding-1': finding('current')})
+        compact = codex.prompt_context(task, self.root)
+        self.assertEqual(compact['targets']['finding-1'], task['targets']['finding-1'])
+        self.assertEqual(compact['targets']['prior-1']['command'], 'make test')
+        self.assertNotIn('result', compact['targets']['prior-1'])
+        self.assertEqual(json.loads(Path(compact['prior_path']).read_text()), {'prior-1': prior})
+        self.assertEqual((self.root / 'review.txt').read_text(), 'original\ncoverage')
+        self.assertEqual(task['review_report'], 'original')
+
+    def test_plan_cannot_supply_commands_or_reuse_changed_settings(self):
+        context.PROJECT['test_commands'] = ['make test']
+        targets = {'project': 'required', 'command-1': 'make test'}
+        row = dict(id='project', command='unexpected', result='coverage')
+        tx = dict(commit='a' * 40, verification_commands=checks.commands(), plan_targets=targets,
+                  verification_plan=[row])
+        record = dict(transaction=tx, targets=targets)
+        self.assertIsNone(checks.planned_rows(record))
+        row['command'] = 'make test'
+        self.assertTrue(checks.planned_rows(record))
+        context.PROJECT['setup_commands'] = ['new setup']
+        self.assertIsNone(checks.planned_rows(record))
+
     def test_runner_hands_over_only_files_then_tests_the_committed_head(self):
         self.make_repo(conflict=True)
         (self.repo / '.git/info/attributes').write_text('shared.txt conflict-marker-size=5\n')
@@ -1315,17 +1437,43 @@ class ReworkTests(unittest.TestCase):
         hooks = self.repo / '.git/hooks'
         hook = hooks / 'pre-commit'
         # The descendant itself attempts the late write, even after the hook receives SIGTERM.
-        child = ('import signal, time; from pathlib import Path; '
-                 'signal.signal(signal.SIGTERM, signal.SIG_IGN); Path("hooked").touch(); '
-                 'time.sleep(1); Path("too-late").touch()')
+        child = """import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path("hooked").write_text(str(os.getpid()))
+deadline = time.monotonic() + 15
+while not Path("release").exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+Path("too-late").touch()
+"""
         hook.write_text('#!/usr/bin/env python3\nimport subprocess, sys\n'
                         f'subprocess.run([sys.executable, "-c", {child!r}], check=True)\n')
         hook.chmod(0o755)
-        with patch.object(repository, 'LOCAL_GIT_TIMEOUT', 0.5), patch.object(codex, 'STOP_GRACE_SECONDS', 0.2), \
+        ready = self.path / 'hooked'
+        communicate = subprocess.Popen.communicate
+
+        def after_start(process, **kwargs):
+            # Start the real timeout after the descendant installs its signal handler.
+            deadline = time.monotonic() + 10
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return communicate(process, **kwargs)
+
+        with patch.object(subprocess.Popen, 'communicate', after_start), \
+                patch.object(repository, 'LOCAL_GIT_TIMEOUT', 0.5), patch.object(codex, 'STOP_GRACE_SECONDS', 0.2), \
                 self.assertRaises(subprocess.TimeoutExpired):
             repository.local_git(self.path, 'hook', 'run', 'pre-commit', hooks=hooks)
-        self.assertTrue((self.path / 'hooked').exists())
-        time.sleep(1)
+        self.assertTrue(ready.exists())
+        pid = int(ready.read_text())
+        (self.path / 'release').touch()
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            self.assertLess(time.monotonic(), deadline, 'hook descendant survived timeout')
+            time.sleep(0.01)
         self.assertFalse((self.path / 'too-late').exists())
 
     def test_rework_accepts_relative_backlink_in_linked_worktree(self):
