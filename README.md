@@ -248,7 +248,7 @@ python3 runner.py --project excel-harness retry '<작업 키>'
 python3 runner.py register --repo example/service --path '/absolute/path/to/service' --id service
 ```
 
-등록은 로컬 origin을 대조하고 GitHub에서 기본 브랜치·현재 승인 계정·필수 CI 이름을 가져온다. 기존 clone을 복사하지 않고 전용 clone을 준비한다. 등록 후 필요한 준비·테스트 명령과 병합 방식을 설정에 적을 수 있다. 저장소나 작업 상태 경로가 겹치면 등록을 거부한다. 이미 등록된 프로젝트는 중복 생성하지 않는다.
+CLI와 메뉴바 모두 새 프로젝트를 `verification_mode: ci`로 등록한다. 전체 유닛 테스트는 저장소의 필수 GitHub Actions에서만 실행하고, 이슈 재현이나 수정 확인에 필요한 개별 테스트는 로컬에서 실행할 수 있다. 등록 시 로컬 origin을 대조하고 GitHub에서 기본 브랜치·현재 승인 계정·필수 CI 이름을 가져와 전용 clone을 준비한다. 등록 후 준비 명령과 병합 방식을 설정할 수 있다. 저장소·작업 상태 경로가 겹치거나 이미 등록된 프로젝트는 중복 등록을 거부한다.
 
 ### CI 대기와 실패 복구
 

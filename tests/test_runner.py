@@ -237,6 +237,7 @@ class CommonRunnerTests(unittest.TestCase):
             registration.register(self.config,'org/new',self.root,'new',None)
         project=project_config.load_config(self.config)['projects']['new']
         self.assertEqual(project['base_branch'],'trunk')
+        self.assertEqual(project['verification_mode'], 'ci')
         self.assertEqual(project['actor'],'operator')
         self.assertEqual(project['required_checks'],[{'name':'Build','app_id':15368}])
 

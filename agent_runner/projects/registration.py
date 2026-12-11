@@ -30,6 +30,7 @@ def register(path, repo, local_path, name, base):
         data['projects'][name] = {
             'repo': repo, 'actor': github.api('user')['login'], 'base_branch': base,
             'local_path': str(local_path), 'state_dir': str(root / 'projects' / name),
+            'verification_mode': 'ci',
             'required_checks': [{'name': c['context'], 'app_id': c.get('app_id')} for c in checks],
             'merge_method': 'squash', 'auto_merge': True,
             'tools': [], 'setup_commands': [], 'test_commands': [],
@@ -45,4 +46,4 @@ def register(path, repo, local_path, name, base):
         with storage.locked(project_root):
             repository.install(project_root)
         storage.save(path, data)
-        print(f'등록 완료: {name}. 테스트 명령은 이 프로젝트의 AGENTS.md·개발 문서를 따른다.')
+        print(f'등록 완료: {name}. 전체 테스트는 필수 CI에서 실행하고, 이슈 관련 테스트는 로컬에서 실행할 수 있다.')
