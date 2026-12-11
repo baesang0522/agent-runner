@@ -278,8 +278,11 @@ class DiscardTests(unittest.TestCase):
             self.cancel()
         self.assertNotIn('cancel_requested_at', storage.load_state(self.root)['job-1'])
 
+        self.task['cooperative_cancel'] = True
+        self.save()
+
         def replace_run(record):
-            self.task.update(cooperative_cancel=True, timing={'run_id': 'next'})
+            self.task['timing']['run_id'] = 'next'
             self.save()
             return True
 
