@@ -4,6 +4,7 @@ import re
 import subprocess
 import time
 
+from agent_runner.execution import approvals
 from agent_runner.projects import context, settings as common
 from agent_runner.runtime import errors as failures, state as storage
 
@@ -100,14 +101,19 @@ def notice(root, key, record):
     link = (f'https://github.com/{context.REPO}/'
             f'{"pull" if record.get("role") == "reviewer" else "issues"}/{number}') if number else ''
     merged = '확인됨. 재시도는 정리만 수행합니다.' if record.get('merge_commit') else '확인되지 않음. GitHub 상태 확인이 필요합니다.'
+    if approvals.waiting(record) and record.get('approval_proposal'):
+        next_step = '메뉴바 작업 상세 또는 로컬 CLI의 status에서 요청을 확인하고 decide로 답하세요.'
+    elif number:
+        next_step = f'원인을 해결한 뒤 runner.py --project <프로젝트ID> retry "{key}"로 재개하세요.'
+    else:
+        next_step = '연결·인증을 복구하면 다음 확인 주기에 다시 점검합니다.'
     body = (f'저장소: {context.REPO}\n작업: {key}\n단계: {record.get("stage", "사전 점검")}\n'
             f'이유: {failures.REASONS[code]}\n병합: {merged}\n{link}\n'
             f'중단 기록 시각: {record.get("finished_at") or storage.stamp()}\n'
             '이 메일은 중단 발생 기록입니다. 이후 재개했다면 현재 state.json을 확인하세요.\n'
             '실행기에서는 보존 여부가 확인되지 않은 파일을 삭제하지 않습니다.\n'
             '로컬 state.json의 report/error/report_dir에서 상세 원인을 확인하세요.\n'
-            + (f'원인을 해결한 뒤 runner.py --project <프로젝트ID> retry "{key}"로 재개하세요.\n' if number else
-               '연결·인증을 복구하면 다음 확인 주기에 다시 점검합니다.\n'))
+            f'{next_step}\n')
     box[event] = {'message_id': f'<kcs-{event}@local-agent.invalid>', 'subject': '[Local Agent Runner] 작업 중단',
                   'body': body, 'status': 'pending', 'attempts': 0, 'next_attempt': 0}
     storage.save(box_path, box)

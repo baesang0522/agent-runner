@@ -11,6 +11,24 @@ import Foundation
             fields["progress"] = progress
             return try JSONDecoder().decode(Job.self, from: JSONSerialization.data(withJSONObject: fields))
         }
+        let decisionJSON = """
+        {
+          "id":"demo:key","project":"demo","repo":"example/project","role":"reviewer","status":"blocked",
+          "stage":"review","reason":"requirements","error":"","report":"review","timing_warning":false,"stages":[],
+          "approval_request":{"id":"token","job":"key","repo":"example/project","issue":9,"pr":10,
+            "head":"head","base":"base","proposal":{"change":"B","policy":"A","reason":"policy change","impact":"checks"},
+            "options":{"reject":"복구 요청","clarify":"요구사항 보완"}},
+          "approval_notice":"필수 CI 보호",
+          "decision_history":[{"request":"old","at":"now","action":"clarify","scope":"keep A","head":"old","base":"base",
+            "proposal":{"change":"B","policy":"A","reason":"policy change","impact":"checks"}}]
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decision = try decoder.decode(Job.self, from: Data(decisionJSON.utf8))
+        assert(decision.approvalRequest?.id == "token" && decision.approvalRequest?.options["approve"] == nil)
+        assert(decision.approvalRequest?.options["clarify"] == "요구사항 보완" && decision.approvalNotice == "필수 CI 보호")
+        assert(decision.decisionHistory?.first?.scope == "keep A")
         let waiting = try job(role: "service", status: "network_wait")
         assert(waiting.isServiceNotice && !waiting.needsAttention)
         assert(statusName(waiting) == "연결 대기 · 자동 재시도")

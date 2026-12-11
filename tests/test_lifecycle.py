@@ -242,7 +242,11 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(state['review']['status'], 'done')
 
     def test_scoped_decision_does_not_replace_revoked_implementation_grant(self):
-        state = {'review': task(source_key='coder', review_decision=dict(action='approve', head=H, base=B)),
+        decision = dict(request='request', repo=context.REPO, at='now', action='approve', head=H, base=B,
+                        grant=None, implementation_grant=12)
+        state = {'review': task(source_key='coder', decisions=[decision], decision_history=[decision],
+                                review_decision=decision, implementation_grant=12, decision_revision=[H, B],
+                                decision_checks=[dict(request='request', status='within_scope', evidence='checked')]),
                  'coder': dict(role='coder', number=9, grant=12)}
         with patch.object(github, 'api', side_effect=[pr(), pr(), {'state': 'open'}]), \
                 patch.object(selection, 'label_authorization', return_value=None), \
@@ -252,6 +256,20 @@ class LifecycleTests(unittest.TestCase):
             lifecycle.finalize(self.root, 'review', state)
         self.assertEqual(error.exception.code, 'permission')
         run.assert_not_called()
+
+    def test_even_verified_scope_cannot_bypass_tests_ci_or_protection(self):
+        decision = dict(request='r', repo=context.REPO, at='now', action='approve', grant=1)
+        for gate, reason in (('verify_result', 'tests'), ('ci_gate', 'ci'), ('review_gate', 'policy')):
+            record = task(decisions=[decision], decision_history=[decision], grant=1, decision_revision=[H, B],
+                          decision_checks=[dict(request='r', status='within_scope', evidence='diff checked')])
+            with (self.subTest(gate=gate), patch.object(selection, 'current_base', return_value=B),
+                  patch.object(github, 'api', return_value=pr()), patch.object(verification, 'verify_result'),
+                  patch.object(verification, 'ci_gate'), patch.object(verification, 'review_gate'),
+                  patch.object(verification, gate, side_effect=failures.Blocked(reason)),
+                  patch.object(system, 'run') as run, self.assertRaises(failures.Blocked) as error):
+                lifecycle.finalize(self.root, 'review', {'review': record})
+            self.assertEqual(error.exception.code, reason)
+            run.assert_not_called()
 
     def test_retained_issue_blocks_merge_methods_and_closing_squash_titles(self):
         for method, title in (('merge', 'fix: keep open'), ('rebase', 'fix: keep open'),

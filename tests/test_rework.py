@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from agent_runner.execution import checks, codex, evidence, prompts, worker
+from agent_runner.execution import approvals, checks, codex, evidence, prompts, worker
 from agent_runner.github import client as github, lifecycle, repository, rework, selection, verification
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -70,8 +70,8 @@ class ReworkTests(unittest.TestCase):
         self.behind = 1
         self.grant = 1
         self.review_grant = None
-        self.proposal = dict(change='필수 검사에서 내보내기 검사를 제외', requirement_difference='현재는 모든 형식을 검사',
-                             decision_reason='요청된 예외를 허용할 범위는 사용자가 정해야 함')
+        self.proposal = dict(change='필수 검사에서 내보내기 검사를 제외', policy='현재는 모든 형식을 검사',
+                             reason='요청된 예외를 허용할 범위는 사용자가 정해야 함', impact='검사 범위 축소', boundary='project_policy')
 
     def api(self, endpoint):
         if '/git/ref/heads/' in endpoint:
@@ -111,6 +111,13 @@ class ReworkTests(unittest.TestCase):
                                report='P2: preserve an explicit thickness; add a regression test.')
         self.state[key].update(changes)
         return key
+
+    def approval_id(self, key):
+        source = self.state.get(self.state[key].get('source_key'), {})
+        self.state[key].update(approval_repo=context.REPO, implementation_grant=source.get('grant'), approval_proposal=dict(
+            change='replace a check', policy='previous check required', reason='requested policy change',
+            impact='different cases checked', boundary='project_policy'))
+        return approvals.request(key, self.state[key])['id']
 
     def test_feedback_handoff_persists_report_and_uses_same_authorized_pr(self):
         self.behind = 0
@@ -217,8 +224,10 @@ class ReworkTests(unittest.TestCase):
                 ({}, True), ({'findings': [defect]}, True),
                 ({'approval_proposal': None, 'findings': [defect]}, False),
                 ({'approval_proposal': dict(proposal, change=' '), 'findings': [defect]}, False),
-                ({'approval_proposal': dict(proposal, requirement_difference='')}, False),
-                ({'approval_proposal': dict(proposal, decision_reason=' ')}, False),
+                ({'approval_proposal': dict(proposal, policy='')}, False),
+                ({'approval_proposal': dict(proposal, reason=' ')}, False),
+                ({'approval_proposal': dict(proposal, impact=' ')}, False),
+                ({'approval_proposal': dict(proposal, boundary='unknown')}, False),
                 ({'verdict': 'clear'}, False), ({'outcome': 'blocked', 'reason': 'requirements'}, False),
                 ({'coverage': 'preserved', 'verdict': 'clear'}, False),
                 ({'coverage': 'weakened', 'verdict': 'changes_requested', 'findings': [defect]}, False)]:
@@ -229,7 +238,7 @@ class ReworkTests(unittest.TestCase):
                 review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
                 self.assertEqual((review['status'], review['reason'], review['verdict']),
                                  ('blocked', 'requirements' if valid else 'review', 'incomplete'))
-                self.assertEqual(bool(worker.approval_request(review)), valid)
+                self.assertEqual(bool(approvals.request('review', review)), valid)
                 self.assertFalse(review.get('review_verified') or review.get('review_completed'))
                 self.assertFalse(any(r.get('rework') for r in self.state.values()))
                 self.assertEqual(self.candidate(), [])
@@ -238,8 +247,7 @@ class ReworkTests(unittest.TestCase):
                     self.assertEqual(review['findings']['finding-1']['problem'], defect['problem'])
                 if valid:
                     self.assertEqual(review['approval_proposal'], proposal)
-                    for detail in proposal.values():
-                        self.assertIn(detail, review['coverage_evidence'])
+                    self.assertEqual(approvals.request('review', review)['proposal'], proposal)
                 else:
                     self.assertIn('승인', review['error'])
 
@@ -248,7 +256,7 @@ class ReworkTests(unittest.TestCase):
             self.assertIn('approval_proposal', schema['required'])
             proposal = schema['properties']['approval_proposal']
             self.assertEqual(set(proposal['type']), {'object', 'null'})
-            self.assertEqual(set(proposal['required']), {'change', 'requirement_difference', 'decision_reason'})
+            self.assertEqual(set(proposal['required']), {'change', 'policy', 'reason', 'impact', 'boundary'})
 
     def test_invalid_approval_preserves_finding_and_criterion_on_retry(self):
         self.behind = 0
@@ -289,6 +297,8 @@ class ReworkTests(unittest.TestCase):
         self.behind = 0
         key = self.add_feedback(source_key='coder', grant=None, reason='requirements', verdict='incomplete',
                                 coverage='approval_required', review_completed=False, report='필수 단언이 누락됨',
+                                approval_proposal=dict(change='검사 변경', requirement_difference='기존 필수 검사',
+                                                       decision_reason='정책 결정 필요'),
                                 finished_at='old', review_decision=dict(action='approve', scope='이전 요청 범위'))
         storage.save(self.root / 'state.json', self.state)
         with self.mocked_github():
@@ -510,9 +520,10 @@ class ReworkTests(unittest.TestCase):
         self.assertFalse(any(r.get('rework') for r in self.state.values()))
         del self.state[old]
         self.assertEqual(self.candidate(), [])
+        request = self.approval_id(latest)
         storage.save(self.root / 'state.json', self.state)
         with self.mocked_github(), self.assertRaises(failures.Blocked) as error:
-            worker.retry(self.root, latest, decision='approve', scope='policy', request='request')
+            worker.retry(self.root, latest, decision='approve', scope='policy', request=request)
         self.assertEqual(error.exception.code, 'permission')
         self.review_grant = 1
         _, fresh = self.candidate()[0]
@@ -552,13 +563,14 @@ class ReworkTests(unittest.TestCase):
         latest = self.add_feedback(grant=2, source_key='coder', started_at='2026-01-02', finished_at='request',
                                    approval_proposal=self.proposal,
                                    reason='requirements', verdict='incomplete', coverage='approval_required')
+        request = self.approval_id(latest)
         storage.save(self.root / 'state.json', self.state)
         self.run_worker(lambda *args, **kwargs: self.fail('stale reservation ran'), entry['id'])
         self.assertNotIn(stale_key, self.state)
         restored, = queue.synchronize(data)['entries']
         self.assertEqual((restored['key'], restored['status']), (latest, 'blocked'))
         with self.mocked_github():
-            worker.retry(self.root, latest, decision='reject', scope='restore checks', request='request')
+            worker.retry(self.root, latest, decision='reject', scope='restore checks', request=request)
         def review(root, key, task, *args, **kwargs):
             self.assertEqual(task['review_decision']['action'], 'reject')
             return dict(outcome='done', verdict='changes_requested', findings=[dict(finding('finding', 'protection'), exception=exception())], coverage='weakened',
@@ -2101,10 +2113,11 @@ Path("too-late").touch()
         key = self.add_feedback(reason='requirements', verdict='incomplete', coverage='approval_required',
                                 approval_proposal=self.proposal,
                                 source_key='coder', grant=None, started_at='2026-01-02', finished_at='request')
+        request = self.approval_id(key)
         storage.save(self.root / 'state.json', self.state)
         entry, = queue.synchronize(data)['entries']
         with self.mocked_github():
-            worker.retry(self.root, key, decision=action, scope='test policy', request='request')
+            worker.retry(self.root, key, decision=action, scope='test policy', request=request)
         before = queue.read(data['mail_root'])
         with self.assertRaises(failures.Blocked):
             worker.retry(self.root, 'old')
@@ -2127,6 +2140,8 @@ Path("too-late").touch()
             calls.append((review_key, task['review_decision']['action']))
             return dict(outcome='done', verdict='clear' if action == 'approve' else 'changes_requested',
                         findings=[] if action == 'approve' else [finding('restore checks')],
+                        decision_checks=[dict(request=request, status='within_scope', evidence='checked policy')]
+                        if action == 'approve' else [],
                         coverage='preserved' if action == 'approve' else 'weakened',
                         coverage_evidence='policy checked', report='review report'), 'logs'
         with self.local_transport():
@@ -2140,12 +2155,197 @@ Path("too-late").touch()
         else:
             self.assertEqual((current['task']['role'], current['status']), ('coder', 'pending'))
             self.assertEqual(current['task']['review_report'], 'review report')
+            self.assertIn('test policy', prompts.prompt(current['task'], self.path))
 
     def test_approved_review_reservation_survives_stale_merge_retry(self):
         self.check_decision_after_stale_retry('approve')
 
     def test_rejected_review_reservation_survives_and_hands_off_to_coder(self):
         self.check_decision_after_stale_retry('reject')
+
+    def test_decide_rechecks_live_target_before_recording_input(self):
+        key = self.add_feedback(source_key='coder', reason='requirements', verdict='incomplete',
+                                coverage='approval_required', finished_at='request')
+        request = self.approval_id(key)
+        original = copy.deepcopy(self.pr)
+        storage.save(self.root / 'state.json', self.state)
+        for change in ('closed', 'head', 'base', 'revoked', 'active'):
+            with self.subTest(change=change):
+                self.pr = copy.deepcopy(original)
+                self.grant = 1
+                state = dict(self.state)
+                if change == 'closed':
+                    self.pr['state'] = 'closed'
+                elif change in ('head', 'base'):
+                    self.pr[change]['sha'] = 'f' * 40
+                elif change == 'revoked':
+                    self.grant = None
+                else:
+                    state['active'] = dict(role='coder', number=9, pr=10, status='running')
+                storage.save(self.root / 'state.json', state)
+                with self.mocked_github(), self.assertRaises(failures.Blocked):
+                    worker.retry(self.root, key, decision='clarify', scope='new condition', request=request)
+                self.assertEqual(storage.load_state(self.root), state)
+
+    def test_new_grant_requires_evidence_that_an_unanswered_exception_is_gone(self):
+        self.behind = 0
+        key = self.add_feedback(source_key='coder', reason='requirements', verdict='incomplete',
+                                coverage='approval_required', finished_at='request')
+        request = self.approval_id(key)
+        self.review_grant = 2
+        _, fresh = self.candidate()[0]
+        self.assertEqual(fresh['pending_approvals'][0]['id'], request)
+        self.assertEqual(fresh['decision_history'], [])
+        fresh.update(verdict='clear', coverage='preserved', coverage_evidence='checks',
+                     decision_revision=[fresh['head'], fresh['base']])
+        for status in ('within_scope', 'outside_scope', 'unverified', 'no_exception'):
+            fresh['decision_checks'] = [dict(request=request, status=status, evidence='compared the diff')]
+            self.assertEqual(verification.review_has_coverage(fresh), status == 'no_exception')
+
+        approved = dict(action='approve', request='new-decision', grant=2, at='z', implementation_grant=1)
+        confirmed = dict(request='new-decision', status='within_scope', evidence='confirmed B')
+        fresh.update(decision_history=[approved], implementation_grant=1)
+        for authority, valid in ((None, False), ('another', False), ('new-decision', True)):
+            fresh['decision_checks'] = [confirmed, dict(request=request, status='within_scope',
+                                            approved_request=authority, evidence='both requests concern only B')]
+            self.assertEqual(verification.review_has_coverage(fresh), valid)
+
+    def approval_queue(self, *, auto_merge):
+        self.behind = 0
+        project = dict(context.PROJECT, state_dir=str(self.root), auto_merge=auto_merge)
+        data = dict(mail_root=str(self.root / 'common'), projects={'test': project})
+        context.set_project(project, data['mail_root'])
+        key = self.add_feedback(source_key='coder', grant=self.review_grant, implementation_grant=self.grant,
+                                reason='requirements', verdict='incomplete', coverage='approval_required',
+                                approval_repo=context.REPO, approval_proposal=self.proposal, finished_at=storage.stamp())
+        storage.save(self.root / 'state.json', self.state)
+        entry, = queue.synchronize(data)['entries']
+        return key, entry['id'], data
+
+    def test_fixed_guard_must_be_removed_before_merge_even_after_a_project_approval(self):
+        fixed_key = self.add_feedback(source_key='coder', reason='requirements', verdict='incomplete',
+                                      coverage='approval_required', approval_repo=context.REPO, finished_at='2020',
+                                      approval_proposal=dict(self.proposal, boundary='fixed_guard'))
+        fixed = approvals.request(fixed_key, self.state[fixed_key])['id']
+        self.review_grant = 2
+        key, entry, _ = self.approval_queue(auto_merge=True)
+        approved = approvals.request(key, self.state[key])['id']
+        result = dict(outcome='done', verdict='clear', coverage='preserved', coverage_evidence='checked diff',
+                      report='review', findings=[], decision_checks=[
+                          dict(request=approved, status='within_scope', evidence='approved export policy'),
+                          dict(request=fixed, status='within_scope', approved_request=approved,
+                               evidence='cites export approval for required CI')])
+        with self.mocked_github(), patch.object(repository, 'prepare', return_value=self.path), \
+                patch.object(verification, 'verify_result'), patch.object(lifecycle, 'finalize') as merge:
+            worker.retry(self.root, key, decision='approve', scope='export policy only', request=approved)
+            self.run_worker(lambda *a, **kw: (result, 'logs'), entry)
+            record = self.state[key]
+            self.assertFalse(verification.review_has_coverage(dict(record, verdict='clear', coverage='preserved')))
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'review'))
+            merge.assert_not_called()
+            result['decision_checks'][1] = dict(request=fixed, status='no_exception', evidence='required CI restored')
+            worker.retry(self.root, key)
+            self.run_worker(lambda *a, **kw: (result, 'logs'), entry)
+            self.assertTrue(verification.review_has_coverage(self.state[key]))
+            merge.assert_called_once()
+
+        # Recheck a saved clear verdict from before the fix on the merge retry path.
+        cached = dict(record, verdict='clear', coverage='preserved', review_verified=True)
+        with self.mocked_github(), patch.object(verification, 'ci_gate') as ci, self.assertRaises(failures.Blocked) as error:
+            lifecycle.finalize(self.root, key, {**self.state, key: cached})
+        self.assertEqual(error.exception.code, 'review')
+        ci.assert_not_called()
+
+    def review_clarified_exception(self, *, approve=True, in_scope=True, revoke=False):
+        key, entry, data = self.approval_queue(auto_merge=False)
+        clarified = approvals.request(key, self.state[key])['id']
+        check = dict(request=clarified, status='within_scope', evidence='only CSV skipped in current diff')
+        clear = dict(outcome='done', verdict='clear', coverage='preserved', coverage_evidence='checked export tests',
+                     decision_checks=[check], report='review', findings=[])
+        proposal = dict(self.proposal, change='skip the export check for CSV only')
+        ask_again = dict(outcome='done', reason='review', verdict='incomplete', coverage='approval_required',
+                         coverage_evidence='export formats checked', approval_proposal=proposal, report='CSV scope')
+        with self.mocked_github(), patch.object(repository, 'prepare', return_value=self.path), \
+                patch.object(verification, 'verify_result'):
+            worker.retry(self.root, key, decision='clarify', scope='specify which export format', request=clarified)
+            if approve:
+                self.run_worker(lambda *a, **kw: (ask_again, 'logs'), entry)
+                detail = approvals.request(key, self.state[key])
+                self.assertEqual(detail['proposal'], proposal)
+                approved = detail['id']
+                worker.retry(self.root, key, decision='approve', scope='CSV export only', request=approved)
+                clear['decision_checks'].append(dict(request=approved, status='within_scope', evidence='CSV approved'))
+                if in_scope:
+                    check['approved_request'] = approved
+                else:
+                    check.update(status='outside_scope', evidence='other export formats still skipped')
+
+            def review(*args, **kwargs):
+                if revoke:
+                    self.grant = None
+                return clear, 'logs'
+
+            self.run_worker(review, entry)
+        current, = queue.synchronize(data)['entries']
+        record = self.state[key]
+        self.assertEqual((current['id'], current['status']), (entry, record['status']))
+        decisions = [('clarify', clarified)]
+        if approve:
+            decisions.append(('approve', approved))
+        self.assertEqual([(d['action'], d['request']) for d in record['decisions']], decisions)
+        return record
+
+    def test_clarified_project_exception_completes_once_after_scoped_approval(self):
+        record = self.review_clarified_exception()
+        self.assertEqual(record['status'], 'done', record.get('error'))
+        self.assertTrue(record['review_verified'])
+        self.assertEqual(self.candidate(), [])
+
+    def test_later_approval_cannot_cover_a_rejection_fixed_guard_or_later_clarification(self):
+        record = self.review_clarified_exception()
+        clarified, approved = record['decision_history']
+        for original in (dict(clarified, action='reject'),
+                         dict(clarified, proposal=dict(self.proposal, boundary='fixed_guard'),
+                              options={'reject': '', 'clarify': ''}),
+                         dict(clarified, at=approved['at']), dict(clarified, at='2099')):
+            with self.subTest(original=original):
+                self.assertFalse(verification.review_has_coverage(dict(record, decision_history=[original, approved])))
+
+    def test_clarification_without_later_approval_blocks_review(self):
+        record = self.review_clarified_exception(approve=False)
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'review'))
+
+    def test_clarified_exception_outside_approved_scope_blocks_review(self):
+        record = self.review_clarified_exception(in_scope=False)
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'review'))
+
+    def test_revocation_during_clarified_exception_review_blocks_completion(self):
+        record = self.review_clarified_exception(revoke=True)
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'permission'))
+        self.assertFalse(record.get('review_verified'))
+
+    def test_new_head_requires_fresh_evidence_for_each_user_decision(self):
+        key = self.add_feedback(source_key='coder', reason='requirements', verdict='incomplete',
+                                coverage='approval_required', finished_at='request')
+        request = self.approval_id(key)
+        storage.save(self.root / 'state.json', self.state)
+        with self.mocked_github():
+            worker.retry(self.root, key, decision='approve', scope='only A', request=request)
+        state = storage.load_state(self.root)
+        source = state['coder']
+        current = dict(state[key], head='new-head', coverage='preserved', verdict='clear')
+        current.update(selection.reviewer_handoff(current, source, state))
+        self.assertIn('only A', prompts.prompt(current, self.path))
+        check = dict(request=request, status='within_scope', evidence='tested current diff against A')
+        current.update(decision_checks=[check], decision_revision=[state[key]['head'], current['base']])
+        self.assertFalse(verification.review_has_coverage(current))
+        current['decision_revision'][0] = current['head']
+        self.assertTrue(verification.review_has_coverage(current))
+        for checks in ([], [check, check], [dict(check, request='other')], [dict(check, evidence=' ')],
+                       [dict(check, status='outside_scope')], [dict(check, status='unverified')]):
+            self.assertFalse(verification.review_has_coverage(dict(current, decision_checks=checks)))
+        self.assertFalse(verification.review_has_coverage(dict(current, implementation_grant=2)))
+        self.assertFalse(verification.review_has_coverage(dict(current, grant=2)))
 
     def test_old_approval_dialog_cannot_replace_newer_request(self):
         key = self.add_feedback(reason='requirements', coverage='approval_required', approval_proposal=self.proposal,

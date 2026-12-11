@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from agent_runner import cli
-from agent_runner.execution import codex, worker
+from agent_runner.execution import approvals, codex, worker
 from agent_runner.github import lifecycle
 from agent_runner.github import cleanup as worktrees, client as github, repository, selection, verification
 from agent_runner.metrics import timing as timings
@@ -133,6 +133,34 @@ class TimingTests(unittest.TestCase):
                         record = self.run_once(retry, result=result)
                         self.assertFalse(record.get('review_verified'))
                         finalize.assert_not_called()
+
+    def test_only_a_complete_review_can_present_a_request_and_no_result_can_answer_it(self):
+        task = dict(role='reviewer', number=10, issue=9, head='h', base='b')
+        proposal = dict(change='replace A', policy='A required', reason='new policy', impact='check B',
+                        boundary='project_policy')
+        result = dict(outcome='done', reason='review', verdict='incomplete', coverage='approval_required',
+                      coverage_evidence='A to B in workflow', report='review', approval_proposal=proposal,
+                      review_decision={'action': 'approve'}, decisions=[{'scope': 'all'}])
+        for change, valid in (({}, True), ({'approval_proposal': None}, False),
+                              ({'approval_proposal': dict(proposal, impact=' ')}, False),
+                              ({'approval_proposal': dict(proposal, options=['merge'])}, False),
+                              ({'verdict': 'clear'}, False), ({'coverage': 'preserved'}, False),
+                              ({'outcome': 'blocked', 'reason': 'requirements'}, False),
+                              ({'approval_proposal': None, 'verdict': 'clear', 'coverage': 'preserved',
+                                'decision_checks': [dict(request='self', status='within_scope', evidence='self')]},
+                               False)):
+            with self.subTest(change=change), patch.object(lifecycle, 'finalize') as finalize:
+                storage.save(self.root / 'state.json', {})
+                record = self.run_once(task, result=dict(result, **change))
+                self.assertEqual(record['status'], 'blocked')
+                request = approvals.request('work', record)
+                self.assertEqual(bool(request), valid)
+                if valid:
+                    self.assertEqual((request['job'], request['issue'], request['pr']), ('work', 9, 10))
+                    self.assertEqual(request['proposal'], proposal)
+                self.assertNotIn('review_decision', record)
+                self.assertNotIn('decisions', record)
+                finalize.assert_not_called()
 
     def test_reviewer_merge_and_cleanup_are_timed(self):
         pr = {'merged': False, 'head': {'sha': 'a' * 40}, 'base': {'sha': 'b' * 40}}

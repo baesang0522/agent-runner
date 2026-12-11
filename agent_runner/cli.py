@@ -8,11 +8,11 @@ import subprocess
 import sys
 
 from agent_runner import paths
-from agent_runner.execution import worker
-from agent_runner.github import repository, selection
+from agent_runner.execution import approvals, worker
+from agent_runner.github import external, repository, selection
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
-from agent_runner.projects import configuration as project_config, registration
+from agent_runner.projects import configuration as project_config, context, registration
 from agent_runner.runtime import state as storage, system
 from agent_runner.service import launchd, scheduler
 
@@ -23,8 +23,11 @@ def main():
     parser.add_argument('--project')
     parser.add_argument('--queue-id', help=argparse.SUPPRESS)
     parser.add_argument('command', choices=['once', 'install', 'stop', 'check', 'status', 'retry',
-                                          'pending', 'register', 'configure-mail', 'mail-test'])
+                                          'decide', 'pending', 'register', 'configure-mail', 'mail-test'])
     parser.add_argument('key', nargs='?')
+    parser.add_argument('--request', help='status에 표시된 승인 요청 ID')
+    parser.add_argument('--decision', choices=approvals.ACTIONS)
+    parser.add_argument('--scope', help='승인 범위·복구 조건·보완할 요구사항')
     parser.add_argument('--repair-code', action='store_true', help='실패한 최초 구현 검사를 Coder 수정으로 재개')
     parser.add_argument('--environment-fix', help='환경 중단 원인의 조치와 같은 격리 환경에서 확인한 결과')
     parser.add_argument('--repo')
@@ -36,6 +39,11 @@ def main():
     parser.add_argument('--timeout-minutes', type=int, default=60)
     parser.add_argument('--timings', action='store_true', help='status에 실행별 단계 시간 표시')
     args = parser.parse_args()
+    if args.command == 'decide':
+        if not all((args.project, args.key, args.request, args.decision, args.scope)):
+            parser.error('decide에는 --project, 작업 키, --request, --decision, --scope가 필요하다.')
+    elif any(value is not None for value in (args.request, args.decision, args.scope)):
+        parser.error('결정 입력은 decide에서만 사용할 수 있다.')
     if args.environment_fix is not None and args.command != 'retry':
         parser.error('--environment-fix는 retry에서만 사용할 수 있다.')
     if args.repair_code and (args.command != 'retry' or args.environment_fix is not None):
@@ -100,10 +108,19 @@ def main():
                 with storage.locked(root):
                     print(json.dumps(list(selection.candidates(storage.load_state(root))), ensure_ascii=False, indent=2))
             elif args.command == 'status':
-                print(json.dumps(storage.load_state(root), ensure_ascii=False, indent=2))
+                state = storage.load_state(root)
+                records = {args.key: state[args.key]} if args.key else state
+                for key, record in records.items():
+                    if approvals.waiting(record) and not external.display_status(record, context.REPO):
+                        record.update(approvals.display(key, record))
+                print(json.dumps(records, ensure_ascii=False, indent=2))
+            elif args.command == 'decide':
+                worker.retry(root, args.key, decision=args.decision, scope=args.scope, request=args.request)
             elif args.command == 'retry':
                 worker.retry(root, args.key, environment_fix=args.environment_fix, repair_code=args.repair_code)
     except BlockingIOError:
+        if args.command == 'decide':
+            sys.exit('실행기가 작업 중이야. 최신 요청을 확인하고 다시 시도해 줘.')
         if args.command in ('configure-mail', 'mail-test'):
             sys.exit('공통 설정을 사용 중이라 명령을 완료하지 못했어. 잠시 뒤 다시 시도해 줘.')
         print('다른 실행기가 사용 중: 건너뜀')

@@ -7,6 +7,7 @@ import tempfile
 import time
 from urllib.parse import quote
 
+from agent_runner.execution import approvals
 from agent_runner.github import client as github, selection
 from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, system
@@ -15,7 +16,7 @@ from agent_runner.runtime import errors as failures, system
 def review_has_coverage(record):
     evidence = record.get('coverage_evidence')
     return (record.get('verdict') == 'clear' and record.get('coverage') == 'preserved'
-            and isinstance(evidence, str) and bool(evidence.strip()))
+            and isinstance(evidence, str) and bool(evidence.strip()) and approvals.checked_decisions(record))
 
 
 def remote_branch_head(path, branch):
