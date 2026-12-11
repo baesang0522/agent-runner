@@ -112,7 +112,7 @@ class TimingTests(unittest.TestCase):
             ('clear', 'preserved', '동시 실행 한도 2→4 요구에 맞춰 5번째 실행을 차단함을 검증', True, 'none'),
             ('changes_requested', 'weakened', '실패한 단언 삭제에 요구사항과 대체 검증이 없음', False, 'review'),
             ('incomplete', 'incomplete', '필수 테스트를 실행할 수 없음', False, 'review'),
-            ('clear', 'approval_required', '필수 CI 완화에 별도 사용자 승인 확인 필요', False, 'requirements'),
+            ('clear', 'approval_required', '필수 CI 완화에 별도 사용자 승인 확인 필요', False, 'review'),
             ('clear', 'preserved', '  ', False, 'review'),
             ('clear', None, None, False, 'review'),
         )
