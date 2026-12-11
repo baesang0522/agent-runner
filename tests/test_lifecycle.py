@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from agent_runner.execution import codex, worker
+from agent_runner.execution import codex, evidence, worker
 from agent_runner.github import cleanup as worktrees, client as github, lifecycle, repository, selection, verification
 from agent_runner.notifications import mail
 from agent_runner.projects import context
@@ -405,6 +405,63 @@ class LifecycleTests(unittest.TestCase):
 
     def test_ci_mode_wait_resumes_without_local_suite_or_second_review(self):
         self.check_review_resume(network=False, ci_mode=True)
+
+    def test_ci_wait_still_rejects_unverified_or_violated_conditions(self):
+        waiting = dict(criterion='CI build', status='pending_ci', evidence='Actions 실행 중')
+        for status in ('needs_evidence', 'violated'):
+            with self.subTest(status=status):
+                other = dict(criterion='UI 확인', status=status, evidence='CI 대기와 무관한 수동 검증 필요')
+                result = dict(verdict='clear', criterion_checks=[waiting, other])
+                with self.assertRaises(failures.Blocked):
+                    evidence.review_findings(None, result, allow_ci_wait=True)
+
+    def test_clear_with_only_ci_evidence_pending_waits_then_reviews_before_merge(self):
+        key = f'pr-10-{H}-{B}-7'
+        candidate = task(grant=7, review_verified=False, verification_mode='ci')
+        for initial_status, after_ci in [('pending_ci', 'met'), ('needs_evidence', 'met'),
+                                         ('pending_ci', 'pending_ci')]:
+            with self.subTest(initial_status=initial_status, after_ci=after_ci):
+                storage.save(self.root / 'state.json', {})
+                rows = [dict(criterion=name, status=initial_status, evidence='현재 head의 필수 CI 대기')
+                        for name in ('전체 테스트', '앱 빌드')]
+                first = dict(outcome='done', reason='none', verdict='clear', coverage='preserved',
+                             coverage_evidence='검증 범위 대조', report='독립 리뷰', criterion_checks=rows,
+                             merge_title='fix: 결과 보존')
+                second = dict(first, criterion_checks=[dict(row, status=after_ci, evidence='현재 SHA의 검사 조회')
+                                                       for row in rows])
+
+                def remote(path):
+                    return {'object': {'sha': B}} if '/git/ref/' in path else pr()
+
+                with (patch('time.time', return_value=1000) as clock,
+                      patch.object(system, 'on_ac_power', return_value=True), patch.object(repository, 'prerequisites'),
+                      patch.object(selection, 'candidates', side_effect=lambda state: [] if state else [(key, candidate)]),
+                      patch.object(selection, 'label_authorization', return_value=7), patch.object(github, 'api', side_effect=remote),
+                      patch.object(repository, 'prepare', return_value=self.root),
+                      patch.object(worker.runner_checks, 'committed_tree'),
+                      patch.object(codex, 'execute', side_effect=[(first, 'first'), (second, 'second')]) as reviewer,
+                      patch.object(verification, 'verify_result', return_value={}),
+                      patch.object(verification, 'ci_gate', side_effect=[verification.CIWaiting('ci'), None, None]),
+                      patch.object(verification, 'review_gate'), patch.object(system, 'run') as merge,
+                      patch.object(verification, 'merged_pr', return_value=pr(True)), patch.object(worktrees, 'cleanup')):
+                    worker.once(self.root)
+                    for _ in range(2):
+                        waiting = storage.load_state(self.root)[key]
+                        self.assertEqual((waiting['status'], waiting['stage']), ('retry_pending', 'ci'))
+                        self.assertFalse(waiting.get('review_verified') or waiting.get('review_completed'))
+                        self.assertEqual(reviewer.call_count, 1)
+                        merge.assert_not_called()
+                        clock.return_value = waiting['ci_retry_at']
+                        worker.once(self.root)
+                    saved = storage.load_state(self.root)[key]
+                    self.assertEqual(reviewer.call_count, 2)
+                    self.assertEqual(reviewer.call_args.args[2]['prior_review']['criterion_checks'], rows)
+                    if after_ci == 'met':
+                        self.assertEqual(saved['status'], 'done')
+                        merge.assert_called_once()
+                    else:
+                        self.assertEqual((saved['status'], saved['reason']), ('blocked', 'review'))
+                        merge.assert_not_called()
 
     def check_review_resume(self, network, ci_mode=False):
         original = pr()
