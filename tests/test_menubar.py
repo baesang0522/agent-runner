@@ -378,6 +378,53 @@ class MenuBarTests(unittest.TestCase):
         self.assertEqual((diagnosis['result'], diagnosis['logs']['수행 로그']), ('진단 중', diagnosis_log))
         self.assertNotIn(record['report'], diagnosis['detail'])
 
+    def test_history_preserves_each_diagnosis_when_ci_replaces_a_queued_repair(self):
+        review_log, first_log, next_log = [self.log_folder('key', str(n)) for n in (1, 2, 3)]
+        review = dict(role='reviewer', number=10, review_started_at='01', started_at='01',
+                      status='running', worker_pid=os.getpid(), verdict='clear', stage='ci',
+                      review_completed=True, review_verified=True, report='리뷰 R', report_dir=review_log)
+        worker.archive(self.state, 'key', dict(review, failure='첫 CI 실패'))
+        first = dict(ci_review='key', diagnosis='진단 D2', failure='첫 CI 실패', report_dir=first_log)
+        resumed = dict(review, started_at='03', report_dir=first_log, diagnosis=first, ci_retry_at=10)
+
+        def rows(current, selected='key'):
+            storage.save(self.state / 'state.json', {'key': current})
+            return [row for row in self.history(selected) if row['phase'] != '재작업 · 수정 회차 미확인']
+
+        # Without the archived repair, the proof only establishes that diagnosis finished.
+        self.assertEqual(rows(resumed)[-1]['result'], '완료')
+        worker.archive(self.state, 'fix', dict(role='coder', number=9, pr=10, rework=True, review_key='key',
+                                               repair_evidence=first, status='retry_pending', reason='ci_changed'))
+        requested = '검증 실패 · 수정 요청'
+        for status, result in [('retry_pending', '리뷰 통과 · CI 대기'), ('running', '리뷰 통과')]:
+            with self.subTest(status=status):
+                original, completed = rows(dict(resumed, status=status))
+                self.assertEqual((original['result'], original['logs']['수행 로그']), (result, review_log))
+                self.assertEqual((completed['result'], completed['summary'], completed['logs']['수행 로그']),
+                                 (requested, '진단 D2', first_log))
+
+        worker.archive(self.state, 'key', dict(resumed, failure='두 번째 CI 실패'))
+        current = dict(resumed, report_dir=next_log)
+        _, _, pending = rows(current)
+        self.assertEqual((pending['result'], pending['logs']['수행 로그']), ('진단 중', next_log))
+        self.assertIn('두 번째 CI 실패', pending['detail'])
+        self.assertNotIn('진단 D2', pending['detail'])
+        interrupted = rows(dict(current, status='blocked', reason='operation', error='진단 오류'))[-1]
+        self.assertEqual(interrupted['result'], '실행 오류')
+        self.assertIn('진단 오류', interrupted['detail'])
+
+        second = dict(first, diagnosis='진단 D3', failure='두 번째 CI 실패', report_dir=next_log)
+        finished = dict(current, status='done', review_verified=False, repair_requested=True, diagnosis=second)
+        original, completed, latest = rows(finished, selected='fix')
+        self.assertEqual([r['phase'] for r in (original, completed, latest)], ['1차 리뷰', '검증 실패 진단', '검증 실패 진단'])
+        self.assertEqual([(r['summary'], r['logs']['수행 로그'], r['result']) for r in (original, completed, latest)],
+                         [('리뷰 R', review_log, '리뷰 통과'), ('진단 D2', first_log, requested),
+                          ('진단 D3', next_log, requested)])
+        self.assertIn('첫 CI 실패', completed['detail'])
+        self.assertNotIn('두 번째 CI 실패', completed['detail'])
+        self.assertIn('두 번째 CI 실패', latest['detail'])
+        self.assertNotIn('첫 CI 실패', latest['detail'])
+
     def test_history_restarted_review_only_shows_its_own_report_and_log(self):
         old_log = self.log_folder('key', '1')
         new_log = self.log_folder('key', '2')

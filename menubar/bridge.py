@@ -251,14 +251,17 @@ def diagnosis_records(record, failed):
     repair = record.get('repair_requested') or record.get('repair_from')
     if proof and (proof.get('report_dir') == folder or repair):
         diagnosis_folder = proof.get('report_dir')
-    elif (failed and folder and failed.get('report_dir') != folder
+    elif (not record.get('failure') and failed and folder and failed.get('report_dir') != folder
           and failed.get('report') == record.get('report')):
         proof = {}  # The new log is available before the diagnosis result.
         diagnosis_folder = folder
     else:
         return record, None
 
-    diagnostic = dict(role='diagnosis', status=record.get('status'), stage=record.get('stage'),
+    status = record.get('status')
+    if proof and status in ('running', 'retry_pending'):
+        status = 'done'  # The saved diagnosis is complete even if its parent has resumed.
+    diagnostic = dict(role='diagnosis', status=status, stage=record.get('stage'),
                       failure=proof.get('failure') or failed.get('failure'), report=proof.get('diagnosis'),
                       report_dir=diagnosis_folder, error=record.get('error'), reason=record.get('reason'),
                       repair_requested=repair)
@@ -322,10 +325,14 @@ def job_history(path, identifier):
     events = {}
     archived_reviews = {}
     failed_runs = {}
+    requested_repairs = set()
     for key, record, target in targets:
         if (logical_target(key, target) != selected_target or record.get('role') not in ('coder', 'reviewer')
                 or str(record.get('repo', repo)).lower() != repo):
             continue
+        proof = record.get('repair_evidence')
+        if record.get('rework') and isinstance(proof, dict) and proof.get('ci_review') and proof.get('report_dir'):
+            requested_repairs.add((proof['ci_review'], proof['report_dir']))
         current = record is state.get(key)
         at = task_time(record) or record.get('review_started_at') or ''
         requested = record.get('retry_requested_at') or ''
@@ -349,9 +356,12 @@ def job_history(path, identifier):
             if metric.get('stages'):
                 record['stage'] = metric['stages'][-1]['name']
         failed_attempt = (key, at)
-        if record.get('failure'):
-            failed_runs[failed_attempt] = record
+        failure_evidence = record.get('failure')
         record, diagnostic = diagnosis_records(record, failed_runs.get(failed_attempt, {}))
+        if failure_evidence:
+            # A later CI failure can still point to the previous diagnosis. Keep the
+            # recovered parent directory alongside the evidence for the new failure.
+            failed_runs[failed_attempt] = dict(record, failure=failure_evidence)
         run = record.get('report_dir')
         if not at and not run:
             run = json.dumps(record, sort_keys=True)
@@ -366,6 +376,9 @@ def job_history(path, identifier):
     entries = []
     for identity, record in sorted(events.items(), key=lambda item: item[0][1]):
         key, at = identity[:2]
+        if record['role'] == 'diagnosis' and (key, record['report_dir']) in requested_repairs:
+            # revisit_ci archives the repair, then clears repair_requested on the review.
+            record = dict(record, repair_requested=True, status='done', stage='ci', error=None, reason=None)
         phase = history_phase(key, record, rounds)
         entries.append(history_entry(root, key, record, phase, identity, at))
     return dict(entries=entries, warning=warning)
