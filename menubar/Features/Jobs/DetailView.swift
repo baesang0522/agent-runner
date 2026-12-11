@@ -4,6 +4,12 @@ import SwiftUI
 struct DetailView: View {
     @ObservedObject var store: Store
     let original: Job
+    private final class RetrySubmission: ObservableObject {
+        @Published var sending = false
+        @Published var acceptedRequests: [String: String] = [:]
+        @Published var error: String?
+    }
+    @StateObject private var submission = RetrySubmission()
     var body: some View {
         let current = original.currentDetail(in: store.jobs)
         let job = current ?? original
@@ -27,6 +33,15 @@ struct DetailView: View {
                     Text("당시 실행 결과 · \(execution == "blocked" ? "중단" : statusName(execution))").font(.headline)
                 }
                 if !job.reason.isEmpty && job.status != "retry_pending" { Text(job.reason).foregroundStyle(job.needsAttention ? Color.orange : Color.primary) }
+                if let current, let request = current.retryRequest {
+                    if request == submission.acceptedRequests[current.id] {
+                        Text("재시도 대기")
+                    } else {
+                        Button("재시도") { retry(current.id, request: request) }.disabled(submission.sending)
+                    }
+                }
+                if let notice = current?.retryNotice { Text(notice) }
+                if let error = submission.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
                 if job.timingWarning { Text("시간 기록이 불완전할 수 있어.").foregroundStyle(.primary) }
                 if job.isServiceNotice {
                     if !job.error.isEmpty { Text(job.error).textSelection(.enabled) }
@@ -56,6 +71,23 @@ struct DetailView: View {
                 }
             }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(minWidth: 640, minHeight: 480)
+    }
+
+    private func retry(_ jobID: String, request: String) {
+        guard !submission.sending, submission.acceptedRequests[jobID] != request else { return }
+        submission.sending = true
+        submission.error = nil
+        let arguments = ["retry", "--id", jobID, "--request", request]
+        Task {
+            do {
+                _ = try await Task.detached { try Backend.request(arguments) }.value
+                submission.acceptedRequests[jobID] = request
+            } catch {
+                submission.error = error.localizedDescription
+            }
+            submission.sending = false
+            store.refreshAfterRetry()
+        }
     }
 }
 

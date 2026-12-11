@@ -6,6 +6,7 @@ import SwiftUI
     @Published var refreshError: String?
     @Published var updatedAt: Date?
     @Published var loading = false
+    private var refreshPending = false
     @Published var inspection: Inspection?
     @Published var projectId = ""
     @Published var registering = false
@@ -111,11 +112,21 @@ import SwiftUI
         }
     }
 
+    func refreshAfterRetry() {
+        if loading { refreshPending = true } else { refresh() }
+    }
+
     func refresh() {
         guard !loading else { return }
         loading = true
         Task {
-            defer { loading = false }
+            defer {
+                loading = false
+                if refreshPending {
+                    refreshPending = false
+                    refresh()
+                }
+            }
             do {
                 let data = try await Task.detached { try Backend.request(["status"]) }.value
                 snapshot = try Backend.decode(Snapshot.self, from: data)

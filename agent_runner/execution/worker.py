@@ -1241,10 +1241,13 @@ def checked_decision(root, state, record, detail, request, decision, scope):
                 head=record['head'], base=record['base'])
 
 
-def retry(root, key, *, decision=None, scope='', request=None, environment_fix=None, repair_code=False):
+def retry(root, key, *, decision=None, scope='', request=None, environment_fix=None, repair_code=False,
+          validate_request=None):
     common = context.MAIL_ROOT or root
     with storage.locked(queue.folder(common), wait=True), storage.locked(root):
         state = storage.load_state(root)
+        if validate_request is not None:
+            validate_request(state)
         if key not in state or state[key]['status'] not in ('blocked', 'running'):
             raise RuntimeError('중단·실패한 작업 키를 지정해야 한다.')
         record = state[key]
