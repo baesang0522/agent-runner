@@ -7,6 +7,7 @@
       "base_branch": "trunk",
       "local_path": "/absolute/path/to/service",
       "state_dir": "/absolute/path/to/agent-runner/.local/projects/service",
+      "verification_mode": "ci",
       "required_checks": [
         {
           "name": "Unit tests",
