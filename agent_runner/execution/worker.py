@@ -321,6 +321,7 @@ def publish_rework(root, key, record):
         branch, remote = pr['head']['ref'], pr['head']['sha']
         # Keep the update fast-forward only, even if the branch is deleted or rewound before push.
         system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
+        verification.check_retained_issue(record, pr, head)
         verification.push_head(path, branch, head, f'--force-with-lease=refs/heads/{branch}:{remote}')
 
 
@@ -563,7 +564,9 @@ def execute_rework(root, key, state, path, slot):
             changes = result.get('changes')
         rework.commit(root, key, record, changes)
     rework.check_transaction(root, key, record)
-    selection.rework_pr(record, refresh_base=not record.get('network_retry_at') and not runner_checks.enabled())
+    pr = selection.rework_pr(record, refresh_base=not record.get('network_retry_at') and not runner_checks.enabled())
+    if retained := verification.retained_issue_number(record, pr):
+        record['retained_issue'] = retained
     hook = rework.push_hook_state(path)
     rows = runner_checks.planned_rows(record)
     if rows is None and not runner_checks.enabled():
@@ -762,6 +765,8 @@ def verify_review_commands(root, key, state, path, slot):
 def execute_verified(root, key, state, slot):
     record = state[key]
     if record.get('rework'):
+        if retained := state.get(record.get('source_key'), {}).get('retained_issue'):
+            record['retained_issue'] = retained
         feedback = rework_feedback(state, record)
         if record.get('review_key') and not feedback:
             raise failures.Blocked('review', '재작업을 요청한 리뷰가 더 이상 유효하지 않다.')
@@ -794,7 +799,7 @@ def execute_verified(root, key, state, slot):
                 storage.save_task(root, key, record)
     elif (record.get('transaction') or not checkpoint or checkpoint['base'] != record['base']
           or record.get('targets') != required
-          or (record.get('runner_checks') and not runner_checks.same_result(record, checkpoint['head'], record['base']))
+          or (runner_checks.enabled() and not runner_checks.same_result(record, checkpoint['head'], record['base']))
           or (not published and (checkpoint.get('setup_commands', []) != context.PROJECT.get('setup_commands', [])
                                  or checkpoint.get('push_hook') != rework.push_hook_state(path)))
           or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):

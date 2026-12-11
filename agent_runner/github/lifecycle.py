@@ -68,7 +68,11 @@ def finalize(root, key, state):
                 raise failures.Blocked('policy')
             latest = github.api(f'repos/{context.REPO}/pulls/{task['number']}')
             selection.check_review_revision(task, latest, live=True)
+            retained = verification.check_retained_issue(task, latest, task['head'])
             title = task.get('merge_title', '')
+            if retained and (context.MERGE_METHOD != 'squash' or re.search(
+                    r'(?i)\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b[\s:]+(?:[\w./-]*#\d+|https?://\S+/issues/\d+)', title)):
+                raise failures.Blocked('policy', 'Issue를 열어 두는 자동 병합에는 자동 종료 문구가 없는 squash 제목이 필요합니다.')
             if context.MERGE_METHOD != 'rebase' and not re.fullmatch(r'(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^\r\n)]+\))?!?: [^\r\n]+', title):
                 raise failures.Blocked('policy')
             if not system.on_ac_power():

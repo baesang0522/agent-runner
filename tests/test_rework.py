@@ -1016,7 +1016,7 @@ class ReworkTests(unittest.TestCase):
             broken = failure == 'test' and len(calls) == 1
             (path / 'shared.txt').write_text('broken\n' if broken else 'resolved\n')
             result, folder = self.edit_result('shared.txt')
-            result['verification_plan'] = [dict(row, command=command) for row in self.passed(task, '')
+            result['verification_plan'] = [dict(row, command_id='command-1') for row in self.passed(task, '')
                                            if not row['id'].startswith('command-')]
             return result, folder
 
@@ -1211,13 +1211,13 @@ class ReworkTests(unittest.TestCase):
     def test_plan_cannot_supply_commands_or_reuse_changed_settings(self):
         context.PROJECT['test_commands'] = ['make test']
         targets = {'project': 'required', 'command-1': 'make test'}
-        row = dict(id='project', command='unexpected', result='coverage')
+        row = dict(id='project', command_id='unknown', result='coverage')
         tx = dict(commit='a' * 40, verification_commands=checks.commands(), plan_targets=targets,
                   verification_plan=[row])
         record = dict(transaction=tx, targets=targets)
         self.assertIsNone(checks.planned_rows(record))
-        row['command'] = 'make test'
-        self.assertTrue(checks.planned_rows(record))
+        row.update(command_id='command-1', command='untrusted model command')
+        self.assertEqual(checks.planned_rows(record)[0]['command'], 'make test')
         context.PROJECT['setup_commands'] = ['new setup']
         self.assertIsNone(checks.planned_rows(record))
 
@@ -2989,24 +2989,122 @@ Path("too-late").touch()
         result = dict(rows[0], command=f'{configured}\npytest tests/test_old.py')
         self.assertEqual(evidence.problems(required, [result, rows[1]], head), [])
         for change, message in (
-                (dict(command='pytest tests/unrelated.py'), '이전 회귀 명령 불일치'),
                 (dict(reproduction=''), '누락 reproduction'),
                 (dict(head=stale), '검증 SHA 불일치'),
                 (dict(status='failed'), '미해결')):
             with self.subTest(change=change):
                 self.assertTrue(any(message in error for error in evidence.problems(
                     required, [dict(rows[0], **change), rows[1]], head)))
-        self.assertEqual(evidence.problems(required, [rows[0], dict(rows[1], command='pytest')], head),
-                         ['command-1 필수 명령 불일치'])
+        self.assertEqual(evidence.problems(required, [rows[0], dict(rows[1], command='pytest')], head), [])
         self.assertEqual(evidence.problems(required, [rows[0], dict(rows[1], status='failed')], head),
                          ['command-1 미해결 exit 0'])
         old = dict(rows[0], command=required[prior]['command'], reproduction='')
         self.assertEqual(evidence.problems(required, [old, rows[1]], head, published=True), [])
-        self.assertEqual(evidence.problems(required, [dict(rows[0], reproduction=''), rows[1]], head, published=True),
-                         [f'{prior} 누락 reproduction'])
+        self.assertEqual(evidence.problems(required, [dict(rows[0], reproduction=''), rows[1]], head, published=True), [])
 
-    def test_unrelated_passing_command_cannot_replace_previous_regression(self):
-        self.assert_handoff_stopped(lambda rows: rows[1].update(command='pytest unrelated.py'), '이전 회귀 명령 불일치')
+    def test_registered_rows_require_runner_result_for_head_base_and_settings(self):
+        context.PROJECT['test_commands'] = ['make test']
+        head, base, other = 'a' * 40, 'b' * 40, 'c' * 40
+        required = evidence.targets({'pr': 10}, self.state)
+        task = dict(targets=required, checks=self.passed(dict(targets=required), head), base=base)
+        with self.assertRaisesRegex(failures.Blocked, '러너 필수 검증'):
+            evidence.verify(task, required, head)
+        task['runner_checks'] = dict(head=head, base=base, commands=checks.commands())
+        evidence.verify(task, required, head)
+        for changes in ({'base': other}, {'head': other}, {'commands': {'setup': [], 'tests': ['other']}}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(failures.Blocked, '러너 필수 검증'):
+                evidence.verify(dict(task, runner_checks=dict(task['runner_checks'], **changes)), required, head)
+
+    def github_issue_reference(self, *, issue_state='OPEN', closing=(), head=None, body=None):
+        view = dict(number=10, state='OPEN', body=self.pr['body'] if body is None else body,
+                    headRefOid=head or self.pr['head']['sha'], baseRefOid=self.pr['base']['sha'],
+                    closingIssuesReferences=dict(nodes=list(closing), pageInfo=dict(hasNextPage=False)))
+        return json.dumps(dict(data=dict(repository=dict(pullRequest=view, issue=dict(number=9, state=issue_state)))))
+
+    def run_minewiki_github_regression(self, issue_state):
+        self.make_repo()
+        self.pr['body'] = 'Refs #9'
+        old_command = ('gh pr view 10 --json body,closingIssuesReferences,headRefOid,state\n'
+                       ' gh issue view 9 --json state')
+        new_command = ('gh pr view 10 -R example/project --json body,closingIssuesReferences,headRefOid,state --jq .\n'
+                       'gh issue view 9 -R example/project --json state')
+        self.state['older'] = dict(role='coder', number=9, grant=1, pr=10, rework=True, status='done',
+                                   head='d' * 40, rework_attempt=1, targets={'finding-8': finding('keep Issue open')},
+                                   checks=[dict(id='finding-8', command=old_command, result='Issue OPEN')])
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        original = self.pr['head']['sha']
+        seen = []
+
+        def execute(root, key, task, path, state, slot=None):
+            self.assertEqual(task['rework_phase'], 'verify')
+            result, folder = self.verified(path, task)
+            previous = next(row for row in result['checks'] if row['id'] == 'prior-older-finding-8')
+            previous.update(command=new_command, result='Refs #9, Issue OPEN')
+            return result, folder
+
+        with self.local_transport():
+            local_run = system.run
+            def run(*args, **kwargs):
+                if args[:3] == ('gh', 'api', 'graphql'):
+                    self.assertIn('pr=10', args)
+                    self.assertIn('issue=9', args)
+                    seen.append(self.pr['head']['sha'])
+                    return self.github_issue_reference(issue_state=issue_state)
+                return local_run(*args, **kwargs)
+            with patch.object(system, 'run', side_effect=run):
+                self.run_worker(execute)
+        record = self.state[key]
+        return record, original, seen
+
+    def test_minewiki_prior_github_check_uses_fields_with_changed_command_options(self):
+        record, original, seen = self.run_minewiki_github_regression('OPEN')
+        self.assertEqual(record['status'], 'done', record)
+        self.assertEqual(self.pushes, 1)
+        self.assertEqual(seen, [original, record['head']])
+        self.assertEqual(record['github_check'], dict(issue=9, pr=10, head=record['head'], base=record['base'],
+                                                     remote_head=record['head'], issue_state='OPEN', closes_issue=False))
+
+    def test_minewiki_prior_github_check_blocks_push_when_report_disagrees_with_github(self):
+        record, original, seen = self.run_minewiki_github_regression('CLOSED')
+        self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
+        self.assertEqual(seen, [original])
+        self.assertFalse(getattr(self, 'pushes', 0))
+
+    def test_retained_issue_rejects_closed_issue_auto_close_and_stale_pr(self):
+        self.pr['body'] = 'Refs #9'
+        closing = dict(number=9, repository=dict(nameWithOwner=context.REPO))
+        for overrides, reason in (({'issue_state': 'CLOSED'}, 'tests'), ({'closing': [closing]}, 'tests'),
+                                  ({'body': 'Closes #9'}, 'tests'), ({'head': 'c' * 40}, 'sha')):
+            with self.subTest(overrides=overrides), patch.object(system, 'run',
+                    return_value=self.github_issue_reference(**overrides)), self.assertRaises(failures.Blocked) as caught:
+                task = dict(role='coder', number=9, pr=10, rework=True, base=self.pr['base']['sha'])
+                verification.check_retained_issue(task, self.pr, 'e' * 40)
+            self.assertEqual(caught.exception.code, reason)
+            self.assertNotIn('github_check', task)
+
+    def test_retained_issue_retries_only_lagging_previous_head_after_push(self):
+        self.pr['body'] = 'Refs #9'
+        old, third = 'b' * 40, 'c' * 40
+        head, base = self.pr['head']['sha'], self.pr['base']['sha']
+        task = dict(role='coder', number=9, pr=10, rework=True, base=base, head=old, push_head=head)
+        with (patch.object(system, 'run', side_effect=[self.github_issue_reference(head=old),
+                                                      self.github_issue_reference()]) as run,
+              patch.object(verification.time, 'sleep') as sleep,
+              patch.object(verification, 'remote_branch_head', return_value=head) as remote,
+              patch.object(selection, 'current_base', return_value=base)):
+            self.assertTrue(verification.check_retained_issue(task, self.pr, head, path=self.path))
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(all(call.args[:3] == ('gh', 'api', 'graphql') for call in run.call_args_list))
+        sleep.assert_called_once_with(1)
+        remote.assert_called_once_with(self.path, self.pr['head']['ref'])
+        self.assertEqual(task['github_check']['head'], head)
+        with (patch.object(system, 'run', return_value=self.github_issue_reference(head=third)) as run,
+              patch.object(verification.time, 'sleep') as sleep, self.assertRaises(failures.Blocked) as blocked):
+            verification.check_retained_issue(task, self.pr, head, path=self.path)
+        self.assertEqual(blocked.exception.code, 'sha')
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
 
     def test_failed_tests_resume_clean_local_commit_and_require_new_checks(self):
         self.make_repo()
@@ -3478,8 +3576,6 @@ Path("too-late").touch()
         required = evidence.targets(dict(pr=10), self.state)
         self.assertEqual(set(required), {'project', 'command-1', 'legacy-old-1', 'legacy-old-2'})
         rows = self.passed(dict(targets=required), 'head')
-        self.assertEqual(evidence.problems(required, rows, 'head'), ['command-1 필수 명령 불일치'])
-        rows[1]['command'] = 'make test'
         self.assertEqual(evidence.problems(required, rows, 'head'), [])
 
     def test_findings_are_fixed_then_reviewed_at_new_sha_before_merge(self):

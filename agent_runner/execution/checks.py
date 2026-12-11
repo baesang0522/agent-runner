@@ -9,6 +9,7 @@ import time
 import uuid
 
 from agent_runner.execution import codex, evidence
+from agent_runner.execution.evidence import commands, same_result
 from agent_runner.github import repository, rework, selection, verification
 from agent_runner.projects import context, settings
 from agent_runner.runtime import errors as failures, state as storage, system
@@ -16,10 +17,6 @@ from agent_runner.runtime import errors as failures, state as storage, system
 
 class RegisteredFailure(failures.Blocked):
     pass
-
-
-def commands():
-    return dict(setup=context.PROJECT.get('setup_commands', []), tests=context.PROJECT.get('test_commands', []))
 
 
 def planned_rows(record):
@@ -30,14 +27,17 @@ def planned_rows(record):
     if (not tests or tx.get('verification_commands') != configured or tx.get('plan_targets') != record['targets']
             or not isinstance(plan, list) or any(not cmd.strip() for cmd in tests + configured['setup'])):
         return None
+    registered = command_rows(tx['commit'])
+    by_id = {row['id']: row for row in registered}
     rows = []
     for item in plan:
         if (not isinstance(item, dict) or not isinstance(item.get('id'), str)
-                or item.get('command') not in tests or not isinstance(item.get('result'), str)
+                or not isinstance(item.get('command_id'), str) or item['command_id'] not in by_id
+                or not isinstance(item.get('result'), str)
                 or not item['result'].strip()):
             return None
-        rows.append(dict(item, head=tx['commit'], status='passed'))
-    rows.extend(command_rows(tx['commit']))
+        rows.append(dict(item, command=by_id[item['command_id']]['command'], head=tx['commit'], status='passed'))
+    rows.extend(registered)
     return None if evidence.problems(record['targets'], rows, tx['commit']) else rows
 
 
@@ -274,11 +274,6 @@ def committed_tree(root, record, path, head):
         raise failures.Blocked('tests', '필수 검증 전에 커밋되지 않은 변경을 확인해 주세요.')
 
 
-def same_result(record, head, base):
-    result = record.get('runner_checks', {})
-    return (result.get('head'), result.get('base'), result.get('commands')) == (head, base, commands())
-
-
 def registered(root, key, state, path, slot, head, base, *, push_ref=None, push_remote=None):
     record = state[key]
     committed_tree(root, record, path, head)
@@ -328,8 +323,9 @@ def verify(root, key, state, path, slot, rows):
                                 check_tree=lambda: repository.check_rework_tree(root, record, head),
                                 before_push=before_push)
     logs = {step['argv'][-1]: step['log'] for step in results if step['kind'] == 'test'}
+    by_id = {row['id']: logs[row['command']] for row in command_rows(head)}
     for row in rows:
-        row['result'] += f" / 최종 검사 exit 0 ({logs[row['command']]})"
+        row['result'] += f" / 최종 검사 exit 0 ({by_id[row.get('command_id', row['id'])]})"
     record['runner_checks'] = dict(head=head, base=record['base'], commands=commands(), report_dir=str(folder))
     record['report_dir'] = str(folder)
     record['report'] = tx.get('edit_report', record.get('report', '')) + f'\n최종 검사 및 push dry-run 통과 {head} ({folder})'

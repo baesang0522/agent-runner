@@ -335,6 +335,15 @@ def targets(task, state):
     return required
 
 
+def commands():
+    return dict(setup=context.PROJECT.get('setup_commands', []), tests=context.PROJECT.get('test_commands', []))
+
+
+def same_result(record, head, base):
+    result = record.get('runner_checks', {})
+    return (result.get('head'), result.get('base'), result.get('commands')) == (head, base, commands())
+
+
 def problems(required, checks, head, *, published=False):
     if not isinstance(checks, list):
         return ['검증 결과 목록 누락']
@@ -343,22 +352,18 @@ def problems(required, checks, head, *, published=False):
                                    for field in ANALYSIS_FIELDS)
     errors = []
     seen = set()
-    registered = [command for name, command in required.items() if name.startswith('command-')]
     for check in checks:
         name = check.get('id') if isinstance(check, dict) else None
         if not isinstance(name, str) or name not in required or name in seen:
             errors.append(f'알 수 없거나 중복된 항목 {name}')
             continue
         seen.add(name)
-        command = check.get('command')
-        target = required[name]
-        changed_command = isinstance(target, dict) and 'command' in target and command != target['command']
-        fields = ['command', 'result']
+        fields = ['result']
         if name.startswith('finding-'):
             fields.extend(['reproduction', 'fix'])
             if not legacy:
                 fields.extend(ANALYSIS_FIELDS)
-        elif name.startswith('prior-') and (not published or changed_command):
+        elif name.startswith('prior-') and not published:
             fields.append('reproduction')
         missing = [f for f in fields if not isinstance(check.get(f), str) or not check[f].strip()]
         if missing:
@@ -367,14 +372,6 @@ def problems(required, checks, head, *, published=False):
             errors.append(f'{name} 검증 SHA 불일치')
         if check.get('status') != 'passed':
             errors.append(f"{name} 미해결 {check.get('result', '')}")
-        if changed_command:
-            # Registered commands have their own required result rows for this SHA.
-            covered_by_suite = name.startswith('prior-') and isinstance(command, str) and any(
-                f'\n{registered_command}\n' in f'\n{command}\n' for registered_command in registered)
-            if not covered_by_suite:
-                errors.append(f'{name} 이전 회귀 명령 불일치')
-        if name.startswith('command-') and check.get('command') != required[name]:
-            errors.append(f'{name} 필수 명령 불일치')
     errors.extend(f'{name} 결과 누락' for name in required if name not in seen)
     return errors
 
@@ -383,6 +380,8 @@ def verify(task, required, head, *, published=False):
     errors = problems(required, task.get('checks'), head, published=published)
     if task.get('targets') != required:
         errors.append('검증 대상 변경')
+    if not published and commands()['tests'] and not same_result(task, head, task.get('base')):
+        errors.append('현재 head·base SHA의 러너 필수 검증 결과가 필요합니다.')
     if errors:
         raise failures.Blocked('tests', '\n'.join(errors))
 
@@ -392,4 +391,7 @@ def handoff(source, state, head):
         return {}
     required = targets(source, state)
     verify(source, required, head, published=True)
-    return {'rework_evidence': {'targets': required, 'checks': source['checks']}}
+    result = {'rework_evidence': {'targets': required, 'checks': source['checks']}}
+    if source.get('retained_issue'):
+        result['retained_issue'] = source['retained_issue']
+    return result
