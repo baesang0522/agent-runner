@@ -11,6 +11,8 @@ import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
+from tests.initial_publication_fixture import initial_publication
+
 from agent_runner.execution import codex, worker
 from agent_runner.github import client as github, lifecycle, repository, selection, verification
 from agent_runner.projects import configuration, context, settings
@@ -321,6 +323,8 @@ class QueueTests(unittest.TestCase):
         stack.enter_context(patch.object(repository, 'prerequisites'))
         stack.enter_context(patch.object(mail, 'flush_mail'))
         stack.enter_context(patch.object(mail, 'notice'))
+        initial_coder = initial_publication()(worker.verify_initial_coder)
+        stack.enter_context(patch.object(worker, 'verify_initial_coder', initial_coder))
         stack.enter_context(patch.object(repository, 'prepare', return_value=self.root / 'worktree'))
         stack.enter_context(patch.object(verification, 'verify_result', return_value={'pr': 10, 'head': 'head'}))
         return stack

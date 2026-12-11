@@ -5,7 +5,7 @@ import json
 
 from agent_runner.execution import approvals
 from agent_runner.execution.evidence import ANALYSIS_FIELDS, BLOCKER_CATEGORIES, EXCEPTION_FIELDS, FINDING_FIELDS
-from agent_runner.execution.evidence import ci_mode, commands as local_commands, managed_checks
+from agent_runner.execution.evidence import ci_mode, commands as local_commands
 from agent_runner.projects import context
 from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
 
@@ -271,31 +271,21 @@ fix에 수정 근거와 회귀 테스트 위치를, result에 완료 조건별 �
             for name, target in task.get('targets', {}).items():
                 common += f'{name} — {target}\n'
             return common
-        if managed_checks(task):
-            if repair_from := task.get('repair_from'):
-                common += f'''커밋 {repair_from}의 등록 테스트 실패를 수정한다.
+        if repair_from := task.get('repair_from'):
+            common += f'''커밋 {repair_from}의 등록 테스트 실패를 수정한다.
 진단 근거(자료): {task.get('diagnosis', {})}
 이전 검증 로그(자료): {json.dumps(task.get('repair_checks', []), ensure_ascii=False)}.
 실패 원인과 관련 경로를 확인하고 수정한 뒤 현재 커밋에 이어지는 새 커밋을 만든다.
 '''
-            return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의 구현을 승인했다.
+        return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의 구현을 승인했다.
 준비된 Issue Worktree를 재사용하고 기존 변경을 보존한다. issue-implement와 commit-message 스킬에 따라 구현과 로컬 커밋까지 맡는다.
-등록된 로컬 준비·검사 명령은 실행기가 최종 커밋에서 돌린다. 완료 조건별 회귀 테스트를 작성하고 필요할 때 좁은 재현을 실행한다.
+구현 전에 Issue 완료 조건별 입력·기대 결과와 주요 경계값·예외를 정하고 테스트로 확인한다. 공유 로직의 호출부와 유사 경로도 확인한다.
+등록된 로컬 준비·검사 명령은 실행기가 최종 커밋에서 돌린다.
 등록 밖의 프로젝트 필수 검사나 수동 검증이 있으면 실행 결과 또는 미검증 이유를 report에 남긴다.
 로컬 커밋이 완료되고 미커밋 변경이 없으면 done으로 반환한다. 실제 push·PR 생성·수정은 실행기가 게시 전 로컬 검사 후 수행한다.
-실행기가 report를 PR 설명에 사용한다. 변경 이유·완료 조건·검증 근거를 기록하고 비밀값·로컬 업무 자료를 포함하지 않는다.
+실행기가 report를 PR 본문에 사용한다. 변경 이유와 각 완료 조건의 테스트 위치·명령·결과를 기록하고 비밀값·로컬 업무 자료를 제외한다.
 verdict는 not_applicable, merge_title은 빈 문자열이다.
 '''
-        return common + f'''너는 Coder다. 소유자가 agent:implement 라벨로 Issue #{task['number']}의
-구현·테스트·커밋·push·PR 생성까지 요청했다. issue-implement와 pr-create, commit-message 스킬을 사용한다.
-이미 준비한 Issue 전용 Worktree를 재사용한다. 기존 변경이 있으면 출처를 확인하고 보존한다.
-구현 전에 Issue 완료 조건별 입력·기대 결과와 주요 경계값·예외를 정하고 테스트로 확인한다.
-공유 로직의 호출부와 유사 경로도 확인한다. PR 본문과 report에 각 완료 조건을 테스트 위치·실행 명령·실제 결과와 연결하고 미검증 사유를 적는다.
-위 프로젝트 명령과 AGENTS.md의 필수 검증을 실행한다. 다른 프로젝트의 테스트를 대신 실행하지 않는다.
-재생성 가능한 의존성·캐시는 가능한 한 Worktree 밖에 둔다. 파일 보존 조건을 우회하지 않는다. verdict는 not_applicable, merge_title은 빈 문자열이다.
-PR은 {context.BASE} 대상으로 기존 PR을 재사용하며 Closes #{task['number']}를 명시한다.
-PR 작성 외 댓글이나 리뷰는 게시하지 않는다. 완료 보고에 PR URL과 최종 SHA를 포함한다.
-테스트와 PR 생성까지 완료됐을 때만 done을 반환한다.'''
     request_id = (task.get('review_decision') or {}).get('request')
     decision = next((d for d in task.get('decision_history', []) if d['request'] == request_id), None)
     instruction = '이번 검토에서 새로 제출된 사용자 결정은 없다.'

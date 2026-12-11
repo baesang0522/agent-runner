@@ -1104,6 +1104,43 @@ class ReworkTests(unittest.TestCase):
                 self.state['new'].update(change)
                 self.assertEqual(storage.retired_coders(self.state), set())
 
+    def test_only_new_grant_after_completed_discard_reaches_review_and_ci_gates(self):
+        key, stopped = self.candidate()[0]
+        stopped.update(status='discarded', cancel_requested_at='2026-11-30T00:00:00Z')
+        self.state[key] = stopped
+        self.review_grant = stopped['grant']
+        self.assertEqual(self.candidate(), [])
+        self.review_grant += 1
+        stopped['status'] = 'discard_incomplete'
+        self.assertEqual(self.candidate(), [])
+        stopped['status'] = 'discarded'
+        (key, review), = self.candidate()
+        self.state[key] = review
+        review.update(verdict='clear', coverage='preserved', coverage_evidence='tested', worktree=str(self.path))
+        with (self.mocked_github(), patch.object(verification, 'verify_result'),
+              patch.object(verification, 'ci_gate', side_effect=failures.Blocked('ci')) as ci):
+            with self.assertRaises(failures.Blocked) as error:
+                lifecycle.finalize(self.root, key, self.state)
+            self.assertEqual(error.exception.code, 'review')
+            ci.assert_not_called()
+            review['review_verified'] = True
+            with self.assertRaises(failures.Blocked) as error:
+                lifecycle.finalize(self.root, key, self.state)
+            self.assertEqual(error.exception.code, 'ci')
+            ci.assert_called_once_with(review)
+        review['merge_title'] = 'fix: 새 승인 검토'
+        with (self.mocked_github(), patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate') as ci,
+              patch.object(verification, 'review_gate') as gate, patch.object(system, 'run') as merge,
+              patch.object(verification, 'merged_pr', return_value={'merge_commit_sha': 'merged'}),
+              patch.object(lifecycle.worktrees, 'cleanup') as clean):
+            lifecycle.finalize(self.root, key, self.state)
+        ci.assert_called_once_with(review)
+        gate.assert_called_once_with(review)
+        self.assertIn('--match-head-commit', merge.call_args.args)
+        clean.assert_called_once()
+        self.assertEqual((review['status'], stopped['status']), ('done', 'discarded'))
+
     def test_only_new_review_can_pass_reopened_pr_merge_guard(self):
         self.reopened()
         key, review = self.candidate()[0]
@@ -2681,6 +2718,30 @@ Path("too-late").touch()
         self.assertEqual(self.state[key]['status'], 'done', self.state[key])
         self.assertEqual(self.pushes, 1)
         self.assertFalse((self.root / 'notifications.json').exists())
+
+    def check_rework_push_lock(self, change):
+        key = self.start_third_rework()
+        active_state = storage.active_state
+
+        def acquire(root, task_key):
+            latest = active_state(root, task_key)
+            if latest.get(key, {}).get('push_head'):
+                if change == 'permission':
+                    self.grant = None
+                else:
+                    self.live_base = 'f' * 40
+            return latest
+
+        with self.local_transport(), patch.object(storage, 'active_state', side_effect=acquire):
+            self.run_worker(self.merge_and_test, self.queue_id)
+        self.assertEqual(getattr(self, 'pushes', 0), 0)
+        self.assertNotEqual(self.pr['head']['sha'], self.state[key]['push_head'])
+
+    def test_rework_push_rechecks_grant_under_lock(self):
+        self.check_rework_push_lock('permission')
+
+    def test_rework_push_rechecks_base_under_lock(self):
+        self.check_rework_push_lock('base_changed')
 
     def test_rework_rejects_remote_rewind_between_validation_and_push(self):
         key = self.start_third_rework()

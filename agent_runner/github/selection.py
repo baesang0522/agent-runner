@@ -240,12 +240,12 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         grant = label_authorization(n, context.LABELS['reviewer'], timing=timing)
         managed_key = next((k for k, r in state.items() if r.get('status') == 'done'
                             and r.get('role') == 'coder' and r.get('pr') == n
-                            and not r.get('superseded_by') and not cancelled_request(r, state)), None)
+                            and not r.get('superseded_by') and not cancelled_request(r, history)), None)
         managed = state.get(managed_key)
         review_request = dict(timing, role='reviewer', number=n, issue=issue_number, grant=grant)
-        if not managed and cancelled_request(review_request, state):
+        if not managed and cancelled_request(review_request, history):
             continue
-        reworks = [r for r in state.values() if r.get('rework') and r.get('pr') == n and not cancelled_request(r, state)]
+        reworks = [r for r in state.values() if r.get('rework') and r.get('pr') == n and not cancelled_request(r, history)]
         unfinished = [r for r in reworks if r.get('status') != 'done']
         legacy = unfinished[0] if len(unfinished) == 1 and old_limit(unfinished[0]) else None
         if unfinished and not legacy:
@@ -331,7 +331,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                     if reason == 'verify_history':
                         task['previous_head'] = managed.get('previous_head', head)
                     task['targets'] = evidence.targets(task, history)
-                    if not cancelled_request(task, state):
+                    if not cancelled_request(task, history):
                         yield key, task
                 continue
             if review_base != base:
@@ -355,7 +355,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
                 task = dict(timing, base_recoveries=recoveries, role='reviewer', number=n, grant=grant, head=head, base=base, **policy)
-                if not cancelled_request(task, state) and new_review_allowed(task, state):
+                if not cancelled_request(task, history) and new_review_allowed(task, state):
                     try:
                         task.update(reviewer_handoff(task, managed, history))
                     except failures.Blocked:

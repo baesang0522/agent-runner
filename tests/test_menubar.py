@@ -675,10 +675,12 @@ class MenuBarTests(unittest.TestCase):
         timings.start_timing(self.state, 'key', record)
         record.update(status='done', finished_at=storage.stamp())
         timings.save_timing(self.state, record)
-        record['cancel_requested_at'] = storage.stamp()
+        record.update(cancel_requested_at=storage.stamp(), worker_pid=1234567, codex_pid=2345678,
+                      worktree=str(self.state / 'worktrees' / 'issue-9'))
         for saved, pid, expected, label in [
             ('discarding', os.getpid(), 'discarding', '취소 중'),
             ('discarding', None, 'discard_incomplete', '정리 미완료'),
+            ('discarding', 3456789, 'discard_incomplete', '정리 미완료'),
             ('discard_incomplete', None, 'discard_incomplete', '정리 미완료'),
             ('discarded', None, 'discarded', '취소 완료'),
         ]:
@@ -690,6 +692,9 @@ class MenuBarTests(unittest.TestCase):
                 run_id = None if expected == 'discarded' else record['timing']['run_id']
                 self.assertEqual(job['discard_run_id'], run_id)
                 self.assertIn('PR #10', job['discard_notice'])
+                if saved == 'discarding' and expected == 'discard_incomplete':
+                    for detail in ('1234567', '2345678', record['worktree'], '미확인', '다시 시도'):
+                        self.assertIn(detail, job['error'])
                 entry, = self.history('key')
                 self.assertEqual(entry['result'], label)
 

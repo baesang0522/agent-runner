@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from tests.initial_publication_fixture import initial_publication
+
 from agent_runner.execution import codex, prompts, worker
 from agent_runner.github import client as github, repository, selection, verification
 from agent_runner.projects import context
@@ -187,9 +189,10 @@ class LocalAgentTests(unittest.TestCase):
               patch.object(selection, 'candidates', side_effect=lambda state: [] if key in state else [(key, task)]),
               patch.object(selection, 'validate'),
               patch.object(repository, 'prepare', return_value=self.root),
-              patch.object(verification, 'verify_result', side_effect=[offline, {'pr': 1}]) as verify,
+              initial_publication() as verify,
               patch.object(codex, 'execute', return_value=({'outcome': 'done', 'report': 'done'}, 'logs')) as agent,
               patch.object(worker.mail, 'notice') as notice):
+            verify.side_effect = [offline, {'pr': 1, 'head': 'a' * 40, 'base': 'b' * 40}]
             worker.once(self.root)
             state = storage.load_state(self.root)
             record = state[key]
@@ -228,7 +231,7 @@ class LocalAgentTests(unittest.TestCase):
         data = path / 'preserve.txt'
         data.write_text('keep')
         for failure in (RuntimeError('power disconnected'), SystemExit('service stopped')):
-            with patch.object(system, 'on_ac_power', return_value=True), \
+            with initial_publication(), patch.object(system, 'on_ac_power', return_value=True), \
                     patch.object(repository, 'prerequisites'), \
                     patch.object(selection, 'candidates', return_value=iter([
                         ('issue-9-1', {'role': 'coder', 'number': 9, 'grant': 1})])), \
@@ -245,8 +248,10 @@ class LocalAgentTests(unittest.TestCase):
                     ('issue-9-1', {'role': 'coder', 'number': 9, 'grant': 1})])), \
                 patch.object(repository, 'prepare', return_value=self.root), \
                 patch.object(codex, 'execute', return_value=({'outcome': 'done', 'report': 'done'}, 'logs')), \
-                patch.object(verification, 'verify_result', side_effect=RuntimeError('PR missing')):
+                initial_publication() as publish:
+            publish.side_effect = RuntimeError('PR missing')
             worker.once(self.root)
+        publish.assert_called_once()
         self.assertEqual(storage.load_state(self.root)['issue-9-1']['status'], 'blocked')
 
     def test_changed_sha_cannot_be_reported_as_current_review(self):

@@ -56,7 +56,8 @@ class DiscardTests(unittest.TestCase):
         self.git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
         self.path = self.tree(1)
         self.task = dict(role='coder', number=1, grant=11, worktree=str(self.path), status='running',
-                         worker_pid=123, worker_pid_started_at=456, cooperative_cancel=True, timing={'run_id': 'first'})
+                         worker_pid=123, worker_pid_started_at=456, cooperative_cancel=True,
+                         initial_requires_checks=False, timing={'run_id': 'first'})
         self.save()
 
     def git(self, *args):
@@ -151,6 +152,56 @@ class DiscardTests(unittest.TestCase):
             (self.path / 'keep').touch()
             self.assertIn('정리 미완료', self.cancel())
             self.assertTrue((self.path / 'keep').exists())
+
+    def test_moved_review_tree_stays_retryable_until_returned_and_removed(self):
+        head = self.git('rev-parse', 'HEAD').strip()
+        path = self.path.parent / f'pr-10-review-{head[:7]}-1'
+        moved = self.root / 'moved-review'
+        self.git('worktree', 'add', '-q', '--detach', str(path), head)
+        (path / 'untracked').touch()
+        self.task.update(role='reviewer', number=10, head=head, worktree=str(path))
+        self.save()
+
+        def move_during_wait(task):
+            self.assertTrue(storage.load_state(self.root)['job-1']['cancel_requested_at'])
+            self.git('worktree', 'move', str(path), str(moved))
+            return True
+
+        with patch.object(discard, 'processes_stopped', side_effect=move_during_wait):
+            result = self.cancel()
+        self.assertTrue((moved / 'untracked').is_file())
+        self.assertIn(str(moved), cleanup.registered_worktrees(self.repo))
+        self.assertEqual(storage.load_state(self.root)['job-1']['status'], 'discard_incomplete')
+        self.assertIn(str(moved), result)
+        with patch.object(discard, 'processes_stopped', return_value=True):
+            path.mkdir()
+            (path / 'keep').touch()
+            self.assertIn(str(moved), self.cancel())
+            self.assertTrue((path / 'keep').exists())
+            path.rename(self.root / 'replacement')
+            self.git('worktree', 'move', str(moved), str(path))
+            self.assertIn('취소 완료', self.cancel())
+            self.assertFalse(path.exists())
+            self.assertIn('취소 완료', self.cancel())
+
+    def test_missing_registration_without_removal_confirmation_stays_incomplete(self):
+        saved = self.root / 'unregistered'
+        def lose_registration(task):
+            self.path.rename(saved)
+            self.git('worktree', 'prune')
+            return True
+
+        with patch.object(discard, 'processes_stopped', side_effect=lose_registration):
+            self.assertIn('제거를 입증할 수 없어', self.cancel())
+        self.assertTrue((saved / 'untracked').is_file())
+        self.assertEqual(storage.load_state(self.root)['job-1']['status'], 'discard_incomplete')
+
+    def test_live_legacy_coder_with_delegated_publication_cannot_confirm_discard(self):
+        del self.task['initial_requires_checks']
+        self.save()
+        with patch.object(system, 'recorded_pid_alive', return_value=True), self.assertRaisesRegex(ValueError, '게시'):
+            self.cancel()
+        self.assertNotIn('cancel_requested_at', storage.load_state(self.root)['job-1'])
 
     def test_removal_failure_and_interrupted_cleanup_can_retry_without_reviving_worker(self):
         with patch.object(discard, 'processes_stopped', return_value=True):

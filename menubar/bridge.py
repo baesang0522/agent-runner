@@ -512,7 +512,7 @@ def snapshot(path):
                     'started_at': task_time(record),
                     'elapsed_seconds': elapsed(metric or record, live, now),
                     'reason': failures.REASONS.get(record.get('reason'), record.get('reason', '')),
-                    'error': ('정리 프로세스가 중단됐어. 남은 정리를 다시 시도해 줘.'
+                    'error': (discard.incomplete_notice(record, '정리 프로세스가 중단돼 종료·정리 결과가 미확인이야.')
                               if status == 'discard_incomplete' and record['status'] == 'discarding'
                               else record.get('error', '')), 'report': record.get('report', ''),
                     'report_dir': report_dir,

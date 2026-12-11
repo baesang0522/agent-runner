@@ -318,19 +318,23 @@ def publish_rework(root, key, record):
         raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
     record.update(push_head=head, push_retries=retries)
     storage.save_task(root, key, record)
-    # Saving the push intent can wait for another worker's project lock.
-    repository.check_rework_tree(root, record, head)
-    check_push_target(path)
-    pr = selection.rework_pr(record)
-    if checked_push_ref(path, pr, head) != head:
-        if record['checkpoint'].get('push_hook') != rework.push_hook_state(path):
-            raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
-        branch, remote = pr['head']['ref'], pr['head']['sha']
-        # Keep the update fast-forward only, even if the branch is deleted or rewound before push.
-        system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
-        verification.check_retained_issue(record, pr, head)
-        with storage.locked(root, wait=True):
-            latest = storage.active_state(root, key)
+    with storage.locked(root, wait=True):
+        latest = storage.active_state(root, key)
+        repository.check_rework_tree(root, record, head)
+        check_push_target(path)
+        pr = selection.rework_pr(record)
+        if checked_push_ref(path, pr, head) != head:
+            checkpoint = latest[key].get('checkpoint', {})
+            if ((checkpoint.get('head'), checkpoint.get('base')) != (head, record['base'])
+                    or checkpoint.get('setup_commands', []) != context.PROJECT.get('setup_commands', [])
+                    or checkpoint.get('push_hook') != rework.push_hook_state(path)):
+                raise failures.Blocked('tests', '게시 직전 검증 커밋·준비 명령·pre-push 훅이 변경됐다.')
+            if rework_feedback(latest, record).get('review_key') != record.get('review_key'):
+                raise failures.Blocked('review', '검증 중 최신 리뷰가 변경됐다.')
+            evidence.verify(latest[key], evidence.targets(record, latest), head)
+            branch, remote = pr['head']['ref'], pr['head']['sha']
+            system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
+            verification.check_retained_issue(record, pr, head)
             verification.push_head(path, branch, head, f'--force-with-lease=refs/heads/{branch}:{remote}')
             record['published_head'] = head
             latest[key] = record
@@ -706,10 +710,18 @@ def integrate_initial(root, key, state, path, slot, base):
     return head
 
 
+def initial_check_policy(record):
+    if evidence.managed_checks(record):
+        record['initial_requires_checks'] = True
+    # An older saved candidate used the registered-checks workflow.
+    existing = 'initial_base' in record or record.get('local_candidate') is not None
+    return record.setdefault('initial_requires_checks', existing)
+
+
 def verify_initial_coder(root, key, state, path, slot):
     record = state[key]
     head = record.get('local_candidate')
-    if not evidence.managed_checks(record):
+    if initial_check_policy(record) and not evidence.managed_checks(record):
         raise failures.Blocked('requirements', '이 구현의 등록된 필수 검증 명령을 복구해 주세요.')
     branch = f'codex/issue-{record["number"]}-local-agent'
     fetched = system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=path)
@@ -814,9 +826,13 @@ def execute_verified(root, key, state, slot):
             record['worktree'] = str(path)
             latest[key] = record
             storage.save(root / 'state.json', latest)
-    if record['role'] == 'coder' and not record.get('rework') and (
-            evidence.managed_checks(record) or record.get('local_candidate')):
-        verify_initial_coder(root, key, state, path, slot)
+    if record['role'] == 'coder' and not record.get('rework'):
+        if record.get('model_completed'):
+            # A legacy coder could already have published before a network retry.
+            with timings.timed_stage(root, record, 'verify'):
+                record.update(verification.verify_result(record, path))
+        else:
+            verify_initial_coder(root, key, state, path, slot)
         return
     if record['role'] == 'reviewer':
         verify_review_commands(root, key, state, path, slot)
@@ -1061,6 +1077,8 @@ def once(root, queue_id=None):
             state[key] = dict(task, status='running', cooperative_cancel=True, started_at=storage.stamp(),
                               **system.process_record(os.getpid(), 'worker_pid'))
             record = state[key]
+            if record['role'] == 'coder' and not record.get('rework'):
+                initial_check_policy(record)
             if record.get('rework') and not task.get('network_retry_at'):
                 record['coder_started'] = False
             if task['role'] == 'reviewer' and task.get('status') == 'retry_pending':
