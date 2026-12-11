@@ -31,6 +31,8 @@ class MenuBarTests(unittest.TestCase):
                         'state_dir': str(self.state), 'required_checks': [{'name': 'Tests', 'app_id': 15368}],
                         'auto_merge': True}
         self.data = {'mail_root': str(self.common), 'projects': {'demo': self.project}}
+        self.proposal = dict(change='TSV 검사 제외', requirement_difference='현재 CSV와 TSV 모두 필수',
+                             decision_reason='지원 형식 축소 여부를 결정해야 함')
         storage.save(self.config, self.data)
         project_config.select(self.data, 'demo')
 
@@ -42,7 +44,7 @@ class MenuBarTests(unittest.TestCase):
         request = '2026-12-09T01:00:00+00:00'
         record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
                       coverage='approval_required', finished_at=request, head='head', base='base',
-                      coverage_evidence='검사 변경 범위', verdict='incomplete')
+                      coverage_evidence='검사 변경 범위', verdict='incomplete', approval_proposal=self.proposal)
         old_merge_retry = dict(role='reviewer', number=7, status='blocked', reason='review',
                                head='head', base='base', verdict='clear', review_verified=True,
                                review_started_at='2026-12-08', started_at='2026-12-10')
@@ -68,7 +70,8 @@ class MenuBarTests(unittest.TestCase):
 
     def test_stale_or_empty_decision_cannot_resume_review(self):
         record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
-                      coverage='approval_required', finished_at='latest', head='head', base='base')
+                      coverage='approval_required', finished_at='latest', head='head', base='base',
+                      verdict='incomplete', approval_proposal=self.proposal)
         storage.save(self.state / 'state.json', {'review': record})
         with self.assertRaises(ValueError):
             worker.retry(self.state, 'review', decision='approve', scope='조건', request='old')
@@ -78,6 +81,35 @@ class MenuBarTests(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             worker.retry(self.state, 'review', decision='approve', scope='조건', request='latest')
         self.assertEqual(storage.load_state(self.state)['review'], record)
+
+    def test_partial_saved_proposal_cannot_authorize_a_decision(self):
+        for value in ('  ', None):
+            with self.subTest(decision_reason=value):
+                record = dict(role='reviewer', number=7, status='blocked', reason='requirements', verdict='incomplete',
+                              coverage='approval_required', finished_at='latest', head='head', base='base',
+                              approval_proposal=dict(self.proposal, decision_reason=value))
+                storage.save(self.state / 'state.json', {'review': record})
+                self.assertIsNone(self.snapshot()['tasks'][0]['approval_request'])
+                with self.assertRaises(ValueError):
+                    worker.retry(self.state, 'review', decision='approve', scope='TSV 제외', request='latest')
+
+    def test_legacy_approval_only_allows_retry_and_preserves_original(self):
+        record = dict(role='reviewer', number=7, status='blocked', reason='requirements', verdict='incomplete',
+                      coverage='approval_required', finished_at='old', head='head', base='base',
+                      findings=['수량 누락'], report='수량 검사가 빠짐', coverage_evidence='기존 수량 단언이 삭제됨')
+        storage.save(self.state / 'state.json', {'review': record})
+        job, = self.snapshot()['tasks']
+        self.assertIsNone(job['approval_request'])
+        for action in ('approve', 'reject'):
+            with self.assertRaises(ValueError):
+                worker.retry(self.state, 'review', decision=action, scope='수량 검사', request='old')
+        self.assertEqual(storage.load_state(self.state)['review'], record)
+        worker.retry(self.state, 'review')
+        history, = (self.state / 'history').glob('*.json')
+        self.assertEqual(json.loads(history.read_text()), record)
+        task = storage.load_state(self.state)['review']
+        self.assertEqual(task['status'], 'retry_pending')
+        self.assertNotIn('review_decision', task)
 
     def repository(self, remote='git@github.com:example/new.git'):
         folder = self.root / 'source'

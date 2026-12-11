@@ -383,8 +383,6 @@ def agent_result(root, key, state, path, slot, **phase):
         record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
         record['prior_review_checks'] = result.get('prior_review_checks', [])
         try:
-            if details := evidence.approval_details(result):
-                record['approval_details'] = details
             if result['outcome'] != 'done':
                 result = dict(result, verdict='incomplete')
                 record['verdict'] = 'incomplete'
@@ -395,6 +393,8 @@ def agent_result(root, key, state, path, slot, **phase):
             if not prior or prior.get('initial_pending'):
                 criteria.extend(row['criterion'] for row in record['criterion_checks'] if row['criterion'] not in criteria)
             record['criteria'] = criteria
+            if proposal := evidence.review_approval(result):
+                record['approval_proposal'] = proposal
         except failures.Blocked:
             record.update(verdict='incomplete', coverage='incomplete')
             raise
@@ -1074,7 +1074,7 @@ def once(root, queue_id=None):
                         record.pop('ci_only_incomplete', None)
                         record['review_started_at'] = record['started_at']
                         for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence',
-                                      'approval_details'):
+                                      'approval_proposal', 'approval_details'):
                             record.pop(field, None)
                     for field in ('findings', 'criteria', 'criterion_checks', 'review_scope_complete'):
                         record.pop(field, None)
@@ -1083,11 +1083,12 @@ def once(root, queue_id=None):
                 if task['role'] == 'reviewer':
                     if record['coverage'] == 'approval_required':
                         # A network retry may resume a model result saved before proposals were required.
-                        details = record.pop('approval_details', None)
-                        if not details:
+                        proposal = record.get('approval_proposal')
+                        if not evidence.valid_approval_proposal(proposal):
                             archive(root, key, record)
                             record.update(verdict='incomplete', coverage='incomplete')
                             raise failures.Blocked('review', '저장된 판정에 승인 대상 근거가 없다. 다시 검토해야 한다.')
+                        details = '\n'.join(f'{label}: {proposal[key]}' for key, label in evidence.APPROVAL_FIELDS.items())
                         record['coverage_evidence'] += f'\n\n별도 승인 사항\n{details}'
                         raise failures.Blocked('requirements')
                     if record['coverage'] == 'incomplete':
@@ -1191,9 +1192,14 @@ def once(root, queue_id=None):
                         queued['task'] = dict(record)
 
 
+def approval_hold(record):
+    return (record.get('role') == 'reviewer' and record.get('status') == 'blocked'
+            and record.get('coverage') == 'approval_required' and record.get('reason') == 'requirements')
+
+
 def approval_request(record):
-    if (record.get('role') == 'reviewer' and record.get('status') == 'blocked'
-            and record.get('coverage') == 'approval_required' and record.get('reason') == 'requirements'):
+    if (approval_hold(record) and record.get('verdict') == 'incomplete'
+            and evidence.valid_approval_proposal(record.get('approval_proposal'))):
         return record.get('finished_at')
 
 
@@ -1294,7 +1300,7 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
             updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1, coder_started=False)
         timings.interrupt_timing(root, record)
         archive(root, key, record)
-        if approval_request(record):
+        if approval_hold(record):
             record.pop('review_decision', None)
             record.pop('review_verified', None)
             record.pop('review_completed', None)

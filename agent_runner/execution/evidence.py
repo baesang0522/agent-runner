@@ -13,7 +13,12 @@ APPROVAL_FIELDS = {'change': '결정할 변경', 'requirement_difference': '기�
                    'decision_reason': '사용자 결정이 필요한 이유'}
 
 
-def approval_details(result):
+def valid_approval_proposal(proposal):
+    return isinstance(proposal, dict) and all(
+        isinstance(proposal.get(key), str) and proposal[key].strip() for key in APPROVAL_FIELDS)
+
+
+def review_approval(result):
     proposal = result.get('approval_proposal')
     if result.get('coverage') != 'approval_required':
         if proposal is not None:
@@ -21,11 +26,10 @@ def approval_details(result):
         return None
     evidence = result.get('coverage_evidence')
     if (result['outcome'] != 'done' or result.get('verdict') != 'incomplete' or result.get('reason') != 'review'
-            or not isinstance(evidence, str) or not evidence.strip() or not isinstance(proposal, dict)
-            or not all(isinstance(proposal.get(k), str) and proposal[k].strip() for k in APPROVAL_FIELDS)):
+            or not isinstance(evidence, str) or not evidence.strip() or not valid_approval_proposal(proposal)):
         raise failures.Blocked('review', '승인 판정과 근거를 다시 검토해야 한다. 결정할 변경, 기존 요구사항과의 차이, '
                               '사용자 결정이 필요한 이유를 확인해 줘.')
-    return '\n'.join(f'{label}: {proposal[key]}' for key, label in APPROVAL_FIELDS.items())
+    return proposal
 
 
 def findings(review):

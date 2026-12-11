@@ -70,6 +70,8 @@ class ReworkTests(unittest.TestCase):
         self.behind = 1
         self.grant = 1
         self.review_grant = None
+        self.proposal = dict(change='필수 검사에서 내보내기 검사를 제외', requirement_difference='현재는 모든 형식을 검사',
+                             decision_reason='요청된 예외를 허용할 범위는 사용자가 정해야 함')
 
     def api(self, endpoint):
         if '/git/ref/heads/' in endpoint:
@@ -206,8 +208,7 @@ class ReworkTests(unittest.TestCase):
 
     def test_approval_requires_a_specific_consistent_decision(self):
         self.behind = 0
-        proposal = dict(change='필수 검사에서 내보내기 검사를 제외', requirement_difference='현재는 모든 형식을 검사',
-                        decision_reason='요청된 예외를 허용할 범위는 사용자가 정해야 함')
+        proposal = self.proposal
         result = dict(outcome='done', reason='review', verdict='incomplete', coverage='approval_required',
                       approval_proposal=proposal, coverage_evidence='필수 검사 목록과 변경된 선택 조건을 비교함',
                       findings=[], report='검사 범위 검토')
@@ -215,7 +216,7 @@ class ReworkTests(unittest.TestCase):
         for changes, valid in [
                 ({}, True), ({'findings': [defect]}, True),
                 ({'approval_proposal': None, 'findings': [defect]}, False),
-                ({'approval_proposal': dict(proposal, change=' ')}, False),
+                ({'approval_proposal': dict(proposal, change=' '), 'findings': [defect]}, False),
                 ({'approval_proposal': dict(proposal, requirement_difference='')}, False),
                 ({'approval_proposal': dict(proposal, decision_reason=' ')}, False),
                 ({'verdict': 'clear'}, False), ({'outcome': 'blocked', 'reason': 'requirements'}, False),
@@ -233,11 +234,12 @@ class ReworkTests(unittest.TestCase):
                 self.assertFalse(any(r.get('rework') for r in self.state.values()))
                 self.assertEqual(self.candidate(), [])
                 merge.assert_not_called()
+                if changes.get('findings'):
+                    self.assertEqual(review['findings']['finding-1']['problem'], defect['problem'])
                 if valid:
+                    self.assertEqual(review['approval_proposal'], proposal)
                     for detail in proposal.values():
                         self.assertIn(detail, review['coverage_evidence'])
-                    if changes.get('findings'):
-                        self.assertEqual(review['findings']['finding-1']['problem'], defect['problem'])
                 else:
                     self.assertIn('승인', review['error'])
 
@@ -248,12 +250,46 @@ class ReworkTests(unittest.TestCase):
             self.assertEqual(set(proposal['type']), {'object', 'null'})
             self.assertEqual(set(proposal['required']), {'change', 'requirement_difference', 'decision_reason'})
 
+    def test_invalid_approval_preserves_finding_and_criterion_on_retry(self):
+        self.behind = 0
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        item = finding('수량 누락')
+        row = dict(criterion='수량 보존', status='violated', evidence='입력 2개 중 1개만 남음')
+        result = dict(outcome='done', reason='review', verdict='incomplete', coverage='approval_required',
+                      coverage_evidence='입출력 수량 비교', approval_proposal=None, report='수량 누락',
+                      findings=[item], criterion_checks=[row])
+        with patch.object(repository, 'prepare', return_value=self.path), \
+                patch.object(verification, 'verify_result', return_value={}), patch.object(lifecycle, 'finalize') as merge:
+            self.run_worker(lambda *a, **kw: (result, 'logs'))
+            review = self.state[key]
+            self.assertIsNone(worker.approval_request(review))
+            self.assertEqual((review['status'], review['reason'], review['coverage'], review['verdict']),
+                             ('blocked', 'review', 'incomplete', 'incomplete'))
+            self.assertEqual(review['findings']['finding-1'], dict(item, status='unresolved'))
+            self.assertEqual(review['criteria'], [row['criterion']])
+            self.assertEqual(self.candidate(), [])
+            clear = dict(result, coverage='preserved', verdict='clear', findings=[])
+            for criteria, error in [([], '완료 조건'), ([dict(row, status='met', evidence='다시 대조함')], '이전 지적')]:
+                with self.mocked_github():
+                    worker.retry(self.root, key)
+                self.run_worker(lambda *a, **kw: (dict(clear, criterion_checks=criteria), 'logs'))
+                review = self.state[key]
+                prior = review['prior_review']
+                self.assertEqual(prior['findings']['finding-1'], dict(item, status='unresolved'))
+                self.assertEqual(prior['criterion_checks'], [row])
+                self.assertEqual((review['status'], review['reason']), ('blocked', 'review'))
+                self.assertIn(error, review['error'])
+                self.assertEqual(self.candidate(), [])
+            self.assertFalse(any(task.get('rework') for task in self.state.values()))
+            merge.assert_not_called()
+
     def test_legacy_approval_retry_archives_original_and_rechecks_without_a_decision(self):
         self.make_repo()
         self.behind = 0
         key = self.add_feedback(source_key='coder', grant=None, reason='requirements', verdict='incomplete',
                                 coverage='approval_required', review_completed=False, report='필수 단언이 누락됨',
-                                finished_at='old')
+                                finished_at='old', review_decision=dict(action='approve', scope='이전 요청 범위'))
         storage.save(self.root / 'state.json', self.state)
         with self.mocked_github():
             worker.retry(self.root, key)
@@ -465,6 +501,7 @@ class ReworkTests(unittest.TestCase):
         old = self.add_feedback(started_at='2026-01-01')
         self.review_grant = 2
         latest = self.add_feedback(grant=2, started_at='2026-01-02', finished_at='request',
+                                   approval_proposal=self.proposal,
                                    reason='requirements', verdict='incomplete', coverage='approval_required')
         self.review_grant = None
         self.assertEqual(self.candidate(), [])
@@ -513,6 +550,7 @@ class ReworkTests(unittest.TestCase):
         entry, = queue.synchronize(data)['entries']
         self.review_grant = 2
         latest = self.add_feedback(grant=2, source_key='coder', started_at='2026-01-02', finished_at='request',
+                                   approval_proposal=self.proposal,
                                    reason='requirements', verdict='incomplete', coverage='approval_required')
         storage.save(self.root / 'state.json', self.state)
         self.run_worker(lambda *args, **kwargs: self.fail('stale reservation ran'), entry['id'])
@@ -2061,6 +2099,7 @@ Path("too-late").touch()
                                  coverage_evidence='previous checks', review_started_at='2026-01-01',
                                  started_at='2026-01-03', head=self.pr['head']['sha'], base=self.pr['base']['sha'])
         key = self.add_feedback(reason='requirements', verdict='incomplete', coverage='approval_required',
+                                approval_proposal=self.proposal,
                                 source_key='coder', grant=None, started_at='2026-01-02', finished_at='request')
         storage.save(self.root / 'state.json', self.state)
         entry, = queue.synchronize(data)['entries']
@@ -2109,7 +2148,7 @@ Path("too-late").touch()
         self.check_decision_after_stale_retry('reject')
 
     def test_old_approval_dialog_cannot_replace_newer_request(self):
-        key = self.add_feedback(reason='requirements', coverage='approval_required',
+        key = self.add_feedback(reason='requirements', coverage='approval_required', approval_proposal=self.proposal,
                                 verdict='incomplete', finished_at='2026-01-01')
         self.state['latest'] = dict(self.state[key], finished_at='2026-01-02')
         storage.save(self.root / 'state.json', self.state)
