@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-from agent_runner.execution import codex, evidence, worker as execution
+from agent_runner.execution import approvals, codex, evidence, worker as execution
 from agent_runner.github import external
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration, settings
@@ -71,6 +71,7 @@ def snapshot(path):
         projects.append(item)
         try:
             state = storage.load_state(root)
+            decisions = approvals.histories(state)
             # Earlier failed attempts must not hide the latest successful attempt for the same job.
             latest = {}
             repo = project['repo'].lower()
@@ -125,7 +126,8 @@ def snapshot(path):
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
                     'requested_model': record.get('requested_model'),
                     'role': role, 'status': displayed,
-                    'approval_request': execution.approval_request(record) if displayed == 'blocked' else None,
+                    **(approvals.display(key, record) if displayed == 'blocked' else {}),
+                    'decision_history': decisions.get(pr, []),
                     'progress': None if key in reviewed else queue.progress(record, displayed),
                     'review_report': review_detail(record),
                     'coverage_evidence': record.get('review_coverage_evidence') or record.get('coverage_evidence'),
@@ -218,7 +220,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('command', choices=['status', 'inspect', 'register', 'move', 'models', 'save-models', 'decide'])
-    parser.add_argument('--decision', choices=['approve', 'reject'])
+    parser.add_argument('--decision', choices=approvals.ACTIONS)
     parser.add_argument('--scope', default='')
     parser.add_argument('--request')
     parser.add_argument('--path', type=Path)

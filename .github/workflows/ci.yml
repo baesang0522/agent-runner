@@ -25,4 +25,4 @@ jobs:
       - name: Run runner tests
         run: python -m unittest discover -s tests -v
       - name: Build menu bar app
-        run: python menubar/build.py
+        run: python menubar/build.py --output "$RUNNER_TEMP/Agent Runner.app"

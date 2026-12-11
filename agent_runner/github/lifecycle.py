@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from agent_runner.execution import checks, evidence
+from agent_runner.execution import approvals, checks, evidence
 from agent_runner.github import cleanup as worktrees, client as github, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import context
@@ -39,6 +39,8 @@ def finalize(root, key, state):
                 k not in retired and r.get('rework') and r.get('pr') == task['number'] and r.get('status') != 'done'
                 for k, r in state.items()):
             raise failures.Blocked('review')
+        if any(task.get(k, []) != v for k, v in approvals.review_context(state, task['number']).items()):
+            raise failures.Blocked('review', '독립 검토 이후 사용자 결정이 변경됐다.')
         if not task.get('review_verified') or not verification.review_has_coverage(task):
             raise failures.Blocked('review')
         if evidence.needs_review_commands(task) and not checks.same_result(task, task['head'], task['base']):

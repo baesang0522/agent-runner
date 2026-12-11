@@ -2,7 +2,7 @@
 import re
 from urllib.parse import quote
 
-from agent_runner.execution import evidence
+from agent_runner.execution import approvals, evidence
 from agent_runner.github import client as github, external
 from agent_runner.projects import context
 from agent_runner.runtime import state as storage
@@ -122,6 +122,9 @@ def reviewer_handoff(task, source, state):
             raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
 
     handoff = evidence.handoff(source, state, task['head'])
+    approval_context = approvals.review_context(state, task['number'])
+    if any(approval_context.values()) or task.get('pending_approvals') or task.get('decision_history'):
+        handoff.update(approval_context, implementation_grant=(source or {}).get('grant'))
     if not task.get('review_verified'):
         handoff.update(evidence.prior_review(state, task['number']))
     return handoff
@@ -285,6 +288,8 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                                 rework_attempt=attempt, used_rework_attempts=used,
                                 authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
                                 worktree=managed['worktree'], **policy, **feedback)
+                    if decisions := approvals.histories(history).get(n):
+                        task['decision_history'] = decisions
                     if legacy:
                         task['verification_mode'] = legacy.get('verification_mode', 'local')
                     if repair:

@@ -16,6 +16,32 @@ struct ExternalStatus: Decodable, Sendable {
         return date?.formatted(date: .abbreviated, time: .shortened) ?? checkedAt
     }
 }
+struct ApprovalProposal: Decodable, Sendable {
+    let change: String
+    let policy: String
+    let reason: String
+    let impact: String
+}
+struct ApprovalRequest: Decodable, Identifiable, Sendable {
+    let id: String
+    let job: String
+    let repo: String
+    let issue: Int?
+    let pr: Int
+    let head: String
+    let base: String
+    let proposal: ApprovalProposal
+    let options: [String: String]
+}
+struct UserDecision: Decodable, Sendable {
+    let request: String
+    let at: String
+    let action: String
+    let scope: String
+    let head: String
+    let base: String
+    let proposal: ApprovalProposal
+}
 struct Job: Decodable, Identifiable, Sendable {
     let id: String
     let project: String
@@ -26,7 +52,9 @@ struct Job: Decodable, Identifiable, Sendable {
     let external: ExternalStatus?
     let reviewReport: String?
     let coverageEvidence: String?
-    let approvalRequest: String?
+    let approvalRequest: ApprovalRequest?
+    let approvalNotice: String?
+    let decisionHistory: [UserDecision]?
     let executionStatus: String?
     let status: String
     let progress: String?

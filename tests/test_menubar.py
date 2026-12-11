@@ -9,7 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_runner.execution import prompts, worker
+from agent_runner import cli
+from agent_runner.execution import approvals, prompts, worker
 from agent_runner.github import client as github, selection
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration
@@ -38,46 +39,106 @@ class MenuBarTests(unittest.TestCase):
         with patch.object(bridge, 'service_status', return_value='ready'):
             return bridge.snapshot(self.config)
 
-    def test_review_decision_is_scoped_and_queues_fresh_review(self):
-        request = '2026-12-09T01:00:00+00:00'
+    def test_legacy_request_requires_a_new_review_and_cannot_be_approved(self):
         record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
-                      coverage='approval_required', finished_at=request, head='head', base='base',
-                      coverage_evidence='검사 변경 범위', verdict='incomplete')
+                      coverage='approval_required', finished_at='old', head='head', base='base',
+                      verdict='incomplete', report='검사 변경', coverage_evidence='이전 보고')
+        storage.save(self.state / 'state.json', {'review': record})
+        job = self.snapshot()['tasks'][0]
+        self.assertIsNone(job['approval_request'])
+        self.assertIsNone(worker.approval_request(record))  # Previously installed bridge.
+        self.assertIn('재검토', job['approval_notice'])
+        with self.assertRaises(ValueError):
+            worker.retry(self.state, 'review', decision='approve', scope='조건', request='old')
+        self.assertEqual(storage.load_state(self.state)['review'], record)
+
+    def pending(self):
+        # The local app and CLI share a simulated trusted state directory.
+        self.enterContext(patch.object(worker.repository, 'check_state_location'))
+        return dict(role='reviewer', number=7, status='blocked', reason='requirements',
+                    coverage='approval_required', finished_at='2026-12-09T01:00:00+00:00', head='head', base='base',
+                    approval_repo='example/project', approval_proposal=dict(change='A 검사를 B로 교체',
+                    policy='기존 A 검사가 필수', reason='정책 변경 요청', impact='검사 범위 변경',
+                    boundary='project_policy'), report='검토 보고', coverage_evidence='검사 변경 범위', verdict='incomplete')
+
+    def test_review_decision_is_scoped_and_queues_fresh_review(self):
         old_merge_retry = dict(role='reviewer', number=7, status='blocked', reason='review',
                                head='head', base='base', verdict='clear', review_verified=True,
                                review_started_at='2026-12-08', started_at='2026-12-10')
-        for action, label in [('approve', '지정 범위 승인'), ('reject', '완화 거부 및 수정 요청')]:
+        for action in approvals.ACTIONS:
             with self.subTest(action=action):
+                record = self.pending()
                 storage.save(self.state / 'state.json', {'review': record, 'old': old_merge_retry})
                 job = self.snapshot()['tasks'][0]
-                self.assertEqual(job['approval_request'], request)
+                detail = job['approval_request']
+                self.assertEqual(detail['proposal'], record['approval_proposal'])
+                self.assertEqual(detail['options'], approvals.ACTIONS)
+                with patch('sys.argv', ['runner', '--config', str(self.config), '--project', 'demo',
+                                        'status', 'review']), redirect_stdout(io.StringIO()) as output:
+                    cli.main()
+                    self.assertEqual(json.loads(output.getvalue())['review']['approval_request'], detail)
                 args = ['bridge', '--config', str(self.config), 'decide', '--id', job['id'],
-                        '--decision', action, '--scope', '이번 검사 변경만', '--request', request]
-                with patch('sys.argv', args), patch.object(selection, 'validate') as validate, \
-                        patch.object(selection, 'current_base', return_value='base'), redirect_stdout(io.StringIO()):
+                        '--decision', action, '--scope', '이번 검사 변경만', '--request', detail['id']]
+                with patch('sys.argv', args), patch.object(selection, 'validate_review') as validate, \
+                        patch.object(github, 'api'), redirect_stdout(io.StringIO()):
                     self.assertEqual(bridge.main(), 0)
                     self.assertEqual(bridge.main(), 1)
                 validate.assert_called_once()
                 task = storage.load_state(self.state)['review']
                 self.assertEqual(task['status'], 'retry_pending')
                 self.assertFalse(task.get('review_verified'))
+                choice, = self.snapshot()['tasks'][0]['decision_history']
+                self.assertEqual((choice['action'], choice['scope'], choice['request']),
+                                 (action, '이번 검사 변경만', detail['id']))
+                self.assertEqual(choice['proposal'], detail['proposal'])
+                self.assertTrue(choice['at'])
                 prompt = prompts.prompt(task, self.root)
-                self.assertIn(label, prompt)
+                self.assertIn(approvals.ACTIONS[action], prompt)
                 self.assertIn('이번 검사 변경만', prompt)
-                self.assertNotIn('이번 검사 변경만', prompts.prompt(dict(task, head='new'), self.root))
+                revised = prompts.prompt(dict(task, head='new'), self.root)
+                self.assertIn('이번 검사 변경만', revised)
+                self.assertNotIn('이번 두 SHA에 대한 사용자 결정은', revised)
 
     def test_stale_or_empty_decision_cannot_resume_review(self):
-        record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
-                      coverage='approval_required', finished_at='latest', head='head', base='base')
+        record = self.pending()
+        request = approvals.request('review', record)['id']
         storage.save(self.state / 'state.json', {'review': record})
         with self.assertRaises(ValueError):
             worker.retry(self.state, 'review', decision='approve', scope='조건', request='old')
         with self.assertRaises(ValueError):
-            worker.retry(self.state, 'review', decision='approve', scope=' ', request='latest')
-        with patch.object(selection, 'validate'), patch.object(selection, 'current_base', return_value='changed'), \
+            worker.retry(self.state, 'review', decision='approve', scope=' ', request=request)
+        with patch.object(github, 'api'), patch.object(selection, 'validate_review', side_effect=RuntimeError('changed base')), \
                 self.assertRaises(RuntimeError):
-            worker.retry(self.state, 'review', decision='approve', scope='조건', request='latest')
+            worker.retry(self.state, 'review', decision='approve', scope='조건', request=request)
+        with self.assertRaisesRegex(ValueError, '선택'):
+            worker.retry(self.state, 'review')
         self.assertEqual(storage.load_state(self.state)['review'], record)
+        for update in (dict(report='changed'), dict(approval_proposal=dict(record['approval_proposal'], impact='changed')),
+                       dict(status='running'), dict(head='new'), dict(grant=99)):
+            with self.subTest(update=update):
+                changed = dict(record, **update)
+                storage.save(self.state / 'state.json', {'review': changed})
+                with self.assertRaises(ValueError):
+                    worker.retry(self.state, 'review', decision='approve', scope='조건', request=request)
+                self.assertEqual(storage.load_state(self.state)['review'], changed)
+
+    def test_cli_decide_and_unsupported_guard(self):
+        record = self.pending()
+        record['approval_proposal']['boundary'] = 'fixed_guard'
+        storage.save(self.state / 'state.json', {'review': record})
+        job = self.snapshot()['tasks'][0]
+        request = job['approval_request']
+        self.assertNotIn('approve', request['options'])
+        self.assertIn('필수 CI', job['approval_notice'])
+        with self.assertRaisesRegex(ValueError, '필수 CI'):
+            worker.retry(self.state, 'review', decision='approve', scope='조건', request=request['id'])
+        args = ['runner', '--config', str(self.config), '--project', 'demo', 'decide', 'review', '--decision',
+                'clarify', '--scope', '검사 복구 조건', '--request', request['id']]
+        with patch('sys.argv', args), patch.object(selection, 'validate_review'), \
+                patch.object(github, 'api'), redirect_stdout(io.StringIO()):
+            cli.main()
+        choice, = self.snapshot()['tasks'][0]['decision_history']
+        self.assertEqual((choice['action'], choice['scope']), ('clarify', '검사 복구 조건'))
 
     def repository(self, remote='git@github.com:example/new.git'):
         folder = self.root / 'source'

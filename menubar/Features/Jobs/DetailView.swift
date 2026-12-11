@@ -46,9 +46,17 @@ struct DetailView: View {
                     Text("검증 근거").font(.headline)
                     Text(evidence).textSelection(.enabled)
                 }
+                if let decisions = job.decisionHistory, !decisions.isEmpty {
+                    Text("사용자 결정 이력").font(.headline)
+                    ForEach(decisions, id: \.request) { decision in
+                        Text("\(decision.at) · \(decision.action) · \(decision.proposal.change)\n\(decision.scope)\nhead \(decision.head) · base \(decision.base)")
+                            .textSelection(.enabled)
+                    }
+                }
+                if let notice = job.approvalNotice { Text(notice) }
                 if let request = job.approvalRequest {
                     ReviewDecision(store: store, jobID: job.id, request: request)
-                        .id(job.id + request)
+                        .id(job.id + request.id)
                 }
                 if !job.report.isEmpty {
                     Divider()
@@ -63,7 +71,7 @@ struct DetailView: View {
 private struct ReviewDecision: View {
     @ObservedObject var store: Store
     let jobID: String
-    let request: String
+    let request: ApprovalRequest
     private final class Draft: ObservableObject {
         @Published var scope = ""
         @Published var sending = false
@@ -74,12 +82,22 @@ private struct ReviewDecision: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("검사 완화 승인 여부").font(.headline)
-            Text("결정은 이번 검토의 코드에만 적용돼. 재검토와 필수 검사를 통과하면 자동 병합 설정에 따라 병합돼.")
-            TextField("승인할 범위 또는 복구할 조건", text: $draft.scope)
-            HStack {
-                Button("범위 승인 후 재검토") { submit("approve") }
-                Button("완화 거부 및 수정 요청") { submit("reject") }
-            }.disabled(draft.sending || draft.scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Group {
+                Text("\(request.repo) · PR #\(request.pr) · \(request.job)")
+                if let issue = request.issue { Text("Issue #\(issue)") }
+                Text("head \(request.head)\nbase \(request.base)")
+                Text("변경 내용 · \(request.proposal.change)")
+                Text("기존 정책과 차이 · \(request.proposal.policy)")
+                Text("결정이 필요한 이유 · \(request.proposal.reason)")
+                Text("예상 영향 · \(request.proposal.impact)")
+            }.textSelection(.enabled)
+            TextField("승인 범위, 복구 조건 또는 보완할 요구사항", text: $draft.scope)
+            ForEach(["approve", "reject", "clarify"], id: \.self) { action in
+                if let label = request.options[action] {
+                    Button(label) { submit(action) }
+                        .disabled(draft.sending || draft.scope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
             if !draft.message.isEmpty { Text(draft.message).textSelection(.enabled) }
         }
     }
@@ -87,7 +105,7 @@ private struct ReviewDecision: View {
     private func submit(_ decision: String) {
         draft.sending = true
         draft.message = ""
-        let arguments = ["decide", "--id", jobID, "--request", request, "--decision", decision, "--scope=" + draft.scope]
+        let arguments = ["decide", "--id", jobID, "--request", request.id, "--decision", decision, "--scope=" + draft.scope]
         Task {
             defer { draft.sending = false }
             do {

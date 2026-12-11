@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import time
 
-from agent_runner.execution import checks as runner_checks, codex, evidence
+from agent_runner.execution import approvals, checks as runner_checks, codex, evidence
 from agent_runner.github import client as github, lifecycle, publication, repository, rework, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
@@ -384,6 +384,19 @@ def agent_result(root, key, state, path, slot, **phase):
         if result['outcome'] != 'done':
             result = dict(result, verdict='incomplete')
             record['verdict'] = 'incomplete'
+        record.pop('approval_proposal', None)
+        proposal = result.get('approval_proposal')
+        if proposal is not None:
+            if (record['coverage'] != 'approval_required' or result['verdict'] != 'incomplete'
+                    or result['outcome'] != 'done' or code != 'review' or not approvals.valid_proposal(proposal)):
+                record.update(verdict='incomplete', coverage='incomplete')
+                raise failures.Blocked('review', approvals.LEGACY_NOTICE)
+            source = state.get(record.get('source_key'), {})
+            record.update(approval_proposal=proposal, approval_repo=context.REPO,
+                          issue=record.get('issue') or source.get('number'), implementation_grant=source.get('grant'))
+        record['decision_checks'] = result.get('decision_checks', [])
+        if record.get('decision_history') or record.get('pending_approvals'):
+            record['decision_revision'] = [record['head'], record['base']]
         record['prior_review_checks'] = result.get('prior_review_checks', [])
         try:
             prior = record.get('prior_review')
@@ -921,7 +934,7 @@ def once(root, queue_id=None):
                                     queued.update(key=prior, task=dict(state[prior]), status='pending', reason='')
                                 return
                             if (queued is not None or task.get('re_review') or task.get('network_retry_at')
-                                    or task.get('ci_retry_at') or task.get('repair_evidence')):
+                                    or task.get('ci_retry_at') or task.get('repair_evidence') or task.get('decision_history')):
                                 selection.validate(task, state)
                                 if task.get('closed_without_merge'):
                                     task.pop('ci_retry_at', None)
@@ -1065,6 +1078,8 @@ def once(root, queue_id=None):
                     record.pop('model_head', None)
                 if task['role'] == 'reviewer' and not record.get('model_completed'):
                     try:
+                        if record.get('review_decision') and not record.get('decisions'):
+                            record.pop('review_decision')  # Re-review a legacy result without carrying its authority.
                         task_for_review = dict(record, review_verified=False)
                         source = state.get(record.get('source_key'))
                         record.update(selection.reviewer_handoff(task_for_review, source, state))
@@ -1078,9 +1093,16 @@ def once(root, queue_id=None):
                     record['stage'] = 'review'
                 execute_verified(root, key, state, slot)
                 if task['role'] == 'reviewer':
+                    if record.get('decision_history') or record.get('pending_approvals'):
+                        latest = storage.load_state(root)
+                        pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
+                        selection.validate_review(record, latest, pr, live=True)
+                        if any(record.get(k, []) != v for k, v in approvals.review_context(latest, record['number']).items()):
+                            raise failures.Blocked('review', '검토 중 승인 요청이나 결정이 변경됐다.')
                     if record['coverage'] == 'approval_required':
                         record['verdict'] = 'incomplete'
-                        raise failures.Blocked('requirements')
+                        raise failures.Blocked('requirements', '작업 상세에서 승인 요청에 답해 줘.'
+                                              if record.get('approval_proposal') else approvals.LEGACY_NOTICE)
                     if record['coverage'] == 'incomplete':
                         record['verdict'] = 'incomplete'
                         raise failures.Blocked('review')
@@ -1102,6 +1124,9 @@ def once(root, queue_id=None):
                             record['status'] = 'done'
                             storage.save(root / 'state.json', latest)
                         return
+                    if record['verdict'] == 'clear' and not approvals.checked_decisions(record):
+                        record.update(verdict='incomplete', coverage='incomplete')
+                        raise failures.Blocked('review', '사용자 결정 범위와 현재 변경을 대조한 검증 근거가 필요해.')
                     if not verification.review_has_coverage(record):
                         if record['verdict'] == 'clear':
                             record['verdict'] = 'incomplete'
@@ -1183,9 +1208,26 @@ def once(root, queue_id=None):
 
 
 def approval_request(record):
-    if (record.get('role') == 'reviewer' and record.get('status') == 'blocked'
-            and record.get('coverage') == 'approval_required' and record.get('reason') == 'requirements'):
-        return record.get('finished_at')
+    """기존 앱 번들의 bridge는 구조화된 요청을 표시할 수 없어 조회만 지원한다."""
+    return None
+
+
+def checked_decision(root, state, record, detail, request, decision, scope):
+    if not detail or detail['id'] != request:
+        raise ValueError('승인 요청이 바뀌었어. 최신 작업 상세를 확인해 줘.')
+    if decision == 'approve' and decision not in detail['options']:
+        raise ValueError(approvals.FIXED_NOTICE)
+    if decision not in detail['options'] or not scope.strip():
+        raise ValueError('승인 범위 또는 수정 요구를 입력해 줘.')
+    repository.check_state_location(root)
+    if context.MAIL_ROOT and context.MAIL_ROOT != root:
+        repository.check_state_location(context.MAIL_ROOT)
+    pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
+    selection.validate_review(record, state, pr, live=True)
+    if detail['implementation_grant'] != state.get(record.get('source_key'), {}).get('grant'):
+        raise failures.Blocked('permission')
+    return dict(action=decision, scope=scope.strip(), request=request, at=storage.stamp(),
+                head=record['head'], base=record['base'])
 
 
 def retry(root, key, *, decision=None, scope='', request=None, environment_fix=None, repair_code=False):
@@ -1237,17 +1279,17 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
                 raise failures.Blocked('environment', f"{env_block['action']} 조치 후 --environment-fix에 "
                                        "같은 격리에서 확인한 결과를 적어 줘.")
             updates['environment_fix'] = fix
+        detail = approvals.request(key, record)
         if decision is not None:
-            if not request or approval_request(record) != request:
-                raise ValueError('승인 요청이 바뀌었어. 최신 작업 상세를 확인해 줘.')
-            if decision not in ('approve', 'reject') or not scope.strip():
-                raise ValueError('승인 범위 또는 수정 요구를 입력해 줘.')
-            selection.validate(record, state)
-            if selection.current_base() != record['base']:
-                raise failures.Blocked('sha')
-            updates['review_decision'] = dict(action=decision, scope=scope.strip(), request=request,
-                                              evidence=record.get('coverage_evidence', ''),
-                                              head=record['head'], base=record['base'], at=storage.stamp())
+            if (entry and entry['status'] in ('starting', 'running')) or any(
+                    other.get('status') == 'running' and other_key != key
+                    and (other.get('number') if other.get('role') == 'reviewer' else other.get('pr')) == record['number']
+                    for other_key, other in state.items()):
+                raise failures.Blocked('active_process', '같은 PR의 작업이 실행 중이야.')
+            choice = checked_decision(root, state, record, detail, request, decision, scope)
+            updates.update(review_decision=choice, decisions=[*record.get('decisions', []), dict(detail, **choice)])
+        elif detail:
+            raise ValueError('작업 상세에서 승인·거절·요구사항 보완 중 하나를 선택해 줘.')
         elif selection.old_limit(record):
             followup = next((t for k, t in selection.candidates(state, only_pr=record['pr']) if k == key), None)
             if not followup:
@@ -1285,7 +1327,7 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
             updates = dict(base=base, rework_attempt=record['rework_attempt'] + 1, coder_started=False)
         timings.interrupt_timing(root, record)
         archive(root, key, record)
-        if approval_request(record):
+        if approvals.waiting(record):
             record.pop('review_decision', None)
             record.pop('review_verified', None)
             record.pop('review_completed', None)
@@ -1295,6 +1337,8 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
         record.pop('ci_wait_started', None)
         record.pop('ci_retry_at', None)
         record.update(updates, retry_requested_at=storage.stamp(), status='retry_pending')
+        if decision is not None:
+            record.update(approvals.review_context(state, record['number']))
         storage.save(root / 'state.json', state)
         if entry is not None:
             entry.update(key=key, task=dict(record), status='pending', reason='',
@@ -1305,4 +1349,7 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
             data['entries'].append(entry)
             data['manual_order'] = True
             queue.save(common, data)
-        print('재시도 대기. 기존 파일·보고 보존. 병합 시도 이력은 삭제하지 않습니다.')
+        if decision is not None:
+            print('결정을 기록하고 독립 재검토를 예약했어.')
+        else:
+            print('재시도 대기. 기존 파일·보고 보존. 병합 시도 이력은 삭제하지 않습니다.')
