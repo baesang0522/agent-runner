@@ -119,6 +119,8 @@ def reconcile(queue, data, discovered=None, observations=None):
     observations = observations or {}
     entries = queue['entries']
     by_id = {entry['id']: entry for entry in entries}
+    # Re-scanning an unstarted step refreshes its handoff, not its verification policy.
+    queued_modes = {(e['repo'].lower(), e['key']): e['task'].get('verification_mode', 'local') for e in entries}
     added, retried = [], []
     for name, project in data['projects'].items():
         root = Path(project['state_dir'])
@@ -133,6 +135,9 @@ def reconcile(queue, data, discovered=None, observations=None):
         candidates = [(k, t) for k, t in discovered.get(name, []) if k not in state]
         reservations = pending_reservations(project['repo'], state)
         for key, task in records + candidates:
+            mode = queued_modes.get((project['repo'].lower(), key))
+            if key not in state and mode is not None and mode != task.get('verification_mode', 'local'):
+                task = dict(task, verification_mode=mode)
             identifier, origin = identity(project['repo'], key, task, state)
             if task.get('status') == 'retry_pending' and selection.stale_rework(task, state):
                 continue

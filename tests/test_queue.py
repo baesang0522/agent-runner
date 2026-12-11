@@ -108,6 +108,22 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result, self.sync(dict(reversed(list(found.items())))))
         self.assertEqual(len(queue.read(self.common)['entries']), 3)
 
+    def test_rediscovery_keeps_queue_mode_but_refreshes_handoff(self):
+        first = self.task()
+        second = self.task(2, verification_mode='ci')
+        self.sync({'a': [('first', first), ('second', second)]})
+        found = [('first', dict(first, verification_mode='ci', issue=17)),
+                 ('second', self.task(2)), ('new', self.task(3, verification_mode='ci'))]
+        saved = {e['key']: e['task'] for e in self.sync({'a': found})['entries']}
+        self.assertEqual(saved['first'].get('verification_mode', 'local'), 'local')
+        self.assertEqual(saved['first']['issue'], 17)
+        self.assertEqual(saved['second']['verification_mode'], 'ci')
+        self.assertEqual(saved['new']['verification_mode'], 'ci')
+        self.sync({'a': [('next-step', dict(first, verification_mode='ci'))]})
+        updated = next(e for e in queue.read(self.common)['entries'] if e['key'] == 'next-step')
+        self.assertIn('first', updated['steps'])
+        self.assertEqual(updated['task']['verification_mode'], 'ci')
+
     def test_move_persists_and_new_batch_appends_sorted(self):
         found = {'a': [(str(n), self.task(n)) for n in (1, 2, 3)]}
         entries = self.sync(found)['entries']

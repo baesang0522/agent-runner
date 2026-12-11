@@ -3746,11 +3746,13 @@ Path("too-late").touch()
         storage.save(self.root / 'state.json', self.state)
         box = {'old-delivery': dict(status='sent', message_id='old-delivery')}
         storage.save(self.root / 'notifications.json', box)
+        context.PROJECT['verification_mode'] = 'ci'
         data = dict(mail_root=str(self.root / 'common'),
                     projects={'test': dict(context.PROJECT, state_dir=str(self.root))})
         with self.mocked_github(), patch.object(repository, 'prerequisites'):
             for _ in range(2):
                 entry, = scheduler.scan(data)['entries']
+                self.assertEqual(entry['task'].get('verification_mode', 'local'), 'local')
                 self.assertEqual((entry['key'], entry['status'], entry['task']['rework_attempt']),
                                  (key, 'pending', 4))
         saved = storage.load_state(self.root)

@@ -285,6 +285,8 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                                 rework_attempt=attempt, used_rework_attempts=used,
                                 authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
                                 worktree=managed['worktree'], **policy, **feedback)
+                    if legacy:
+                        task['verification_mode'] = legacy.get('verification_mode', 'local')
                     if repair:
                         task['repair_evidence'] = repair
                     if ((managed.get('rework') or managed.get('initial_base'))
