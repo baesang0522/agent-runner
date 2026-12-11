@@ -94,10 +94,12 @@ def checked_decisions(record):
             return False
         authority = check.get('approved_request')
         if check.get('status') == 'within_scope':
-            if 'action' not in decision:
-                # A superseded, unanswered request can only be covered by a later explicit approval.
+            if decision.get('action') in (None, 'clarify'):
+                if 'approve' not in decision.get('options', {}):
+                    return False
                 approval = answered.get(authority) if isinstance(authority, str) else None
-                if not approval or approval['at'] < decision['finished_at']:
+                after = decision['at'] if 'action' in decision else decision['finished_at']
+                if not approval or approval['at'] <= after:
                     return False
             else:
                 approval = decision

@@ -136,9 +136,6 @@ GitHub Approve·병합·보호 규칙 변경·강제 push·Worktree 삭제는 Ag
 '''
     if pending := task.get('pending_approvals'):
         common += f"""아래 요청에는 사용자 결정이 없다. 라벨·시간 경과로 승인할 수 없다.
-나중에 명시적으로 승인된 다른 요청이 현재 변경을 포함하면 원 요청 id의 decision_checks에 within_scope와
-approved_request(그 승인 ID), 두 범위를 대조한 근거를 쓴다. 승인 범위 밖이면 새 요청으로 보류한다.
-완화가 사라졌다면 원 요청 id와 no_exception 근거를 쓴다.
 {json.dumps(pending, ensure_ascii=False)}
 """
     if history := task.get('decision_history'):
@@ -379,10 +376,13 @@ outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 �
 이때만 approval_proposal에 change(구체적인 대상과 변경), policy(기존 정책과 차이), reason(결정이 필요한 요구사항),
 impact(영향), boundary(프로젝트 정책은 project_policy, 실행기 필수 안전 조건·외부 설정 변경은 fixed_guard)를 쓴다.
 다른 결과는 approval_proposal=null이다. 선택지와 후속 단계는 실행기가 정한다.
-결정 이력이 있으면 decision_checks에 요청 ID(request)별로 현재 diff, 조건·테스트를 대조한 evidence와 status를 쓴다.
+결정 이력과 미응답 요청 각각에 대해 decision_checks에 요청 ID(request)와 현재 diff, 조건·테스트를 대조한 evidence와 status를 쓴다.
 within_scope는 현재 유효한 명시적 승인 범위 안일 때만, no_exception은 해당 완화 없이 요구사항을 충족할 때만 쓴다.
 보완 입력도 실제 반영됐는지 확인한다. 범위 밖이면 outside_scope로 새 결정을 요청하거나 수정을 요구한다.
-미응답 요청을 나중 승인과 대조하는 경우 외에는 approved_request=null이다. 미확인·실패는 unverified로 보류한다. 결정 이력과 미응답 요청이 모두 없으면 빈 목록이다.
+미응답 또는 보완한 project_policy 요청은 그 이후의 명시적 승인이 현재 예외를 포함할 때만 within_scope로 판정한다.
+이때 원 요청의 approved_request에 후속 승인 ID를 쓰고 보완 내용·사용자 승인 범위·현재 변경을 대조한 근거를 적는다.
+fixed_guard 예외가 남아 있으면 다른 승인으로 허용할 수 없다. 제거를 확인했을 때만 no_exception으로 판정한다.
+후속 승인을 인용하는 경우 외에는 approved_request=null이다. 미확인·실패는 unverified로 보류한다. 결정 이력과 미응답 요청이 모두 없으면 빈 목록이다.
 결함이 함께 있으면 findings에 따로 기록한다. 검증을 실행할 수 없으면 미실행 항목과 원인을 적고 incomplete로 보류한다.
 일반 구현 라벨은 별도 승인 근거가 아니다. 아래 결정은 명시한 범위에만 적용한다.
 {instruction}
