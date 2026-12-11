@@ -2,8 +2,11 @@ import Foundation
 
 @main struct JobStatusChecks {
     static func main() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
         func job(role: String, status: String, progress: String? = nil, id: String = "test",
-                 project: String = "demo", number: Int? = nil) throws -> Job {
+                 project: String = "demo", number: Int? = nil,
+                 retryRequest: String? = nil, retryNotice: String? = nil) throws -> Job {
             var fields: [String: Any] = [
                 "id": id, "project": project, "repo": "example/project", "role": role,
                 "status": status, "stage": "scan", "reason": "", "error": "", "report": "",
@@ -11,7 +14,9 @@ import Foundation
             ]
             fields["number"] = number
             fields["progress"] = progress
-            return try JSONDecoder().decode(Job.self, from: JSONSerialization.data(withJSONObject: fields))
+            fields["retry_request"] = retryRequest
+            fields["retry_notice"] = retryNotice
+            return try decoder.decode(Job.self, from: JSONSerialization.data(withJSONObject: fields))
         }
         let decisionJSON = """
         {
@@ -25,12 +30,17 @@ import Foundation
             "proposal":{"change":"B","policy":"A","reason":"policy change","impact":"checks"}}]
         }
         """
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
         let decision = try decoder.decode(Job.self, from: Data(decisionJSON.utf8))
         assert(decision.approvalRequest?.id == "token" && decision.approvalRequest?.options["approve"] == nil)
         assert(decision.approvalRequest?.options["clarify"] == "요구사항 보완" && decision.approvalNotice == "필수 CI 보호")
         assert(decision.decisionHistory?.first?.scope == "keep A")
+        assert(decision.retryRequest == nil)
+        let legacy = try job(role: "coder", status: "blocked")
+        assert(legacy.retryRequest == nil && legacy.retryNotice == nil)
+        let retry = try job(role: "coder", status: "blocked", retryRequest: "attempt-2")
+        assert(retry.retryRequest == "attempt-2")
+        let manual = try job(role: "coder", status: "blocked", retryNotice: "환경 복구 결과 입력")
+        assert(manual.retryRequest == nil && manual.retryNotice == "환경 복구 결과 입력")
         let waiting = try job(role: "service", status: "network_wait")
         assert(waiting.isServiceNotice && !waiting.needsAttention)
         assert(statusName(waiting) == "연결 대기 · 자동 재시도")
@@ -54,6 +64,11 @@ import Foundation
         assert(old.currentDetail(in: [otherProject, otherRole, latest])?.id == latest.id)
         assert(old.currentDetail(in: [old, latest])?.id == old.id)
         assert(old.currentDetail(in: [otherProject, otherRole]) == nil)
+        let replacement = try job(role: "reviewer", status: "blocked", id: "demo:retry", number: 10,
+                                  retryRequest: "initial")
+        let retryTarget = old.currentDetail(in: [otherProject, replacement])
+        assert(retryTarget?.id == "demo:retry" && retryTarget?.retryRequest == "initial")
+        assert(old.currentDetail(in: [replacement, ambiguous]) == nil)
         let queuedData = try JSONSerialization.data(withJSONObject: [
             "id": "example/project:issue-1:2", "project": "demo", "repo": "example/project",
             "number": 1, "role": "coder", "status": "pending", "stage": "coder", "position": 1, "reason": ""
