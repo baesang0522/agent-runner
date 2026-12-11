@@ -18,6 +18,15 @@ from agent_runner.runtime import queue, state as storage, system
 from menubar import bridge
 
 
+class PanelMenuTests(unittest.TestCase):
+    def test_more_menu_contains_only_guarded_quit_button(self):
+        panel = Path(__file__).resolve().parents[1] / 'menubar/Features/Panel/PanelView.swift'
+        menu = ('Menu { Button("메뉴바 앱 종료") { NSApp.terminate(nil) }'
+                '.disabled(store.registering || store.savingModels) '
+                '} label: { Image(systemName: "ellipsis.circle") }')
+        self.assertIn(menu, ' '.join(panel.read_text().split()))
+
+
 class MenuBarTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
