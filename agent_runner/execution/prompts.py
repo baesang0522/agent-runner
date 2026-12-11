@@ -3,7 +3,9 @@
 
 import json
 
-from agent_runner.execution.evidence import ANALYSIS_FIELDS, BLOCKER_CATEGORIES, EXCEPTION_FIELDS, FINDING_FIELDS
+from agent_runner.execution.evidence import (
+    ANALYSIS_FIELDS, APPROVAL_FIELDS, BLOCKER_CATEGORIES, EXCEPTION_FIELDS, FINDING_FIELDS,
+)
 from agent_runner.execution.evidence import ci_mode, commands as local_commands, managed_checks
 from agent_runner.projects import context
 from agent_runner.runtime.errors import MAX_REWORK_ATTEMPTS
@@ -71,6 +73,8 @@ REVIEW_FIELDS = {
     }},
     'coverage': {'type': 'string', 'enum': ['preserved', 'weakened', 'incomplete', 'approval_required']},
     'coverage_evidence': {'type': 'string'},
+    'approval_proposal': {'type': ['object', 'null'], 'properties': {k: {'type': 'string'} for k in APPROVAL_FIELDS},
+                          'required': list(APPROVAL_FIELDS), 'additionalProperties': False},
 }
 
 def review_schema(**fields):
@@ -346,11 +350,15 @@ coverage는 검증 보존 근거가 충분하면 preserved, 근거 없는 약화
 weakened는 changes_requested, incomplete는 incomplete로 판정한다.
 아래 단계별 차단 기준에 해당하는 필수 요구 위반, 검사 우회, 필수 회귀 검증 누락은 수정 대상이다. 기존 정책 복구를 요구하고
 outcome=done, verdict=changes_requested, coverage=preserved 또는 weakened로 코더에게 구체적인 수정 근거를 넘긴다.
-결함을 그대로 허용할지 묻기 위해 승인을 요청하지 않는다.
-요구사항에 없는 완화는 원상복구를 요구한다. 의도적인 CI·권한·병합 검사 완화는 반드시 별도 승인을 확인한다.
-아래 사용자 결정이 해당 완화를 명시적으로 승인하지 않았거나 범위가 불분명하면
-outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 보류한다.
-근거에 완화 대상, 영향, 승인과 거부 시 조치를 명시한다.
+예를 들어 재시도가 기존 승인 확인을 빠뜨리거나 대체 검증 없이 필수 단언을 삭제했다면 findings에 복구를 요청한다.
+diff에서 의도적으로 검사를 삭제했어도 요구사항이 그 완화를 요청하지 않으면 같은 수정 대상이다.
+사용자가 기존 보호의 예외를 요청했고 이를 적용하려면 별도 정책 결정이 필요한 경우에만 승인 범위를 확인한다.
+예를 들어 특정 형식을 필수 CI에서 제외해 달라는 요구가 있고 해당 예외에 대한 별도 승인이 없으면
+outcome=done, reason=review, coverage=approval_required, verdict=incomplete다. approval_proposal에 결정할 변경(change),
+기존 요구사항과의 차이(requirement_difference), 사용자 결정이 필요한 이유(decision_reason)를 적는다.
+coverage_evidence에 영향과 승인·거부 시 조치를 남긴다. 결함이 함께 있으면 findings와 승인 근거를 구분하고 결정을 기다린다.
+그 외에는 approval_proposal=null이다. 필수 검증을 실행할 수 없으면 미실행 항목과 원인을 기록하고
+coverage=incomplete, verdict=incomplete로 남긴다. 이전 판정도 현재 요구사항과 코드 근거로 다시 확인한다.
 일반 구현 라벨은 별도 승인 근거가 아니다. 아래 결정은 명시한 범위에만 적용한다.
 {instruction}
 명시적으로 거부된 완화가 남아 있으면 보류 대신 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
@@ -358,7 +366,7 @@ outcome=done, reason=review, coverage=approval_required, verdict=incomplete로 �
 gh pr checks로 CI 상태도 별도로 기록한다. CI 진행 중이나 등록 대기만으로 독립 검토를 중단하지 않는다. 최종 CI 판정과 대기는 실행기가 맡는다. CI만 독립 검토의 남은 장애일 때만 blocked의 reason=ci를 사용한다. 다른 미검증·승인 문제가 있으면 그 사유를 우선한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
 criterion_checks에는 명시 조건마다 met, violated, needs_evidence 중 하나와 이번 근거를 한 번씩 쓴다.
 Issue의 의도·완료 조건·제외 범위·유지 조건을 먼저 읽고 조건별 결과를 보고한다. 의도한 변경과 허용한 제약은 결함으로 보지 않는다.
-필수 보호나 중대한 안전과 충돌하면 근거를 남겨 판단을 요청한다. 심각도만으로 차단하지 않는다.
+필수 보호나 중대한 안전과 충돌하면 위 판정 기준에 따라 요구사항과 코드 근거를 남긴다. 심각도만으로 차단하지 않는다.
 경미한 결함(Minor), 범위 밖 요구·선택 제안(Suggestion)은 follow_up이다. 필수 조건과 검증 성공, coverage=preserved,
 독립 근거와 모든 차단 해결을 확인하면 선택 항목이 남아도 verdict=clear다. 미확인은 incomplete다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.

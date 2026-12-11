@@ -9,6 +9,23 @@ FINDING_FIELDS = ('problem', 'condition', 'impact', 'evidence', 'acceptance', 'v
 ANALYSIS_FIELDS = ('root_cause', 'related_paths')
 BLOCKER_CATEGORIES = ('acceptance', 'regression', 'data_loss', 'security', 'calculation', 'protection')
 EXCEPTION_FIELDS = ('source', 'basis', 'impact', 'must_fix')
+APPROVAL_FIELDS = {'change': '결정할 변경', 'requirement_difference': '기존 요구사항과의 차이',
+                   'decision_reason': '사용자 결정이 필요한 이유'}
+
+
+def approval_details(result):
+    proposal = result.get('approval_proposal')
+    if result.get('coverage') != 'approval_required':
+        if proposal is not None:
+            raise failures.Blocked('review', '승인 대상과 검증 범위 판정이 일치하지 않는다. 다시 검토해야 한다.')
+        return None
+    evidence = result.get('coverage_evidence')
+    if (result['outcome'] != 'done' or result.get('verdict') != 'incomplete' or result.get('reason') != 'review'
+            or not isinstance(evidence, str) or not evidence.strip() or not isinstance(proposal, dict)
+            or not all(isinstance(proposal.get(k), str) and proposal[k].strip() for k in APPROVAL_FIELDS)):
+        raise failures.Blocked('review', '승인 판정과 근거를 다시 검토해야 한다. 결정할 변경, 기존 요구사항과의 차이, '
+                              '사용자 결정이 필요한 이유를 확인해 줘.')
+    return '\n'.join(f'{label}: {proposal[key]}' for key, label in APPROVAL_FIELDS.items())
 
 
 def findings(review):

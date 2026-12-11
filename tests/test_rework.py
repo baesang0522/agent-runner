@@ -204,6 +204,92 @@ class ReworkTests(unittest.TestCase):
         self.assertFalse(review.get('review_completed'))
         self.assertEqual(self.candidate(), [])
 
+    def test_approval_requires_a_specific_consistent_decision(self):
+        self.behind = 0
+        proposal = dict(change='필수 검사에서 내보내기 검사를 제외', requirement_difference='현재는 모든 형식을 검사',
+                        decision_reason='요청된 예외를 허용할 범위는 사용자가 정해야 함')
+        result = dict(outcome='done', reason='review', verdict='incomplete', coverage='approval_required',
+                      approval_proposal=proposal, coverage_evidence='필수 검사 목록과 변경된 선택 조건을 비교함',
+                      findings=[], report='검사 범위 검토')
+        defect = finding('재시도 경로에서 기존 승인 확인을 누락')
+        for changes, valid in [
+                ({}, True), ({'findings': [defect]}, True),
+                ({'approval_proposal': None, 'findings': [defect]}, False),
+                ({'approval_proposal': dict(proposal, change=' ')}, False),
+                ({'approval_proposal': dict(proposal, requirement_difference='')}, False),
+                ({'approval_proposal': dict(proposal, decision_reason=' ')}, False),
+                ({'verdict': 'clear'}, False), ({'outcome': 'blocked', 'reason': 'requirements'}, False),
+                ({'coverage': 'preserved', 'verdict': 'clear'}, False),
+                ({'coverage': 'weakened', 'verdict': 'changes_requested', 'findings': [defect]}, False)]:
+            with self.subTest(changes=changes), patch.object(repository, 'prepare', return_value=self.path), \
+                    patch.object(verification, 'verify_result', return_value={}), patch.object(lifecycle, 'finalize') as merge:
+                storage.save(self.root / 'state.json', {'coder': self.state['coder']})
+                self.run_worker(lambda *a, **kw: (dict(result, **changes), 'logs'))
+                review = next(r for r in self.state.values() if r.get('role') == 'reviewer')
+                self.assertEqual((review['status'], review['reason'], review['verdict']),
+                                 ('blocked', 'requirements' if valid else 'review', 'incomplete'))
+                self.assertEqual(bool(worker.approval_request(review)), valid)
+                self.assertFalse(review.get('review_verified') or review.get('review_completed'))
+                self.assertFalse(any(r.get('rework') for r in self.state.values()))
+                self.assertEqual(self.candidate(), [])
+                merge.assert_not_called()
+                if valid:
+                    for detail in proposal.values():
+                        self.assertIn(detail, review['coverage_evidence'])
+                    if changes.get('findings'):
+                        self.assertEqual(review['findings']['finding-1']['problem'], defect['problem'])
+                else:
+                    self.assertIn('승인', review['error'])
+
+    def test_all_reviewer_schemas_include_the_nullable_approval_proposal(self):
+        for schema in (prompts.REVIEW_SCHEMA, prompts.RESUME_REVIEW_SCHEMA, prompts.RE_REVIEW_SCHEMA):
+            self.assertIn('approval_proposal', schema['required'])
+            proposal = schema['properties']['approval_proposal']
+            self.assertEqual(set(proposal['type']), {'object', 'null'})
+            self.assertEqual(set(proposal['required']), {'change', 'requirement_difference', 'decision_reason'})
+
+    def test_legacy_approval_retry_archives_original_and_rechecks_without_a_decision(self):
+        self.make_repo()
+        self.behind = 0
+        key = self.add_feedback(source_key='coder', grant=None, reason='requirements', verdict='incomplete',
+                                coverage='approval_required', review_completed=False, report='필수 단언이 누락됨',
+                                finished_at='old')
+        storage.save(self.root / 'state.json', self.state)
+        with self.mocked_github():
+            worker.retry(self.root, key)
+        history, = (self.root / 'history').glob('*.json')
+        self.assertEqual(json.loads(history.read_text()), self.state[key])
+
+        def review(root, review_key, task, *args, **kwargs):
+            self.assertNotIn('review_decision', task)
+            return dict(outcome='done', verdict='changes_requested', coverage='weakened', approval_proposal=None,
+                        coverage_evidence='기존 단언 삭제와 대체 검증 부재를 확인', report='단언 복구 필요',
+                        findings=[finding('필수 단언이 누락됨')]), 'logs'
+
+        with self.local_transport():
+            self.run_worker(review)
+        self.assertEqual(self.state[key]['verdict'], 'changes_requested')
+        rework, = (r for r in self.state.values() if r.get('rework'))
+        self.assertEqual((rework['review_key'], rework['review_report'], rework['rework_attempt']),
+                         (key, '단언 복구 필요', 1))
+
+    def test_network_resume_of_legacy_verdict_cannot_create_an_approval_request(self):
+        self.behind = 0
+        key = self.add_feedback(source_key='coder', grant=None, status='retry_pending', network_retry_at=1,
+                                model_completed=True, worktree=str(self.path), verdict='clear',
+                                coverage='approval_required', review_completed=False)
+        storage.save(self.root / 'state.json', self.state)
+        with patch.object(verification, 'verify_result', return_value={}), patch.object(lifecycle, 'finalize') as merge:
+            self.run_worker(lambda *a, **kw: self.fail('cached model result expected'))
+        review = self.state[key]
+        self.assertEqual((review['status'], review['verdict'], review['reason']), ('blocked', 'incomplete', 'review'))
+        self.assertIsNone(worker.approval_request(review))
+        self.assertEqual(self.candidate(), [])
+        history, = (self.root / 'history').glob('*.json')
+        original = json.loads(history.read_text())
+        self.assertEqual((original['verdict'], original['coverage']), ('clear', 'approval_required'))
+        merge.assert_not_called()
+
     def test_legacy_retry_refreshes_only_base_and_preserves_history_and_budget(self):
         key, task = self.candidate()[0]
         del task['used_rework_attempts']  # Pre-accounting record with unknown edit history.

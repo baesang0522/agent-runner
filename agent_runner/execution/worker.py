@@ -381,11 +381,13 @@ def agent_result(root, key, state, path, slot, **phase):
         raise failures.Blocked('operation', '환경 중단 보고와 완료 상태가 일치하지 않는다.')
     if record['role'] == 'reviewer':
         record.update(coverage=result.get('coverage'), coverage_evidence=result.get('coverage_evidence'))
-        if result['outcome'] != 'done':
-            result = dict(result, verdict='incomplete')
-            record['verdict'] = 'incomplete'
         record['prior_review_checks'] = result.get('prior_review_checks', [])
         try:
+            if details := evidence.approval_details(result):
+                record['approval_details'] = details
+            if result['outcome'] != 'done':
+                result = dict(result, verdict='incomplete')
+                record['verdict'] = 'incomplete'
             prior = record.get('prior_review')
             record['findings'] = evidence.review_findings(prior, result, revision=(record['head'], record['base']))
             record['criterion_checks'] = result.get('criterion_checks', [])
@@ -394,7 +396,7 @@ def agent_result(root, key, state, path, slot, **phase):
                 criteria.extend(row['criterion'] for row in record['criterion_checks'] if row['criterion'] not in criteria)
             record['criteria'] = criteria
         except failures.Blocked:
-            record['verdict'] = 'incomplete'
+            record.update(verdict='incomplete', coverage='incomplete')
             raise
     if (result['outcome'] != 'done'
             or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
@@ -1071,7 +1073,8 @@ def once(root, queue_id=None):
                     finally:
                         record.pop('ci_only_incomplete', None)
                         record['review_started_at'] = record['started_at']
-                        for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence'):
+                        for field in ('review_verified', 'review_completed', 'coverage', 'coverage_evidence',
+                                      'approval_details'):
                             record.pop(field, None)
                     for field in ('findings', 'criteria', 'criterion_checks', 'review_scope_complete'):
                         record.pop(field, None)
@@ -1079,7 +1082,13 @@ def once(root, queue_id=None):
                 execute_verified(root, key, state, slot)
                 if task['role'] == 'reviewer':
                     if record['coverage'] == 'approval_required':
-                        record['verdict'] = 'incomplete'
+                        # A network retry may resume a model result saved before proposals were required.
+                        details = record.pop('approval_details', None)
+                        if not details:
+                            archive(root, key, record)
+                            record.update(verdict='incomplete', coverage='incomplete')
+                            raise failures.Blocked('review', '저장된 판정에 승인 대상 근거가 없다. 다시 검토해야 한다.')
+                        record['coverage_evidence'] += f'\n\n별도 승인 사항\n{details}'
                         raise failures.Blocked('requirements')
                     if record['coverage'] == 'incomplete':
                         record['verdict'] = 'incomplete'
