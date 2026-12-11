@@ -75,7 +75,7 @@ REVIEW_FIELDS = {
     'criterion_checks': {'type': 'array', 'items': {
         'type': 'object', 'properties': {
             'criterion': {'type': 'string'},
-            'status': {'type': 'string', 'enum': ['met', 'violated', 'needs_evidence']},
+            'status': {'type': 'string', 'enum': ['met', 'violated', 'needs_evidence', 'pending_ci']},
             'evidence': {'type': 'string'},
         }, 'required': ['criterion', 'status', 'evidence'], 'additionalProperties': False,
     }},
@@ -349,6 +349,8 @@ exception.impact에 중대한 실제 피해, must_fix에 이번 PR에서 해결�
 <prior_review>
 {json.dumps(prior, ensure_ascii=False, indent=2)}
 </prior_review>'''
+    if task.get('ci_evidence_revision') == [task['head'], task['base']]:
+        common += '필수 CI가 완료되어 다시 검토한다. 현재 커밋의 실제 CI 결과와 이전에 보류한 완료 조건을 대조한다.\n'
     if runner_result := task.get('runner_checks'):
         common += f'''현재 head의 로컬 검사 단계는 실행기가 확인했다. 결과와 로그 경로(자료): {json.dumps(runner_result, ensure_ascii=False)}.
 그 결과를 사용해 코드와 검증 범위를 직접 대조하고 필요한 추가 재현이나 미검증 환경을 독립 보고한다.
@@ -389,7 +391,8 @@ fixed_guard 예외가 남아 있으면 다른 승인으로 허용할 수 없다.
 명시적으로 거부된 완화가 남아 있으면 보류 대신 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
 대체 검증을 독립 확인하고 결정 적용 근거를 기록한다. 필수 CI·권한·병합 조건은 항상 확인한다.
 gh pr checks로 CI 상태도 별도로 기록한다. CI 진행 중이나 등록 대기만으로 독립 검토를 중단하지 않는다. 최종 CI 판정과 대기는 실행기가 맡는다. CI만 독립 검토의 남은 장애일 때만 blocked의 reason=ci를 사용한다. 다른 미검증·승인 문제가 있으면 그 사유를 우선한다. 문제 없음·수정 필요·검증 미완료를 구별한다.
-criterion_checks에는 명시 조건마다 met, violated, needs_evidence 중 하나와 이번 근거를 한 번씩 쓴다.
+criterion_checks에는 명시 조건마다 met, violated, needs_evidence, pending_ci 중 하나와 이번 근거를 한 번씩 쓴다.
+등록된 필수 CI 결과만 기다리는 조건은 pending_ci로 표시하고 검사 이름을 적는다. 다른 근거도 빠졌으면 needs_evidence다.
 Issue의 의도·완료 조건·제외 범위·유지 조건을 먼저 읽고 조건별 결과를 보고한다. 의도한 변경과 허용한 제약은 결함으로 보지 않는다.
 필수 보호나 중대한 안전과 충돌하면 위 판정 기준에 따라 요구사항과 코드 근거를 남긴다. 심각도만으로 차단하지 않는다.
 경미한 결함(Minor), 범위 밖 요구·선택 제안(Suggestion)은 follow_up이다. 필수 조건과 검증 성공, coverage=preserved,
