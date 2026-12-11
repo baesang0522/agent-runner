@@ -391,8 +391,14 @@ def agent_result(root, key, state, path, slot, **phase):
                 result = dict(result, verdict='incomplete')
                 record['verdict'] = 'incomplete'
             prior = record.get('prior_review')
-            record['findings'] = evidence.review_findings(prior, result, revision=(record['head'], record['base']))
-            record['criterion_checks'] = result.get('criterion_checks', [])
+            revision = (record['head'], record['base'])
+            checks = result.get('criterion_checks', [])
+            wait_for_ci = (context.REQUIRED_CHECKS and result['outcome'] == 'done'
+                           and code in (None, 'none', 'review') and verification.review_has_coverage(record)
+                           and record.get('ci_evidence_revision') != list(revision)
+                           and isinstance(checks, list) and any(evidence.pending_ci_criterion(row) for row in checks))
+            record['findings'] = evidence.review_findings(prior, result, revision=revision, allow_ci_wait=wait_for_ci)
+            record['criterion_checks'] = checks
             criteria = list((prior or {}).get('criteria', []))
             if not prior or prior.get('initial_pending'):
                 criteria.extend(row['criterion'] for row in record['criterion_checks'] if row['criterion'] not in criteria)
@@ -404,6 +410,10 @@ def agent_result(root, key, state, path, slot, **phase):
         except failures.Blocked:
             record.update(verdict='incomplete', coverage='incomplete')
             raise
+        if wait_for_ci:
+            record.update(verdict='incomplete', coverage='incomplete', review_verified=False,
+                          ci_only_incomplete=True, ci_evidence_revision=list(revision))
+            raise verification.CIWaiting('ci', '필수 CI 완료 후 현재 커밋의 완료 조건을 독립 재검토합니다.')
     if (result['outcome'] != 'done'
             or (record['role'] == 'reviewer' and result.get('reason') not in (None, 'none', 'review'))):
         if record['role'] == 'reviewer' and code == 'ci':

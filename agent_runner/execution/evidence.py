@@ -192,7 +192,17 @@ def missing_finding_review(record, state):
     return False
 
 
-def criterion_results(prior, result):
+def pending_ci_criterion(row):
+    if not isinstance(row, dict):
+        return False
+    if row.get('status') == 'pending_ci':
+        return True
+    # Earlier reviewer schemas used needs_evidence with an explicit CI wait in the evidence.
+    return (row.get('status') == 'needs_evidence' and isinstance(row.get('evidence'), str)
+            and re.search(r'\bCI 대기(?:야|다| 중(?:이다|이야)?)?(?:[.!]|$)', row['evidence'].strip()) is not None)
+
+
+def criterion_results(prior, result, *, allow_ci_wait=False):
     checks = result.get('criterion_checks', [])
     if not isinstance(checks, list):
         raise failures.Blocked('review', '완료 조건별 검증 목록이 필요하다.')
@@ -200,10 +210,13 @@ def criterion_results(prior, result):
     for row in checks:
         if (not isinstance(row, dict) or not all(isinstance(row.get(k), str) and row[k].strip()
                                                 for k in ('criterion', 'evidence'))
-                or row.get('status') not in ('met', 'violated', 'needs_evidence')
+                or row.get('status') not in ('met', 'violated', 'needs_evidence', 'pending_ci')
                 or row['criterion'] != row['criterion'].strip() or row['criterion'] in statuses):
             raise failures.Blocked('review', '완료 조건과 검증 근거를 한 번씩 기록해야 한다.')
-        statuses[row['criterion']] = row['status']
+        status = row['status']
+        if pending_ci_criterion(row):
+            status = 'pending_ci' if allow_ci_wait else 'needs_evidence'
+        statuses[row['criterion']] = status
     if result.get('verdict') != 'incomplete':
         frozen = set((prior or {}).get('criteria', []))
         if prior and (not frozen.issubset(statuses) or (not prior.get('initial_pending') and set(statuses) != frozen)):
@@ -265,8 +278,8 @@ def checked_findings(prior, checks, verdict):
     return ledger
 
 
-def review_findings(prior, result, *, revision=None):
-    criteria = criterion_results(prior, result)
+def review_findings(prior, result, *, revision=None, allow_ci_wait=False):
+    criteria = criterion_results(prior, result, allow_ci_wait=allow_ci_wait)
     ledger = checked_findings(prior or {}, result.get('prior_review_checks', []),
                               result['verdict'])
     new = result.get('findings', [])
