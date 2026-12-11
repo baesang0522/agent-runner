@@ -1,6 +1,6 @@
 import AppKit
 
-enum RunnerIconState: Equatable {
+enum RunnerIconState: Hashable {
     case idle, running, busy, attention
 
     init(running: Int, capacity: Int, needsAttention: Bool) {
@@ -41,7 +41,21 @@ struct RunnerMotion {
 }
 
 enum RunnerIconDrawing {
+    private static var frames: [RunnerIconState: [Int: NSImage]] = [:]
+
     static func image(phase: Double, stride: Double, state: RunnerIconState) -> NSImage {
+        // Cache only settled poses; start/stop keeps its continuously blended stride.
+        guard stride == 0 || stride >= 0.999 else {
+            return render(phase: phase, stride: stride, state: state)
+        }
+        let frame = stride == 0 ? -1 : Int((phase * 60).rounded()) % 60
+        if let image = frames[state]?[frame] { return image }
+        let image = render(phase: stride == 0 ? 0 : Double(frame) / 60, stride: stride == 0 ? 0 : 1, state: state)
+        frames[state, default: [:]][frame] = image
+        return image
+    }
+
+    private static func render(phase: Double, stride: Double, state: RunnerIconState) -> NSImage {
         let image = NSImage(size: NSSize(width: 26, height: 20), flipped: false) { _ in
             NSColor.black.set()
             let angle = phase * 2 * Double.pi
@@ -95,17 +109,6 @@ enum RunnerIconDrawing {
                 mark.line(to: NSPoint(x: 3, y: 4.6))
                 mark.stroke()
                 NSBezierPath(ovalIn: NSRect(x: 2.25, y: 1.6, width: 1.5, height: 1.5)).fill()
-            } else if state.cadence > 0 {
-                let trail = NSBezierPath()
-                trail.lineWidth = 1
-                trail.lineCapStyle = .round
-                trail.move(to: NSPoint(x: 1.5, y: 8))
-                trail.line(to: NSPoint(x: 4.5, y: 8))
-                if state == .busy {
-                    trail.move(to: NSPoint(x: 0.7, y: 5.8))
-                    trail.line(to: NSPoint(x: 3.7, y: 5.8))
-                }
-                trail.stroke()
             }
             return true
         }
@@ -122,6 +125,7 @@ enum RunnerIconDrawing {
     private var timer: Timer?
     private var lastFrame = ProcessInfo.processInfo.systemUptime
     private var accessibilityObserver: NSObjectProtocol?
+    private var reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
     init(button: NSStatusBarButton) {
         self.button = button
@@ -143,16 +147,16 @@ enum RunnerIconDrawing {
     }
 
     private func refreshAnimation() {
-        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if reduced || (state.cadence == 0 && motion.isResting) {
+        reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if reducedMotion || (state.cadence == 0 && motion.isResting) {
             timer?.invalidate()
             timer = nil
         } else if timer == nil {
             lastFrame = ProcessInfo.processInfo.systemUptime
-            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 1.0 / 15, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.tick() }
             }
-            timer.tolerance = 0.003
+            timer.tolerance = 0.006
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
         }
@@ -171,9 +175,9 @@ enum RunnerIconDrawing {
     }
 
     private func draw() {
-        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let stride = reduced ? (state.cadence > 0 ? 0.8 : 0) : motion.stride
-        button?.image = RunnerIconDrawing.image(phase: reduced ? 0.2 : motion.phase, stride: stride, state: state)
+        let stride = reducedMotion ? (state.cadence > 0 ? 0.8 : 0) : motion.stride
+        let image = RunnerIconDrawing.image(phase: reducedMotion ? 0.2 : motion.phase, stride: stride, state: state)
+        if button?.image !== image { button?.image = image }
     }
 
     deinit {

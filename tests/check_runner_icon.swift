@@ -40,6 +40,43 @@ import ImageIO
             assert(image.isTemplate && image.size == NSSize(width: 26, height: 20))
             assert(image.cgImage(forProposedRect: nil, context: nil, hints: nil) != nil)
         }
+        let running = RunnerIconDrawing.image(phase: 0.2, stride: 1, state: .running)
+        assert(running === RunnerIconDrawing.image(phase: 0.2001, stride: 1, state: .running))
+        assert(running !== RunnerIconDrawing.image(phase: 0.2, stride: 1, state: .busy))
+        assert(running !== RunnerIconDrawing.image(phase: 0.2, stride: 0.5, state: .running))
+        let stopping = RunnerIconDrawing.image(phase: 0, stride: 1, state: .idle)
+        let idle = RunnerIconDrawing.image(phase: 0, stride: 0, state: .idle)
+        assert(stopping !== idle, "A stop transition must not replace the cached standing pose")
+        assert(idle === RunnerIconDrawing.image(phase: 0.8, stride: 0, state: .idle))
+        var lowRateMotion = RunnerMotion()
+        lowRateMotion.advance(seconds: 1.0 / 15, state: .running)
+        assert(lowRateMotion.stride > 0 && lowRateMotion.stride < 0.4)
+        assert(lowRateMotion.cadence > 0 && lowRateMotion.cadence < 0.6)
+        for _ in 0..<30 { lowRateMotion.advance(seconds: 1.0 / 15, state: .running) }
+        assert(abs(lowRateMotion.cadence - 1.6) < 0.01)
+        for _ in 0..<30 { lowRateMotion.advance(seconds: 1.0 / 15, state: .idle) }
+        assert(lowRateMotion.isResting)
+        for scale in [1, 2] {
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 26 * scale, pixelsHigh: 20 * scale,
+                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                          isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+            running.draw(in: NSRect(x: 0, y: 0, width: 26 * scale, height: 20 * scale))
+            NSGraphicsContext.restoreGraphicsState()
+            let visible = (0..<bitmap.pixelsHigh).flatMap { y in
+                (0..<bitmap.pixelsWide).compactMap { x -> (Int, Int)? in
+                    bitmap.colorAt(x: x, y: y)!.alphaComponent > 0.1 ? (x, y) : nil
+                }
+            }
+            assert(!visible.isEmpty, "Both display scales must contain the hat and legs")
+            assert(visible.allSatisfy { $0.0 > 0 && $0.0 < bitmap.pixelsWide - 1
+                && $0.1 > 0 && $0.1 < bitmap.pixelsHigh - 1 }, "Frames must not be clipped")
+            assert(visible.map { $0.0 }.min()! >= bitmap.pixelsWide * 4 / 26,
+                   "Running poses must not contain left-hand speed marks")
+            assert(visible.map { $0.0 }.max()! > bitmap.pixelsWide * 3 / 4)
+            assert(visible.map { $0.1 }.max()! > bitmap.pixelsHigh * 3 / 4)
+        }
         print("Runner icon: state mapping, smooth start/stop/speed changes, wake gaps and rendering passed")
 
         // Optional preview uses the production renderer; it never changes live task records.
@@ -47,12 +84,12 @@ import ImageIO
             let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let gif = CGImageDestinationCreateWithURL(folder.appendingPathComponent("motion.gif") as CFURL,
-                                                      "com.compuserve.gif" as CFString, 240, nil)!
+                                                      "com.compuserve.gif" as CFString, 120, nil)!
             CGImageDestinationSetProperties(gif, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
             var preview = RunnerMotion()
-            for frame in 0..<240 {
-                let state: RunnerIconState = frame < 30 ? .idle : frame < 100 ? .running : frame < 170 ? .busy : .idle
-                preview.advance(seconds: 1.0 / 30, state: state)
+            for frame in 0..<120 {
+                let state: RunnerIconState = frame < 15 ? .idle : frame < 50 ? .running : frame < 85 ? .busy : .idle
+                preview.advance(seconds: 1.0 / 15, state: state)
                 let image = RunnerIconDrawing.image(phase: preview.phase, stride: preview.stride, state: state)
                 let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 104, pixelsHigh: 80,
                                               bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
@@ -64,7 +101,7 @@ import ImageIO
                 image.draw(in: NSRect(x: 0, y: 0, width: 104, height: 80))
                 NSGraphicsContext.restoreGraphicsState()
                 CGImageDestinationAddImage(gif, bitmap.cgImage!,
-                    [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1.0 / 30]] as CFDictionary)
+                    [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1.0 / 15]] as CFDictionary)
                 try bitmap.representation(using: .png, properties: [:])!.write(to: folder.appendingPathComponent(String(format: "%03d.png", frame)))
             }
             assert(CGImageDestinationFinalize(gif))
