@@ -51,6 +51,10 @@ import Foundation
             let normal = try job(role: "coder", status: state, progress: "진행 표시")
             assert(!normal.needsAttention && statusName(normal) == "진행 표시")
         }
+        for (state, title) in [("discarding", "취소 중"), ("discarded", "취소 완료"), ("discard_incomplete", "정리 미완료")] {
+            let stopped = try job(role: "coder", status: state)
+            assert(statusName(stopped) == title && stopped.needsAttention == (state == "discard_incomplete"))
+        }
         let old = try job(role: "reviewer", status: "blocked", id: "demo:old", number: 10)
         let latest = try job(role: "reviewer", status: "done", id: "demo:new", number: 10)
         let ambiguous = try job(role: "reviewer", status: "done", id: "demo:closed", number: 10)

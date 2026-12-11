@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_runner.execution import checks, codex, worker
+from agent_runner.execution import checks, codex, discard, prompts, worker
 from agent_runner.github import client, repository, selection, verification
 from agent_runner.projects import context
 from agent_runner.runtime import errors, state as storage, system
@@ -132,7 +132,7 @@ class RequiredChecksTests(unittest.TestCase):
                                  head={'ref': self.branch, 'sha': self.remote, 'repo': {'full_name': context.REPO}})
                 if getattr(self, 'lose_create_response', False):
                     raise errors.GitHubConnectionError('PR response lost')
-                return ''
+                return f'https://github.com/{context.REPO}/pull/12'
             return run(*args, **kwargs)
 
         with (patch.object(repository, 'check_state_location'),
@@ -214,6 +214,119 @@ class RequiredChecksTests(unittest.TestCase):
         folder = Path(self.record['runner_checks']['report_dir'])
         self.assertEqual(sorted(path.name for path in folder.iterdir()),
                          ['0-setup.log', '1-test.log', '2-push.log', 'result.json'])
+
+    def confirm_discard_during_publication(self, *, after_push):
+        active_state = storage.active_state
+
+        def acquire(root, key):
+            latest = storage.load_state(root)
+            if bool(self.remote) == after_push and latest.get(key, {}).get('publication_head'):
+                latest[key].update(status='discarding', cancel_requested_at=storage.stamp())
+                storage.save(root / 'state.json', latest)
+            return active_state(root, key)
+
+        with patch.object(storage, 'active_state', side_effect=acquire):
+            self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'discarding')
+        self.assertIsNone(self.pull)
+        self.assertEqual(self.events.count('push'), int(after_push))
+
+    def test_cancel_before_push_starts_no_publication(self):
+        self.confirm_discard_during_publication(after_push=False)
+
+    def test_cancel_after_push_retains_remote_head_without_creating_pr(self):
+        self.confirm_discard_during_publication(after_push=True)
+        self.assertEqual(self.remote, self.record['initial_remote'])
+
+    def check_locked_publication(self, stage, change):
+        active_state = storage.active_state
+        wrote_body = False
+        write_text = Path.write_text
+
+        def write(path, *args, **kwargs):
+            nonlocal wrote_body
+            if path.name == 'body.md':
+                wrote_body = True
+            return write_text(path, *args, **kwargs)
+
+        def acquire(root, key):
+            latest = active_state(root, key)
+            if (wrote_body if stage == 'pr' else latest.get(key, {}).get('publication_head')):
+                if change == 'permission':
+                    self.revoke_after_test = True
+                elif change == 'sha':
+                    latest[key]['runner_checks']['head'] = 'stale'
+                else:
+                    self.base = 'changed'
+            return latest
+
+        with (patch.object(Path, 'write_text', write), patch.object(storage, 'active_state', side_effect=acquire),
+              self.assertRaises(errors.Blocked) as caught):
+            self.invoke()
+        self.assertEqual(caught.exception.code, change)
+        self.assertEqual(self.events.count('push'), int(stage == 'pr'))
+        self.assertNotIn('pr', self.events)
+
+    def test_initial_push_rechecks_grant_under_lock(self):
+        self.check_locked_publication('push', 'permission')
+
+    def test_initial_push_rechecks_base_under_lock(self):
+        self.check_locked_publication('push', 'base_changed')
+
+    def test_pr_creation_rechecks_grant_under_lock(self):
+        self.check_locked_publication('pr', 'permission')
+
+    def test_pr_creation_rechecks_base_under_lock(self):
+        self.check_locked_publication('pr', 'base_changed')
+
+    def test_pr_creation_rechecks_verification_under_lock(self):
+        self.check_locked_publication('pr', 'sha')
+
+    def test_empty_local_commands_respect_cancel_before_push(self):
+        context.PROJECT['test_commands'] = []
+        instruction = prompts.prompt(self.record, self.path)
+        self.assertIn('실제 push·PR 생성·수정은 실행기', instruction)
+        self.confirm_discard_during_publication(after_push=False)
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'dry-run'])
+
+    def test_empty_local_commands_retain_completed_push_and_pr_on_cancel(self):
+        context.PROJECT['test_commands'] = []
+        publish = worker.publication.publish
+
+        def cancel_after_create(root, key, *args):
+            result = publish(root, key, *args)
+            with storage.locked(root):
+                latest = storage.load_state(root)
+                latest[key].update(status='discarding', cancel_requested_at=storage.stamp())
+                storage.save(root / 'state.json', latest)
+            return result
+
+        with patch.object(worker.publication, 'publish', side_effect=cancel_after_create):
+            self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'discarding')
+        self.assertEqual(self.events.count('agent'), 1)
+        self.assertEqual((self.events.count('push'), self.events.count('pr')), (1, 1))
+        self.assertEqual((self.record['initial_remote'], self.record['published_pr']), (self.remote, 12))
+        self.assertIn(self.remote, discard.remote_notice(self.record))
+        self.assertIn('PR #12', discard.remote_notice(self.record))
+
+    def test_existing_candidate_requires_its_registered_checks_on_retry(self):
+        self.fail_test = True
+        with self.assertRaises(errors.Blocked):
+            self.invoke()
+        context.PROJECT['test_commands'] = []
+        with self.assertRaises(errors.Blocked) as caught:
+            self.invoke()
+        self.assertEqual(caught.exception.code, 'requirements')
+        self.assertNotIn('push', self.events)
+
+    def test_legacy_network_retry_verifies_existing_pr_without_new_publication(self):
+        self.record.update(model_completed=True, network_retry_at=1)
+        with patch.object(verification, 'verify_result', return_value={'pr': 12, 'head': 'published'}) as verify:
+            self.invoke()
+        verify.assert_called_once_with(self.record, self.path)
+        self.assertEqual((self.record['pr'], self.record['head']), (12, 'published'))
+        self.assertEqual(self.events, [])
 
     def test_confirmed_initial_push_cannot_recreate_deleted_branch_during_base_recovery(self):
         self.advance_after_push = True

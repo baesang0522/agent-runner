@@ -1,5 +1,5 @@
 """한 작업의 선택·실행·인계·중단 기록과 재시도."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from itertools import chain
 import json
 import os
@@ -52,6 +52,7 @@ def queued_selection(root, identifier, *, claim=False):
             data = queue.read(common)
             current = next((e for e in data['entries'] if e['id'] == identifier), None)
             if (current is not None and current['key'] == entry['key']
+                    and not storage.load_state(root).get(entry['key'], {}).get('cancel_requested_at')
                     and (not claim or (current.get('worker_pid') == os.getpid()
                                        and current.get('worker_pid_started_at') == entry.get('worker_pid_started_at')))):
                 current.update(entry)
@@ -153,6 +154,8 @@ def discover(root, state, **options):
     """구버전 인계 기록과 아직 시작하지 않은 자동 수정을 프로젝트 잠금 안에서 확인한다."""
     retire_stale_reservations(root, state, check_grants=True)
     for key, record in state.items():
+        if record.get('role') in ('coder', 'reviewer') and selection.cancelled_request(record, state):
+            continue
         if (record.get('status') == 'retry_pending' and not record.get('checkpoint')
                 and not record.get('transaction') and not record.get('network_retry_at') and unstarted_rework(record)):
             try:
@@ -169,6 +172,8 @@ def discover(root, state, **options):
             review.pop('error', None)
     found = []
     for key, task in selection.candidates(state, **options):
+        if selection.cancelled_request(task, state):
+            continue
         old = state.get(key)
         review = state.get(task.get('review_key'))
         if task.get('rework') and not review:
@@ -200,6 +205,8 @@ def discover(root, state, **options):
             archive(root, task['review_key'], review)
         queue_rework(state, key, task)
     for key, record in state.items():
+        if selection.cancelled_request(record, state):
+            continue
         if ((selection.blocked_feedback(record) and not selection.superseded_review(key, state))
                 or selection.old_limit(record)):
             mail.notice(root, key, record)
@@ -311,18 +318,28 @@ def publish_rework(root, key, record):
         raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
     record.update(push_head=head, push_retries=retries)
     storage.save_task(root, key, record)
-    # Saving the push intent can wait for another worker's project lock.
-    repository.check_rework_tree(root, record, head)
-    check_push_target(path)
-    pr = selection.rework_pr(record)
-    if checked_push_ref(path, pr, head) != head:
-        if record['checkpoint'].get('push_hook') != rework.push_hook_state(path):
-            raise failures.Blocked('tests', '검증 후 pre-push 훅이 변경됐다.')
-        branch, remote = pr['head']['ref'], pr['head']['sha']
-        # Keep the update fast-forward only, even if the branch is deleted or rewound before push.
-        system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
-        verification.check_retained_issue(record, pr, head)
-        verification.push_head(path, branch, head, f'--force-with-lease=refs/heads/{branch}:{remote}')
+    with storage.locked(root, wait=True):
+        latest = storage.active_state(root, key)
+        repository.check_rework_tree(root, record, head)
+        check_push_target(path)
+        pr = selection.rework_pr(record)
+        if checked_push_ref(path, pr, head) != head:
+            checkpoint = latest[key].get('checkpoint', {})
+            if ((checkpoint.get('head'), checkpoint.get('base')) != (head, record['base'])
+                    or checkpoint.get('setup_commands', []) != context.PROJECT.get('setup_commands', [])
+                    or checkpoint.get('push_hook') != rework.push_hook_state(path)):
+                raise failures.Blocked('tests', '게시 직전 검증 커밋·준비 명령·pre-push 훅이 변경됐다.')
+            if rework_feedback(latest, record).get('review_key') != record.get('review_key'):
+                raise failures.Blocked('review', '검증 중 최신 리뷰가 변경됐다.')
+            evidence.verify(latest[key], evidence.targets(record, latest), head)
+            branch, remote = pr['head']['ref'], pr['head']['sha']
+            system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
+            verification.check_retained_issue(record, pr, head)
+            selection.check_rework_review(record, latest)
+            verification.push_head(path, branch, head, f'--force-with-lease=refs/heads/{branch}:{remote}')
+            record['published_head'] = head
+            latest[key] = record
+            storage.save(root / 'state.json', latest)
 
 
 def coder_file_state(path):
@@ -498,7 +515,7 @@ def diagnose_failure(root, key, state, slot, exc):
         schedule_repair(record)
         return
     with storage.locked(root, wait=True):
-        latest = storage.load_state(root)
+        latest = storage.active_state(root, key)
         latest[key] = record
         selection.validate(record, latest)
         if selection.current_base() != record['base']:
@@ -694,10 +711,18 @@ def integrate_initial(root, key, state, path, slot, base):
     return head
 
 
+def initial_check_policy(record):
+    if evidence.managed_checks(record):
+        record['initial_requires_checks'] = True
+    # An older saved candidate used the registered-checks workflow.
+    existing = 'initial_base' in record or record.get('local_candidate') is not None
+    return record.setdefault('initial_requires_checks', existing)
+
+
 def verify_initial_coder(root, key, state, path, slot):
     record = state[key]
     head = record.get('local_candidate')
-    if not evidence.managed_checks(record):
+    if initial_check_policy(record) and not evidence.managed_checks(record):
         raise failures.Blocked('requirements', '이 구현의 등록된 필수 검증 명령을 복구해 주세요.')
     branch = f'codex/issue-{record["number"]}-local-agent'
     fetched = system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=path)
@@ -797,12 +822,18 @@ def execute_verified(root, key, state, slot):
         path = Path(record['worktree'])
     else:
         with timings.timed_stage(root, record, 'prepare'), storage.locked(root, wait=True):
+            latest = storage.active_state(root, key)
             path = repository.prepare(root, record)
-    record['worktree'] = str(path)
-    storage.save_task(root, key, record)
-    if record['role'] == 'coder' and not record.get('rework') and (
-            evidence.managed_checks(record) or record.get('local_candidate')):
-        verify_initial_coder(root, key, state, path, slot)
+            record['worktree'] = str(path)
+            latest[key] = record
+            storage.save(root / 'state.json', latest)
+    if record['role'] == 'coder' and not record.get('rework'):
+        if record.get('model_completed'):
+            # A legacy coder could already have published before a network retry.
+            with timings.timed_stage(root, record, 'verify'):
+                record.update(verification.verify_result(record, path))
+        else:
+            verify_initial_coder(root, key, state, path, slot)
         return
     if record['role'] == 'reviewer':
         verify_review_commands(root, key, state, path, slot)
@@ -849,7 +880,7 @@ def execute_verified(root, key, state, slot):
 
 
 def once(root, queue_id=None):
-    with storage.worker_slot(root) as slot, ExitStack() as task_scope:
+    with suppress(storage.TaskCancelled), storage.worker_slot(root) as slot, ExitStack() as task_scope:
         with queued_selection(root, queue_id, claim=True) as queued, ExitStack() as startup:
             try:
                 startup.enter_context(storage.locked(root))
@@ -866,6 +897,8 @@ def once(root, queue_id=None):
             retire_stale_reservations(root, state)
             active = interrupted = False
             for key, record in state.items():
+                if selection.cancelled_request(record, state):
+                    continue
                 if record.get('status') == 'running':
                     if system.recorded_pid_alive(record, 'worker_pid'):
                         continue
@@ -924,6 +957,8 @@ def once(root, queue_id=None):
                 else:
                     choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
+                    if selection.cancelled_request(task, state):
+                        continue
                     if not queue.retry_ready(task):
                         return
                     if key not in state and selection.obsolete_candidate(task, state):
@@ -1040,9 +1075,11 @@ def once(root, queue_id=None):
             key, task = pending
             resume = (task.get('status') == 'retry_pending' and task['role'] == 'reviewer'
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
-            state[key] = dict(task, status='running', started_at=storage.stamp(),
+            state[key] = dict(task, status='running', cooperative_cancel=True, started_at=storage.stamp(),
                               **system.process_record(os.getpid(), 'worker_pid'))
             record = state[key]
+            if record['role'] == 'coder' and not record.get('rework'):
+                initial_check_policy(record)
             if record.get('rework') and not task.get('network_retry_at'):
                 record['coder_started'] = False
             if task['role'] == 'reviewer' and task.get('status') == 'retry_pending':
@@ -1073,9 +1110,10 @@ def once(root, queue_id=None):
                         verify_review_commands(root, key, state, Path(record['worktree']), slot)
             if resume:
                 with storage.locked(root, wait=True):
-                    latest = storage.load_state(root)
+                    latest = storage.active_state(root, key)
                     latest[key] = record
                     lifecycle.finalize(root, key, latest)
+                    storage.save(root / 'state.json', latest)
             else:
                 record.pop('requested_model', None)
                 if not (record.get('network_retry_at') and record.get('model_completed')):
@@ -1121,7 +1159,7 @@ def once(root, queue_id=None):
                         record.update(review_completed=True, reviewed_at=storage.stamp())
                     if evidence.review_feedback(record):
                         with storage.locked(root, wait=True):
-                            latest = storage.load_state(root)
+                            latest = storage.active_state(root, key)
                             latest[key] = dict(record, status='done')
                             followup = next(((k, t) for k, t in selection.candidates(latest, only_pr=record['number'])
                                              if t.get('review_key') == key), None)
@@ -1146,20 +1184,23 @@ def once(root, queue_id=None):
                     storage.save_task(root, key, record)
                     if context.PROJECT.get('auto_merge', False):
                         with storage.locked(root, wait=True):
-                            latest = storage.load_state(root)
+                            latest = storage.active_state(root, key)
                             latest[key] = record
                             lifecycle.finalize(root, key, latest)
+                            storage.save(root / 'state.json', latest)
                     else:
                         record.update(status='done', stage='review', review_only=True)
                 else:
                     record['status'] = 'done'
                     if task.get('rework'):
                         with storage.locked(root, wait=True):
-                            latest = storage.load_state(root)
+                            latest = storage.active_state(root, key)
                             latest[task['source_key']]['superseded_by'] = key
                             latest[key] = record
                             storage.save(root / 'state.json', latest)
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
+            if storage.load_state(root).get(key, {}).get('cancel_requested_at'):
+                return
             if isinstance(exc, RepairQueued):
                 return
             if isinstance(exc, (runner_checks.RegisteredFailure, verification.CheckFailure)):
@@ -1196,22 +1237,28 @@ def once(root, queue_id=None):
             recovery_summary(record, state)
             runner_checks.discard_dry_run(root, key, record)
             with storage.locked(root, wait=True):
-                mail.notice(root, key, record)
+                if not storage.load_state(root).get(key, {}).get('cancel_requested_at'):
+                    mail.notice(root, key, record)
         finally:
             if record.get('reason') != 'network':
                 for field in NETWORK_FIELDS:
                     record.pop(field, None)
-            record['finished_at'] = storage.stamp()
-            timings.finish_timing(root, record, timing_started)
             with storage.locked(root, wait=True):
-                record.pop('worker_pid', None)
-                record.pop('worker_pid_started_at', None)
                 latest = storage.load_state(root)
+                cancelled = latest.get(key, {}).get('cancel_requested_at')
+                if cancelled:
+                    # Keep the recorded PIDs for the pending termination check.
+                    record = latest[key]
+                else:
+                    record.pop('worker_pid', None)
+                    record.pop('worker_pid_started_at', None)
+                record['finished_at'] = storage.stamp()
+                timings.finish_timing(root, record, timing_started)
                 latest[key] = record
                 storage.save(root / 'state.json', latest)
                 mail.flush_mail(root)
             print(json.dumps(record, ensure_ascii=False), flush=True)
-            if queue_id is not None:
+            if queue_id is not None and not cancelled:
                 with queued_selection(root, queue_id) as queued:
                     if queued['key'] == key:
                         queued['status'], queued['reason'] = queue.record_status(record, context.REPO)
@@ -1251,6 +1298,8 @@ def retry(root, key, *, decision=None, scope='', request=None, environment_fix=N
         if key not in state or state[key]['status'] not in ('blocked', 'running'):
             raise RuntimeError('중단·실패한 작업 키를 지정해야 한다.')
         record = state[key]
+        if selection.cancelled_request(record, state):
+            raise ValueError('취소한 작업이야. 새 실행 라벨 승인이 필요해.')
         retired = storage.retired_coders(state)
         if key in retired or record.get('source_key') in retired:
             raise failures.Blocked('permission', '새 구현으로 대체된 이전 작업이다.')

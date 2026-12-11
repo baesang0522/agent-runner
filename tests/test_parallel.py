@@ -24,6 +24,8 @@ from pathlib import Path
 import sys
 import time
 
+from tests.initial_publication_fixture import initial_publication
+
 from agent_runner.execution import codex, worker
 from agent_runner.github import lifecycle, repository, selection, verification
 from agent_runner.notifications import mail
@@ -82,7 +84,8 @@ def finalize(root, key, state):
         log.write(key + ' exit\n')
 lifecycle.finalize = finalize
 try:
-    worker.once(root, queue_id=sys.argv[4] if len(sys.argv) > 4 else None)
+    with initial_publication():
+        worker.once(root, queue_id=sys.argv[4] if len(sys.argv) > 4 else None)
 except BlockingIOError:
     pass
 '''

@@ -59,22 +59,34 @@ def worker_slot(root):
     raise BlockingIOError('동시 실행 한도에 도달했다.')
 
 
+class TaskCancelled(BaseException):
+    """Unwind the worker and its supervised children without entering error recovery."""
+
+
+def active_state(root, key):
+    state = load_state(root)
+    if state.get(key, {}).get('cancel_requested_at'):
+        raise TaskCancelled()
+    return state
+
+
 def save_task(root, key, record):
     with locked(root, wait=True):
-        state = load_state(root)
+        state = active_state(root, key)
         state[key] = record
         save(root / 'state.json', state)
 
 
 def retired_coders(state):
-    """새 구현 승인이 다른 커밋으로 완료된 경우에만 이전 작업을 이력으로 취급한다."""
+    """정리 완료된 재작업과 새 구현 승인으로 대체된 작업을 이력으로 취급한다."""
     groups = {}
     for key, task in state.items():
         if (task.get('role') == 'coder' and task.get('pr') and task.get('number')
                 and task.get('worktree') and isinstance(task.get('grant'), int)):
             group = (task['pr'], task['number'], task['worktree'])
             groups.setdefault(group, {}).setdefault(task['grant'], {})[key] = task
-    retired = set()
+    retired = {key for key, task in state.items() if task.get('role') == 'coder' and task.get('rework')
+               and task.get('cancel_requested_at') and task.get('status') == 'discarded'}
     for grants in groups.values():
         completed = [(grant, r['head']) for grant, tasks in grants.items() for r in tasks.values()
                      if not r.get('rework') and r.get('status') == 'done' and r.get('head')]
@@ -82,12 +94,12 @@ def retired_coders(state):
             continue
         latest, head = max(completed)
         for grant, tasks in grants.items():
-            if grant >= latest or any(r.get('head') == head for r in tasks.values()):
+            if grant >= latest or any(k not in retired and r.get('head') == head for k, r in tasks.items()):
                 continue
-            if all(r.get('status') == 'done' or (
+            if all(key in retired or r.get('status') == 'done' or (
                     r.get('status') == 'blocked' and r.get('rework') and r.get('head')
                     and not any(r.get(f) for f in ('transaction', 'checkpoint', 'push_head', 'merge_attempted')))
-                   for r in tasks.values()):
+                   for key, r in tasks.items()):
                 retired.update(tasks)
     return retired
 

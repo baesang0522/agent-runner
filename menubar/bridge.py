@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 
-from agent_runner.execution import approvals, codex, evidence, worker as execution
+from agent_runner.execution import approvals, codex, discard, evidence, worker as execution
 from agent_runner.github import external
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration, settings
@@ -109,6 +109,8 @@ def log_directory(root, key, value):
 def execution_status(root, record):
     metric = record.get('timing')
     metric = timings.read_timing(root, metric) if metric else {}
+    if record.get('cancel_requested_at'):
+        return queue.discard_status(record), metric
     status = record.get('status', 'unknown')
     # Metrics can finish before state is saved, but cannot override a later retry request.
     if status == 'running':
@@ -174,6 +176,9 @@ def passed_review(record):
 
 def history_result(record):
     status, reason = record.get('status'), record.get('reason')
+    discard_results = {'discarding': '취소 중', 'discarded': '취소 완료', 'discard_incomplete': '정리 미완료'}
+    if status in discard_results:
+        return discard_results[status]
     if before_review_start(record):
         return '기준 변경으로 취소'
     if record.get('role') == 'diagnosis':
@@ -424,6 +429,8 @@ def job_history(path, identifier):
                 record = fresh_review_record(record, attempts[previous])
             if not current:
                 attempts[started] = record
+        if current and record.get('status') == 'discarding':
+            record = dict(record, status=queue.discard_status(record))
         if current and record.get('status') == 'running':
             status, metric = execution_status(root, record)
             record = dict(record, status=status, reason=metric.get('reason') or record.get('reason'))
@@ -497,12 +504,17 @@ def snapshot(path):
                     'review_report': review_detail(record),
                     'coverage_evidence': record.get('review_coverage_evidence') or record.get('coverage_evidence'),
                     'external': observed or None,
+                    'discard_run_id': record.get('timing', {}).get('run_id') if role in ('coder', 'reviewer')
+                                     and status in ('running', 'discarding', 'discard_incomplete') else None,
+                    'discard_notice': discard.remote_notice(record) if record.get('cancel_requested_at') else None,
                     'detail_result': history_result(record) if displayed == record.get('status') == 'blocked' else None,
                     'execution_status': status, 'stage': stage,
                     'started_at': task_time(record),
                     'elapsed_seconds': elapsed(metric or record, live, now),
                     'reason': failures.REASONS.get(record.get('reason'), record.get('reason', '')),
-                    'error': record.get('error', ''), 'report': record.get('report', ''),
+                    'error': (discard.incomplete_notice(record, '정리 프로세스가 중단돼 종료·정리 결과가 미확인이야.')
+                              if status == 'discard_incomplete' and record['status'] == 'discarding'
+                              else record.get('error', '')), 'report': record.get('report', ''),
                     'report_dir': report_dir,
                     'issue_url': f'https://github.com/{project["repo"]}/issues/{issue}' if issue else None,
                     'pr_url': f'https://github.com/{project["repo"]}/pull/{pr}' if pr else None,
@@ -585,7 +597,8 @@ def model_settings(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('command', choices=['status', 'history', 'inspect', 'register', 'move', 'models', 'save-models', 'decide', 'retry'])
+    parser.add_argument('command', choices=['status', 'history', 'inspect', 'register', 'move', 'models', 'save-models',
+                                            'decide', 'retry', 'discard'])
     parser.add_argument('--decision', choices=approvals.ACTIONS)
     parser.add_argument('--scope', default='')
     parser.add_argument('--request')
@@ -607,6 +620,10 @@ def main():
                 root = Path(configuration(args.config)['mail_root'])
                 result = (model_settings(root) if args.command == 'models'
                           else settings.save_models(root, args.coder, args.reviewer, args.effort))
+            elif args.command == 'discard':
+                project, key = (args.id or '').split(':', 1)
+                message = discard.discard(configuration(args.config), project, key, args.request)
+                result = {'message': message}
             elif args.command == 'retry':
                 retry_job(configuration(args.config), args.id, args.request)
                 result = {'message': '재시도를 예약했어.'}

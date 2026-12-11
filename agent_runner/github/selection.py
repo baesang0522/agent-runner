@@ -1,4 +1,5 @@
 """승인 라벨·PR 신뢰 확인과 새 작업 선택."""
+from datetime import datetime
 import re
 from urllib.parse import quote
 
@@ -179,6 +180,30 @@ def old_limit(record):
             and 'requested_model' not in record and not record.get('report_dir'))
 
 
+def cancelled_request(task, state):
+    """A changed SHA is still the same request. Only a later label grant starts new work."""
+    if task.get('role') not in ('coder', 'reviewer'):
+        return None
+    source = state.get(task.get('source_key'), {})
+    approval = source if source.get('grant') else task
+    grant = approval.get('grant')
+    for stopped in state.values():
+        at = stopped.get('cancel_requested_at')
+        if not at:
+            continue
+        if not set(storage.task_resources(stopped, state)).intersection(storage.task_resources(task, state)):
+            continue
+        if stopped['status'] != 'discarded' or not grant or grant == stopped.get('grant'):
+            return stopped
+        try:
+            if datetime.fromisoformat(approval.get('authorized_at')) > datetime.fromisoformat(at):
+                continue
+        except (KeyError, ValueError, TypeError):
+            pass
+        return stopped
+    return None
+
+
 def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, repair=None):
     # Existing queued/running records without a mode keep their original local contract.
     policy = {'verification_mode': 'ci'} if context.PROJECT.get('verification_mode') == 'ci' else {}
@@ -192,8 +217,9 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         grant = label_authorization(n, context.LABELS['coder'], timing=timing)
         if grant:
             key = f'issue-{n}-{grant}'
-            if key not in state:
-                yield key, dict(timing, role='coder', number=n, grant=grant, **policy)
+            task = dict(timing, role='coder', number=n, grant=grant, **policy)
+            if key not in state and not cancelled_request(task, state):
+                yield key, task
     history = state
     retired = storage.retired_coders(history)
     state = {key: record for key, record in history.items() if key not in retired}
@@ -205,7 +231,8 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         n = pr['number']
         source_issue = re.fullmatch(r'codex/issue-(\d+)-local-agent', pr['head'].get('ref', ''))
         issue_number = int(source_issue[1]) if source_issue else None
-        if any((r.get('status') == 'running' or (r.get('publication_head') and r.get('status') != 'done'))
+        if any(not r.get('cancel_requested_at') and (r.get('status') == 'running'
+               or (r.get('publication_head') and r.get('status') != 'done'))
                and r.get('role') == 'coder'
                and (r.get('pr') == n or r.get('number') == issue_number) for r in state.values()):
             continue
@@ -213,9 +240,12 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         grant = label_authorization(n, context.LABELS['reviewer'], timing=timing)
         managed_key = next((k for k, r in state.items() if r.get('status') == 'done'
                             and r.get('role') == 'coder' and r.get('pr') == n
-                            and not r.get('superseded_by')), None)
+                            and not r.get('superseded_by') and not cancelled_request(r, history)), None)
         managed = state.get(managed_key)
-        reworks = [r for r in state.values() if r.get('rework') and r.get('pr') == n]
+        review_request = dict(timing, role='reviewer', number=n, issue=issue_number, grant=grant)
+        if not managed and cancelled_request(review_request, history):
+            continue
+        reworks = [r for r in state.values() if r.get('rework') and r.get('pr') == n and not cancelled_request(r, history)]
         unfinished = [r for r in reworks if r.get('status') != 'done']
         legacy = unfinished[0] if len(unfinished) == 1 and old_limit(unfinished[0]) else None
         if unfinished and not legacy:
@@ -301,7 +331,8 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                     if reason == 'verify_history':
                         task['previous_head'] = managed.get('previous_head', head)
                     task['targets'] = evidence.targets(task, history)
-                    yield key, task
+                    if not cancelled_request(task, history):
+                        yield key, task
                 continue
             if review_base != base:
                 continue
@@ -324,7 +355,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
                 task = dict(timing, base_recoveries=recoveries, role='reviewer', number=n, grant=grant, head=head, base=base, **policy)
-                if new_review_allowed(task, state):
+                if not cancelled_request(task, history) and new_review_allowed(task, state):
                     try:
                         task.update(reviewer_handoff(task, managed, history))
                     except failures.Blocked:

@@ -38,7 +38,7 @@ def source_key(task, state):
         return next((key for key, record in state.items()
                      if key not in retired and record.get('role') == 'coder' and record.get('number')
                      and record.get('pr') == task['number'] and record.get('status') == 'done'
-                     and not record.get('superseded_by')), None)
+                     and not record.get('superseded_by') and not selection.cancelled_request(record, state)), None)
     return None
 
 
@@ -58,7 +58,15 @@ def retry_ready(task):
     return max(task.get('network_retry_at', 0), task.get('ci_retry_at', 0)) <= time.time()
 
 
+def discard_status(record):
+    if record['status'] == 'discarding' and not system.recorded_pid_alive(record, 'discard_pid'):
+        return 'discard_incomplete'
+    return record['status']
+
+
 def record_status(record, repo):
+    if record.get('cancel_requested_at'):
+        return discard_status(record), ''
     closed = external.display_status(record, repo)
     if closed:
         return closed, ''
@@ -135,6 +143,8 @@ def reconcile(queue, data, discovered=None, observations=None):
         candidates = [(k, t) for k, t in discovered.get(name, []) if k not in state]
         reservations = pending_reservations(project['repo'], state)
         for key, task in records + candidates:
+            if not task.get('cancel_requested_at') and selection.cancelled_request(task, state):
+                continue
             mode = queued_modes.get((project['repo'].lower(), key))
             if key not in state and mode is not None and mode != task.get('verification_mode', 'local'):
                 task = dict(task, verification_mode=mode)
@@ -236,6 +246,10 @@ def reconcile(queue, data, discovered=None, observations=None):
         for entry in entries + added:
             if entry['project'] != name:
                 continue
+            stopped = selection.cancelled_request(entry['task'], state)
+            if stopped:
+                entry.update(status=discard_status(stopped), reason='')
+                continue
             # A previous retry may have overwritten the queue after this reservation was saved.
             reserved = reservations.get(entry['id'])
             if reserved and entry['key'] != reserved[0] and entry['status'] not in ('starting', 'running'):
@@ -307,7 +321,7 @@ def snapshot(data):
     result = []
     position = 0
     for entry in queue['entries']:
-        if entry['status'] in ('done', 'cancelled'):
+        if entry['status'] in ('done', 'cancelled', 'discarded'):
             continue
         if entry['status'] == 'pending':
             position += 1

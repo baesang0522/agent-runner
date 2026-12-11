@@ -769,6 +769,19 @@ class CleanupGitTests(unittest.TestCase):
         self.assertEqual(self.state['coder']['head'], old['head'])
         self.invoke()
 
+    def test_cleanup_ignores_only_fully_discarded_rework(self):
+        stopped = self.state['rework'] = dict(self.state['coder'], rework=True, grant=1,
+                                              cancel_requested_at='2026-01-01T00:00:00Z')
+        self.task.update(grant=2, authorized_at='2026-01-02T00:00:00Z')
+        for status in ('discarding', 'discard_incomplete'):
+            stopped['status'] = status
+            with self.assertRaises(failures.Blocked):
+                self.invoke()
+            self.assertTrue(self.path.exists())
+        stopped['status'] = 'discarded'
+        self.invoke()
+        self.assertFalse(self.path.exists())
+
     def test_new_implementation_can_clean_shared_tree_after_old_limit(self):
         self.state['coder']['grant'] = 2
         old = dict(self.state['coder'], head='d' * 40, grant=1)
@@ -777,6 +790,16 @@ class CleanupGitTests(unittest.TestCase):
         self.invoke()
         self.assertFalse(self.path.exists())
         self.assertEqual(self.state['limit']['status'], 'blocked')
+
+    def test_discarded_rework_head_does_not_keep_superseded_grant_active(self):
+        self.state['coder']['grant'] = 2
+        old = self.state['old'] = dict(self.state['coder'], head='d' * 40, grant=1)
+        self.state['cancelled'] = dict(old, rework=True, head=self.head, status='discarded',
+                                       cancel_requested_at='2026-01-01T00:00:00Z')
+        self.task.update(grant=3, authorized_at='2026-01-02T00:00:00Z')
+        self.invoke()
+        self.assertFalse(self.path.exists())
+        self.assertEqual(storage.retired_coders(self.state), {'old', 'cancelled'})
 
     def test_unverified_rework_successor_cannot_bypass_cleanup_checks(self):
         old = self.state['coder']

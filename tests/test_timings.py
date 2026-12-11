@@ -10,6 +10,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests.initial_publication_fixture import initial_publication
+
 from agent_runner import cli
 from agent_runner.execution import approvals, codex, worker
 from agent_runner.github import lifecycle
@@ -34,6 +36,9 @@ class TimingTests(unittest.TestCase):
 
     def run_once(self, task, result=None, failure=None):
         with ExitStack() as stack:
+            if task['role'] == 'coder':
+                stack.enter_context(initial_publication())
+                stack.enter_context(patch.object(selection, 'validate'))
             for module, name, value in [(system, 'on_ac_power', True), (repository, 'prerequisites', None),
                                         (selection, 'candidates', iter([('work', task)])),
                                         (repository, 'prepare', self.root),

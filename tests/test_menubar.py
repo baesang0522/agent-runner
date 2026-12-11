@@ -19,6 +19,14 @@ from menubar import bridge
 
 
 class PanelMenuTests(unittest.TestCase):
+    def test_discard_requires_confirmation_and_dismiss_has_no_action(self):
+        view = Path(__file__).resolve().parents[1] / 'menubar/Features/Jobs/DetailView.swift'
+        action = view.read_text().split('private struct DiscardAction:', 1)[1].split('private struct ReviewDecision:', 1)[0]
+        self.assertIn('confirming = true', action)
+        self.assertIn('Button("돌아가기", role: .cancel) {}', action)
+        self.assertIn('Button("폐기", role: .destructive) { submit() }', action)
+        self.assertEqual(action.count('submit()'), 2)  # One submission site and its declaration.
+
     def test_more_menu_contains_only_guarded_quit_button(self):
         panel = Path(__file__).resolve().parents[1] / 'menubar/Features/Panel/PanelView.swift'
         menu = ('Menu { Button("메뉴바 앱 종료") { NSApp.terminate(nil) }'
@@ -661,6 +669,34 @@ class MenuBarTests(unittest.TestCase):
         self.assertTrue(job['retry_request'])
         self.assertIsNone(job['elapsed_seconds'])
         self.assertEqual(storage.load_state(self.state)['key'], record)
+
+    def test_discard_status_and_history_agree_even_when_worker_metric_is_done(self):
+        record = dict(role='coder', number=9, pr=10, status='running', started_at=storage.stamp())
+        timings.start_timing(self.state, 'key', record)
+        record.update(status='done', finished_at=storage.stamp())
+        timings.save_timing(self.state, record)
+        record.update(cancel_requested_at=storage.stamp(), worker_pid=1234567, codex_pid=2345678,
+                      worktree=str(self.state / 'worktrees' / 'issue-9'))
+        for saved, pid, expected, label in [
+            ('discarding', os.getpid(), 'discarding', '취소 중'),
+            ('discarding', None, 'discard_incomplete', '정리 미완료'),
+            ('discarding', 3456789, 'discard_incomplete', '정리 미완료'),
+            ('discard_incomplete', None, 'discard_incomplete', '정리 미완료'),
+            ('discarded', None, 'discarded', '취소 완료'),
+        ]:
+            with self.subTest(saved=saved, pid=pid):
+                record.update(status=saved, discard_pid=pid)
+                storage.save(self.state / 'state.json', {'key': record})
+                job, = self.snapshot()['tasks']
+                self.assertEqual(job['status'], expected)
+                run_id = None if expected == 'discarded' else record['timing']['run_id']
+                self.assertEqual(job['discard_run_id'], run_id)
+                self.assertIn('PR #10', job['discard_notice'])
+                if saved == 'discarding' and expected == 'discard_incomplete':
+                    for detail in ('1234567', '2345678', record['worktree'], '미확인', '다시 시도'):
+                        self.assertIn(detail, job['error'])
+                entry, = self.history('key')
+                self.assertEqual(entry['result'], label)
 
     def test_retry_request_takes_precedence_over_previous_failed_timing(self):
         record = dict(role='reviewer', number=12, status='running', stage='ci',
