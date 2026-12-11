@@ -2,6 +2,7 @@
 - 한국어로 설명하고 요청 범위만 변경한다.
 - main에서 개발하지 않는다. 관련 작업 브랜치를 사용한다.
 - 자체 검증: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+- Runner가 이 저장소의 작업을 CI 검증 모드로 인계하면 전체 unittest와 메뉴바 빌드는 필수 Actions에서 확인하고, 로컬에서는 변경 동작과 명시된 로컬 전용 검사를 검증한다.
 - 실행기 검증을 위해 대상 프로젝트 앱 테스트를 실행하지 않는다.
 - 저장소·기준 브랜치·필수 CI·테스트 명령·사용자 주소를 공통 코드에 고정하지 않는다.
 - 실제 설정 projects.json, .local/, 인증 정보와 업무 데이터는 커밋하지 않는다.

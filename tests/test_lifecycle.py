@@ -161,6 +161,46 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(system, 'run', return_value='[]'), self.assertRaises(failures.Blocked):
             verification.ci_gate(task())
 
+    def test_ci_mode_waits_for_required_action_of_reviewed_revision_before_merge(self):
+        context.PROJECT.update(verification_mode='ci', test_commands=['false # delegated'])
+        record = task(verification_mode='ci')
+        state = {'review': record}
+        checks = [dict(name=name, bucket='pass', link=f'https://github.com/{context.REPO}/actions/runs/1/job/2')
+                  for name in context.REQUIRED_CHECKS]
+        action = dict(head_sha=H, event='pull_request', status='completed', conclusion='success',
+                      pull_requests=[{'number': 10, 'head': {'sha': H}, 'base': {'sha': B}}])
+        merges = []
+
+        def api(path):
+            if path.endswith('/actions/runs/1'):
+                return action
+            if '/git/ref/' in path:
+                return {'object': {'sha': B}}
+            return pr()
+
+        def gh(*args):
+            if args[:3] == ('gh', 'pr', 'checks'):
+                return json.dumps(rollup)
+            self.assertEqual(args[:3], ('gh', 'pr', 'merge'))
+            merges.append(args)
+
+        with (patch.object(github, 'api', side_effect=api), patch.object(system, 'run', side_effect=gh),
+              patch.object(verification, 'verify_result'), patch.object(verification, 'review_gate'),
+              patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(verification, 'merged_pr', return_value=pr(True)), patch.object(worktrees, 'cleanup')):
+            for rollup, head, conclusion in (([], H, 'success'), ([dict(c, bucket='pending') for c in checks], H, ''),
+                                             (checks, 'other', 'success'), (checks, H, 'failure')):
+                action.update(head_sha=head, conclusion=conclusion)
+                with self.subTest(head=head, conclusion=conclusion), self.assertRaises(failures.Blocked):
+                    lifecycle.finalize(self.root, 'review', state)
+                self.assertEqual(merges, [])
+                self.assertNotIn('used_rework_attempts', record)
+            action.update(head_sha=H, conclusion='success')
+            lifecycle.finalize(self.root, 'review', state)
+        self.assertEqual(len(merges), 1)
+        self.assertIn(H, merges[0])
+        self.assertEqual(record['status'], 'done')
+
     def test_review_gate_requires_protection_and_all_thread_pages(self):
         protection = {'enforce_admins': {'enabled': True}, 'required_status_checks': {'strict': True,
                       'checks': [{'context': n, 'app_id': 15368} for n in ('Backend tests', 'Frontend tests')]}}
@@ -345,11 +385,18 @@ class LifecycleTests(unittest.TestCase):
     def test_pending_ci_releases_worker_and_reuses_review_after_restart(self):
         self.check_review_resume(network=False)
 
-    def check_review_resume(self, network):
+    def test_ci_mode_wait_resumes_without_local_suite_or_second_review(self):
+        self.check_review_resume(network=False, ci_mode=True)
+
+    def check_review_resume(self, network, ci_mode=False):
         original = pr()
         context.PROJECT['test_commands'] = ['test command']
         expected_checks = dict(head=H, base=B, commands={'setup': [], 'tests': ['test command']})
-        candidate = task(grant=7, review_verified=False, runner_checks=expected_checks)
+        candidate = task(grant=7, review_verified=False)
+        if ci_mode:
+            candidate['verification_mode'] = 'ci'
+        else:
+            candidate['runner_checks'] = expected_checks
         result = dict(outcome='done', verdict='clear', coverage='preserved', coverage_evidence='evidence',
                       report='review done', merge_title='fix: 오류 처리 보완')
         for remote_change in (None, 'head', 'base', 'permission', 'commands'):
@@ -395,7 +442,11 @@ class LifecycleTests(unittest.TestCase):
                         self.assertFalse(worker.queue.retry_ready(waiting))
                         worker.once(self.root)
                     self.assertTrue(waiting['review_completed'])
-                    self.assertEqual(waiting['runner_checks'], expected_checks)
+                    if ci_mode:
+                        self.assertNotIn('runner_checks', waiting)
+                        self.assertNotIn('used_rework_attempts', waiting)
+                    else:
+                        self.assertEqual(waiting['runner_checks'], expected_checks)
                     ci.assert_called_once()
                     current = remote
                     if remote_change == 'permission':
@@ -423,7 +474,7 @@ class LifecycleTests(unittest.TestCase):
                     self.assertEqual(saved['review_started_at'], waiting['review_started_at'])
                     agent.assert_called_once()
                     prepare.assert_called_once()
-                    if remote_change == 'commands':
+                    if remote_change == 'commands' and not ci_mode:
                         self.assertEqual(run_checks.call_count, 2)  # preflight and registered checks
                         self.assertEqual(saved['runner_checks']['commands']['tests'], ['new test command'])
                     else:

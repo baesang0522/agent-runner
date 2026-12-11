@@ -18,6 +18,29 @@
       "tools": [],
       "setup_commands": [],
       "test_commands": []
+    },
+    "agent-runner": {
+      "repo": "baesang0522/agent-runner",
+      "actor": "baesang0522",
+      "base_branch": "main",
+      "local_path": "/absolute/path/to/agent-runner",
+      "state_dir": "/absolute/path/to/agent-runner/.local/projects/agent-runner",
+      "verification_mode": "ci",
+      "required_checks": [
+        {
+          "name": "Runner tests",
+          "app_id": 15368
+        }
+      ],
+      "merge_method": "squash",
+      "auto_merge": true,
+      "tools": [],
+      "setup_commands": [],
+      "local_test_commands": [],
+      "test_commands": [
+        "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v",
+        "python3 menubar/build.py"
+      ]
     }
   }
 }

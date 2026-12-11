@@ -559,23 +559,23 @@ def execute_rework(root, key, state, path, slot):
             tx.update(edit_report=result['report'], edit_report_dir=record['report_dir'])
             tx.pop('verification_plan', None)
             if result.get('verification_plan') is not None:
-                tx.update(verification_plan=result['verification_plan'], verification_commands=runner_checks.commands(),
+                tx.update(verification_plan=result['verification_plan'], verification_commands=runner_checks.commands(record),
                           plan_targets=record['targets'])
             changes = result.get('changes')
         rework.commit(root, key, record, changes)
     rework.check_transaction(root, key, record)
-    pr = selection.rework_pr(record, refresh_base=not record.get('network_retry_at') and not runner_checks.enabled())
+    pr = selection.rework_pr(record, refresh_base=not record.get('network_retry_at') and not evidence.managed_checks(record))
     if retained := verification.retained_issue_number(record, pr):
         record['retained_issue'] = retained
     hook = rework.push_hook_state(path)
     rows = runner_checks.planned_rows(record)
-    if rows is None and not runner_checks.enabled():
+    if rows is None and not evidence.managed_checks(record):
         result = agent_result(root, key, state, path, slot, rework_phase='verify')
     else:
         resume_environment(record, path)
         check_push_target(path)
         tx.pop('failure', None)
-        registered = rows if rows is not None else runner_checks.command_rows(tx['commit'])
+        registered = rows if rows is not None else runner_checks.command_rows(record, tx['commit'])
         try:
             result = runner_checks.verify(root, key, state, path, slot, registered)
         except failures.Blocked as exc:
@@ -679,7 +679,7 @@ def integrate_initial(root, key, state, path, slot, base):
 def verify_initial_coder(root, key, state, path, slot):
     record = state[key]
     head = record.get('local_candidate')
-    if not runner_checks.enabled():
+    if not evidence.managed_checks(record):
         raise failures.Blocked('requirements', '이 구현의 등록된 필수 검증 명령을 복구해 주세요.')
     branch = f'codex/issue-{record["number"]}-local-agent'
     fetched = system.run('git', 'rev-parse', f'origin/{context.BASE}', cwd=path)
@@ -746,18 +746,21 @@ def verify_initial_coder(root, key, state, path, slot):
         if published['base'] != base:
             raise failures.Blocked('sha', 'PR 기준 반영 지연입니다. 게시부터 retry하세요.')
         selection.validate(record, state)
-        record.update(published)
+        evidence.record_publication(record, published)
 
 
 def verify_review_commands(root, key, state, path, slot):
     record = state[key]
-    if not runner_checks.enabled():
+    if not evidence.managed_checks(record):
         return
     record['stage'] = 'verify'
     with timings.timed_stage(root, record, 'verify'):
-        if not runner_checks.same_result(record, record['head'], record['base']):
-            runner_checks.preflight(root, key, state, path, slot)
-        runner_checks.registered(root, key, state, path, slot, record['head'], record['base'])
+        if evidence.needs_review_commands(record):
+            if not runner_checks.same_result(record, record['head'], record['base']):
+                runner_checks.preflight(root, key, state, path, slot)
+            runner_checks.registered(root, key, state, path, slot, record['head'], record['base'])
+        else:
+            runner_checks.committed_tree(root, record, path, record['head'])
         verification.verify_result(record, path)
     record['stage'] = 'review'
 
@@ -780,7 +783,7 @@ def execute_verified(root, key, state, slot):
     record['worktree'] = str(path)
     storage.save_task(root, key, record)
     if record['role'] == 'coder' and not record.get('rework') and (
-            runner_checks.enabled() or record.get('local_candidate')):
+            evidence.managed_checks(record) or record.get('local_candidate')):
         verify_initial_coder(root, key, state, path, slot)
         return
     if record['role'] == 'reviewer':
@@ -799,7 +802,7 @@ def execute_verified(root, key, state, slot):
                 storage.save_task(root, key, record)
     elif (record.get('transaction') or not checkpoint or checkpoint['base'] != record['base']
           or record.get('targets') != required
-          or (runner_checks.enabled() and not runner_checks.same_result(record, checkpoint['head'], record['base']))
+          or (evidence.managed_checks(record) and not runner_checks.same_result(record, checkpoint['head'], record['base']))
           or (not published and (checkpoint.get('setup_commands', []) != context.PROJECT.get('setup_commands', [])
                                  or checkpoint.get('push_hook') != rework.push_hook_state(path)))
           or evidence.problems(required, record.get('checks'), checkpoint['head'], published=published)):
@@ -807,7 +810,7 @@ def execute_verified(root, key, state, slot):
         record['targets'] = required
         record.pop('checks', None)
         with timings.timed_stage(root, record, record['role']):
-            if runner_checks.enabled() and record.get('transaction', {}).get('phase', 'edit') == 'edit':
+            if evidence.managed_checks(record) and record.get('transaction', {}).get('phase', 'edit') == 'edit':
                 runner_checks.preflight(root, key, state, path, slot)
             execute_rework(root, key, state, path, slot)
     with timings.timed_stage(root, record, 'verify'):
@@ -820,7 +823,11 @@ def execute_verified(root, key, state, slot):
                 check_push_target(path)
             else:
                 publish_rework(root, key, record)
-        record.update(verification.verify_result(record, path))
+        verified = verification.verify_result(record, path)
+        if record.get('rework'):
+            evidence.record_publication(record, verified)
+        else:
+            record.update(verified)
 
 
 def once(root, queue_id=None):
@@ -1043,7 +1050,7 @@ def once(root, queue_id=None):
                               and not evidence.missing_finding_review(record, state))
                     if not resume:
                         selection.validate(record, state)
-                    elif runner_checks.enabled() and not runner_checks.same_result(
+                    elif evidence.needs_review_commands(record) and not runner_checks.same_result(
                             record, record['head'], record['base']):
                         verify_review_commands(root, key, state, Path(record['worktree']), slot)
             if resume:

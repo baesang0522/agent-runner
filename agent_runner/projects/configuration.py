@@ -36,6 +36,11 @@ def load_config(path):
             raise ValueError('프로젝트 상태 경로가 겹친다.')
         roots.append(root)
         checks = project['required_checks']
+        mode = project.get('verification_mode', 'local')
+        if mode not in ('local', 'ci'):
+            raise ValueError('verification_mode는 local 또는 ci여야 한다.')
+        if mode == 'ci' and not checks:
+            raise ValueError('CI 검증 모드에는 필수 GitHub Actions 검사가 필요하다.')
         if (project.get('auto_merge', False) and not checks) or any(
                 not c.get('name') or c.get('app_id') != 15368 for c in checks):
             raise ValueError('자동 병합에는 프로젝트의 필수 GitHub Actions 검사 이름이 필요하다.')
@@ -45,7 +50,7 @@ def load_config(path):
             raise ValueError('지원하지 않는 병합 방식이다.')
         if not isinstance(project.get('auto_merge', False), bool):
             raise ValueError('auto_merge는 true 또는 false여야 한다.')
-        for field in ('setup_commands', 'test_commands', 'tools'):
+        for field in ('setup_commands', 'test_commands', 'local_test_commands', 'tools'):
             values = project.get(field, [])
             if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
                 raise ValueError(f'{field}는 문자열 목록이어야 한다.')

@@ -22,12 +22,12 @@ class RegisteredFailure(failures.Blocked):
 def planned_rows(record):
     tx = record['transaction']
     plan = tx.get('verification_plan')
-    configured = commands()
+    configured = commands(record)
     tests = configured['tests']
     if (not tests or tx.get('verification_commands') != configured or tx.get('plan_targets') != record['targets']
             or not isinstance(plan, list) or any(not cmd.strip() for cmd in tests + configured['setup'])):
         return None
-    registered = command_rows(tx['commit'])
+    registered = command_rows(record, tx['commit'])
     by_id = {row['id']: row for row in registered}
     rows = []
     for item in plan:
@@ -41,9 +41,9 @@ def planned_rows(record):
     return None if evidence.problems(record['targets'], rows, tx['commit']) else rows
 
 
-def command_rows(head):
+def command_rows(record, head):
     return [dict(id=f'command-{i}', command=command, head=head, status='passed', result='exit 0')
-            for i, command in enumerate(commands()['tests'], 1)]
+            for i, command in enumerate(commands(record)['tests'], 1)]
 
 
 def sandbox(path, cache=None, scratch=None):
@@ -75,10 +75,6 @@ exec git "$@"
     lease = [f'--force-with-lease={ref.split(":", 1)[1]}:{expected_remote}'] if expected_remote is not None else []
     return ['/bin/sh', '-ec', guard, 'dry-run', f'https://github.com/{context.REPO}.git', str(hooks),
             executable, 'push', '--dry-run', '--no-follow-tags', *lease, 'origin', ref]
-
-
-def enabled():
-    return bool(commands()['tests'])
 
 
 @contextmanager
@@ -283,7 +279,7 @@ def registered(root, key, state, path, slot, head, base, *, push_ref=None, push_
             (previous.get('push_ref'), previous.get('push_hook'), previous.get('push_remote'))
             == (push_ref, hook, push_remote)):
         return
-    configured = commands()
+    configured = commands(record)
     record.pop('runner_checks', None)
     storage.save_task(root, key, record)
     steps = configured_steps(configured)
@@ -312,7 +308,7 @@ def verify(root, key, state, path, slot, rows):
     tx = record['transaction']
     head = tx['commit']
     ref = f"{head}:refs/heads/codex/issue-{record['number']}-local-agent"
-    steps = configured_steps(commands()) + [('push', dry_run(path, ref))]
+    steps = configured_steps(commands(record)) + [('push', dry_run(path, ref))]
 
     def before_push():
         pr = selection.rework_pr(record)
@@ -323,10 +319,10 @@ def verify(root, key, state, path, slot, rows):
                                 check_tree=lambda: repository.check_rework_tree(root, record, head),
                                 before_push=before_push)
     logs = {step['argv'][-1]: step['log'] for step in results if step['kind'] == 'test'}
-    by_id = {row['id']: logs[row['command']] for row in command_rows(head)}
+    by_id = {row['id']: logs[row['command']] for row in command_rows(record, head)}
     for row in rows:
         row['result'] += f" / 최종 검사 exit 0 ({by_id[row.get('command_id', row['id'])]})"
-    record['runner_checks'] = dict(head=head, base=record['base'], commands=commands(), report_dir=str(folder))
+    record['runner_checks'] = dict(head=head, base=record['base'], commands=commands(record), report_dir=str(folder))
     record['report_dir'] = str(folder)
-    record['report'] = tx.get('edit_report', record.get('report', '')) + f'\n최종 검사 및 push dry-run 통과 {head} ({folder})'
-    return dict(tested_head=head, tests_passed=True, push_dry_run_passed=True, checks=rows)
+    record['report'] = tx.get('edit_report', record.get('report', '')) + f'\n로컬 검증 단계 및 push dry-run 통과 {head} ({folder})'
+    return dict(tested_head=head, tests_passed=bool(rows), push_dry_run_passed=True, checks=rows)

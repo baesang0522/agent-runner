@@ -84,6 +84,17 @@ class CommonRunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             project_config.load_config(self.config)
 
+    def test_ci_mode_requires_named_checks_even_for_review_only_projects(self):
+        project = self.data['projects']['one']
+        project.update(auto_merge=False, verification_mode='ci')
+        self.write()
+        self.assertEqual(project_config.load_config(self.config)['projects']['one']['verification_mode'], 'ci')
+        for mode, required in [('ci', []), ('typo', project['required_checks'])]:
+            project.update(verification_mode=mode, required_checks=required)
+            self.write()
+            with self.assertRaises(ValueError):
+                project_config.load_config(self.config)
+
     def test_global_queue_uses_separate_worker_processes(self):
         child=MagicMock(pid=os.getpid())
         child.wait.return_value=0

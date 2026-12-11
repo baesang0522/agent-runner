@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import time
 
-from agent_runner.execution import checks
+from agent_runner.execution import checks, evidence
 from agent_runner.github import client as github, rework, selection, verification
 from agent_runner.projects import context
 from agent_runner.runtime import errors as failures, state as storage, system
@@ -70,7 +70,9 @@ def publish(root, key, task, path, head, base, previous_remote):
             if selection.current_base() != base:
                 raise failures.Blocked('base_changed')
             title = task.get('initial_title') or system.run('git', 'show', '-s', '--format=%s', head, cwd=path)
-            results = '\n'.join(f'- `{cmd}` 통과' for group in checks.commands().values() for cmd in group)
+            results = '\n'.join(f'- `{cmd}` 통과' for group in checks.commands(task).values() for cmd in group)
+            if evidence.ci_mode(task):
+                results += '\n전체 검증은 필수 CI 대기 (' + ', '.join(context.REQUIRED_CHECKS) + ')'
             body = f'{task["report"]}\n\n## 러너 필수 검증\n\n커밋 `{head}`\n\n{results}\n\nCloses #{task["number"]}\n'
             with tempfile.TemporaryDirectory(prefix='agent-runner-pr-') as tmp:
                 file = Path(tmp) / 'body.md'

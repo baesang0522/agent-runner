@@ -300,7 +300,9 @@ def review_findings(prior, result, *, revision=None):
 
 def targets(task, state):
     required = {'project': 'AGENTS.md와 개발 문서의 필수 검증 및 pre-push 확인'}
-    for i, command in enumerate(context.PROJECT.get('test_commands', []), 1):
+    if ci_mode(task):
+        required['project'] = '로컬 전용 검증, 변경 동작의 회귀 근거와 pre-push 확인. 전체 검증은 CI 대기.'
+    for i, command in enumerate(commands(task)['tests'], 1):
         required[f'command-{i}'] = command
     recovered = {}
     for key, old in state.items():
@@ -335,13 +337,33 @@ def targets(task, state):
     return required
 
 
-def commands():
-    return dict(setup=context.PROJECT.get('setup_commands', []), tests=context.PROJECT.get('test_commands', []))
+def ci_mode(task):
+    return task.get('verification_mode') == 'ci'
+
+
+def commands(task=None):
+    field = 'local_test_commands' if task and ci_mode(task) else 'test_commands'
+    return dict(setup=context.PROJECT.get('setup_commands', []), tests=context.PROJECT.get(field, []))
+
+
+def managed_checks(task):
+    return ci_mode(task) or bool(commands(task)['tests'])
+
+
+def needs_review_commands(task):
+    return managed_checks(task) and any(commands(task).values())
+
+
+def record_publication(task, published):
+    task.update(published)
+    if ci_mode(task):
+        task['ci_verification'] = dict(status='pending', pr=published['pr'], head=published['head'],
+                                       base=published['base'], required=list(context.REQUIRED_CHECKS))
 
 
 def same_result(record, head, base):
     result = record.get('runner_checks', {})
-    return (result.get('head'), result.get('base'), result.get('commands')) == (head, base, commands())
+    return (result.get('head'), result.get('base'), result.get('commands')) == (head, base, commands(record))
 
 
 def problems(required, checks, head, *, published=False):
@@ -380,7 +402,7 @@ def verify(task, required, head, *, published=False):
     errors = problems(required, task.get('checks'), head, published=published)
     if task.get('targets') != required:
         errors.append('검증 대상 변경')
-    if not published and commands()['tests'] and not same_result(task, head, task.get('base')):
+    if not published and managed_checks(task) and not same_result(task, head, task.get('base')):
         errors.append('현재 head·base SHA의 러너 필수 검증 결과가 필요합니다.')
     if errors:
         raise failures.Blocked('tests', '\n'.join(errors))

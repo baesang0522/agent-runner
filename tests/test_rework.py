@@ -1221,6 +1221,46 @@ class ReworkTests(unittest.TestCase):
         context.PROJECT['setup_commands'] = ['new setup']
         self.assertIsNone(checks.planned_rows(record))
 
+    def test_ci_rework_verifies_conflict_and_regression_without_full_local_suite(self):
+        self.make_repo(conflict=True)
+        self.add_feedback()
+        context.PROJECT.update(verification_mode='ci', test_commands=['false # full suite', 'false # app build'])
+        key, task = self.candidate()[0]
+        self.assertEqual(task['verification_mode'], 'ci')
+        storage.save(self.root / 'state.json', self.state)
+        phases, steps = [], []
+
+        def execute(root, key, task, path, state, slot=None):
+            phase = task['rework_phase']
+            phases.append(phase)
+            self.assertIn('CI 전담 검사(로컬 실행 제외)', prompts.prompt(task, path))
+            if phase == 'edit':
+                (path / 'shared.txt').write_text('resolved\n')
+                return self.edit_result('shared.txt')
+            self.assertEqual(phase, 'verify')
+            self.assertIn('finding-1', task['targets'])
+            self.assertFalse(any(k.startswith('command-') for k in task['targets']))
+            self.assertEqual((path / 'shared.txt').read_text(), 'resolved\n')
+            return self.verified(path, task)
+
+        def run(root, key, state, slot, args, env, log, deadline):
+            argv = args[args.index('--') + 1:]
+            if '--dry-run' in argv:
+                steps.append('push')
+            else:
+                self.assertEqual(argv[1:4], ['-I', '-S', '-c'])
+                steps.append('preflight')
+            return 0
+
+        with self.local_transport(), patch.object(codex, 'supervised', side_effect=run):
+            self.run_worker(execute)
+        record = self.state[key]
+        self.assertEqual(record['status'], 'done', record.get('error'))
+        self.assertEqual(record['ci_verification']['head'], self.pr['head']['sha'])
+        self.assertEqual(record['ci_verification']['status'], 'pending')
+        self.assertEqual(phases, ['edit', 'verify'])
+        self.assertEqual(steps, ['preflight', 'push'])
+
     def test_runner_hands_over_only_files_then_tests_the_committed_head(self):
         self.make_repo(conflict=True)
         (self.repo / '.git/info/attributes').write_text('shared.txt conflict-marker-size=5\n')
