@@ -268,6 +268,41 @@ class MenuBarTests(unittest.TestCase):
         self.assertEqual(task['status'], 'retry_pending')
         self.assertNotIn('review_decision', task)
 
+    def test_detail_retries_legacy_review_once_without_a_decision(self):
+        record = self.pending()
+        del record['approval_proposal']
+        record.update(review_verified=True, review_completed=True)
+        storage.save(self.state / 'state.json', {'review': record})
+        opened, = self.snapshot()['tasks']
+        self.assertIsNone(opened['approval_request'])
+        self.assertTrue(opened['retry_request'])
+        self.assertEqual(self.request_retry(opened)[0], 0)
+        code, response = self.request_retry(opened)
+        self.assertEqual(code, 1)
+        self.assertIn('재시도 대기', response['error'])
+        history, = (self.state / 'history').glob('*.json')
+        self.assertEqual(json.loads(history.read_text()), record)
+        queued = storage.load_state(self.state)['review']
+        self.assertEqual(queued['status'], 'retry_pending')
+        for field in ('review_verified', 'review_completed', 'review_decision', 'decisions'):
+            self.assertNotIn(field, queued)
+
+    def test_legacy_detail_retry_refuses_new_valid_approval_request(self):
+        record = self.pending()
+        legacy = dict(record, approval_proposal=self.proposal)
+        storage.save(self.state / 'state.json', {'review': legacy})
+        opened, = self.snapshot()['tasks']
+        self.assertTrue(opened['retry_request'])
+        storage.save(self.state / 'state.json', {'review': record})
+        code, response = self.request_retry(opened)
+        self.assertEqual(code, 1)
+        self.assertIn('승인', response['error'])
+        self.assertEqual(storage.load_state(self.state)['review'], record)
+        self.assertFalse((self.state / 'history').exists())
+        current, = self.snapshot()['tasks']
+        self.assertIsNone(current['retry_request'])
+        self.assertEqual(current['approval_request']['options'], approvals.ACTIONS)
+
     def repository(self, remote='git@github.com:example/new.git'):
         folder = self.root / 'source'
         folder.mkdir()

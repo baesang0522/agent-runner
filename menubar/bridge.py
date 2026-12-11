@@ -105,12 +105,12 @@ def execution_status(root, record):
     return status, metric
 
 
-def retry_offer(record, displayed):
+def retry_offer(record, displayed, approval_request):
     if (record.get('role') not in ('coder', 'reviewer') or displayed not in ('blocked', 'interrupted')
             or record.get('status') not in ('blocked', 'running')):
         return None, None
-    if approvals.waiting(record):
-        return None, None  # The approval controls or legacy review notice explain the next step.
+    if approval_request:
+        return None, None
     failure = record.get('environment_failure') if record.get('reason') == 'environment' else None
     if failure and failure.get('probe') != 'ps_exec':
         return None, '환경 복구 후 CLI의 retry --environment-fix에 조치와 확인 결과를 입력해 줘.'
@@ -132,10 +132,11 @@ def retry_job(config, identifier, request):
             if current_key != key:
                 continue
             status, _ = execution_status(root, record)
-            offer, notice = retry_offer(record, external.display_status(record, repo) or status)
+            approval_request = approvals.request(key, record)
+            offer, notice = retry_offer(record, external.display_status(record, repo) or status, approval_request)
             if offer == request:
                 return
-            if approvals.waiting(record):
+            if approval_request:
                 raise ValueError('작업 상세에서 승인 요청 안내를 확인해 줘.')
             if notice:
                 raise ValueError(notice)
@@ -177,13 +178,14 @@ def snapshot(path):
                 if report_dir and not Path(report_dir).resolve().is_relative_to((root / 'reports').resolve()):
                     report_dir = None
                 displayed = external.display_status(record, project['repo']) or status
-                retry_request, retry_notice = retry_offer(record, displayed)
+                approval = approvals.display(key, record) if displayed == 'blocked' else {}
+                retry_request, retry_notice = retry_offer(record, displayed, approval.get('approval_request'))
                 tasks.append({
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
                     'retry_request': retry_request, 'retry_notice': retry_notice,
                     'requested_model': record.get('requested_model'),
                     'role': role, 'status': displayed,
-                    **(approvals.display(key, record) if displayed == 'blocked' else {}),
+                    **approval,
                     'decision_history': decisions.get(pr, []),
                     'progress': None if key in reviewed else queue.progress(record, displayed),
                     'review_report': review_detail(record),
