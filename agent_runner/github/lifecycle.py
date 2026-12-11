@@ -68,6 +68,7 @@ def finalize(root, key, state):
                 raise failures.Blocked('policy')
             latest = github.api(f'repos/{context.REPO}/pulls/{task['number']}')
             selection.check_review_revision(task, latest, live=True)
+            verification.check_retained_issue(task, latest, task['head'])
             title = task.get('merge_title', '')
             if context.MERGE_METHOD != 'rebase' and not re.fullmatch(r'(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^\r\n)]+\))?!?: [^\r\n]+', title):
                 raise failures.Blocked('policy')
