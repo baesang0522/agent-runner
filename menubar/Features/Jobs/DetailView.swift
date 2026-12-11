@@ -4,19 +4,20 @@ import SwiftUI
 struct DetailView: View {
     @ObservedObject var store: Store
     let original: Job
-    var currentJob: Job? { store.jobs.first { $0.id == original.id } }
-    var job: Job { currentJob ?? original }
     private final class RetrySubmission: ObservableObject {
         @Published var sending = false
-        @Published var acceptedRequest: String?
+        @Published var acceptedRequests: [String: String] = [:]
         @Published var error: String?
     }
     @StateObject private var submission = RetrySubmission()
     var body: some View {
+        let current = original.currentDetail(in: store.jobs)
+        let job = current ?? original
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(job.project) · \(job.title)").font(.title2.bold())
-                Text(job.isServiceNotice ? statusName(job) : "\(statusName(job)) · \(stageName(job.stage)) · \(duration(job.elapsedSeconds))")
+                if current == nil { Text("이전 실행의 상태").font(.headline) }
+                Text(job.isServiceNotice ? statusName(job) : "\(job.detailResult ?? statusName(job)) · \(stageName(job.stage)) · \(duration(job.elapsedSeconds))")
                 if let external = job.external {
                     Text("\(external.kind == "pulls" ? "PR" : "Issue") #\(external.number) · \(external.status == "external_merged" ? "병합 확인" : statusName(external.status)) · 마지막 확인 \(external.checkedTime)")
                         .font(.callout).foregroundStyle(.secondary)
@@ -27,76 +28,121 @@ struct DetailView: View {
                 HStack {
                     if let link = job.issueUrl, let url = URL(string: link) { Link("Issue 열기", destination: url) }
                     if let link = job.prUrl, let url = URL(string: link) { Link("PR 열기", destination: url) }
-                    if let directory = job.reportDir {
-                        Button("로그 폴더 열기") { NSWorkspace.shared.open(URL(fileURLWithPath: directory, isDirectory: true)) }
-                    }
                 }
                 if job.externallyClosed, let execution = job.executionStatus {
                     Text("당시 실행 결과 · \(execution == "blocked" ? "중단" : statusName(execution))").font(.headline)
                 }
-                if !job.reason.isEmpty { Text(job.reason).foregroundStyle(job.needsAttention ? Color.orange : Color.primary) }
-                if !job.error.isEmpty { Text(job.error).font(.callout).textSelection(.enabled) }
-                if let request = currentJob?.retryRequest {
-                    if request == submission.acceptedRequest {
+                if !job.reason.isEmpty && job.status != "retry_pending" { Text(job.reason).foregroundStyle(job.needsAttention ? Color.orange : Color.primary) }
+                if let current, let request = current.retryRequest {
+                    if request == submission.acceptedRequests[current.id] {
                         Text("재시도 대기")
                     } else {
-                        Button("재시도") { retry(request) }.disabled(submission.sending)
+                        Button("재시도") { retry(current.id, request: request) }.disabled(submission.sending)
                     }
                 }
-                if let notice = currentJob?.retryNotice { Text(notice) }
+                if let notice = current?.retryNotice { Text(notice) }
                 if let error = submission.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
                 if job.timingWarning { Text("시간 기록이 불완전할 수 있어.").foregroundStyle(.primary) }
-                if !job.isServiceNotice {
-                    Divider()
-                    Text("단계별 시간").font(.headline)
-                    if job.stages.isEmpty { Text("시간 측정 도입 전 기록이거나 아직 측정값이 없어.").foregroundStyle(.secondary) }
-                    ForEach(Array(job.stages.enumerated()), id: \.offset) { _, stage in
-                        HStack { Text(stageName(stage.name)); Spacer(); Text(duration(stage.elapsedSeconds)).monospacedDigit(); Text(statusName(stage.status)).foregroundStyle(.secondary) }
+                if job.isServiceNotice {
+                    if !job.error.isEmpty { Text(job.error).textSelection(.enabled) }
+                    if !job.report.isEmpty { Text(job.report).textSelection(.enabled) }
+                } else {
+                    HistoryView(jobID: job.id, updatedAt: store.updatedAt)
+                        .id(job.id)
+                    DisclosureGroup("단계별 시간") {
+                        if job.stages.isEmpty { Text("기록된 측정값이 없어.").foregroundStyle(.secondary) }
+                        ForEach(Array(job.stages.enumerated()), id: \.offset) { _, stage in
+                            HStack { Text(stageName(stage.name)); Spacer(); Text(duration(stage.elapsedSeconds)).monospacedDigit(); Text(statusName(stage.status)).foregroundStyle(.secondary) }
+                        }
                     }
                 }
-                if let review = job.reviewReport {
-                    Text("리뷰 지적").font(.headline)
-                    Text(review).textSelection(.enabled)
-                }
-                if let evidence = job.coverageEvidence {
-                    Text("검증 근거").font(.headline)
-                    Text(evidence).textSelection(.enabled)
-                }
                 if let decisions = job.decisionHistory, !decisions.isEmpty {
-                    Text("사용자 결정 이력").font(.headline)
-                    ForEach(decisions, id: \.request) { decision in
-                        Text("\(decision.at) · \(decision.action) · \(decision.proposal.change)\n\(decision.scope)\nhead \(decision.head) · base \(decision.base)")
-                            .textSelection(.enabled)
+                    DisclosureGroup("사용자 결정 이력") {
+                        ForEach(decisions, id: \.request) { decision in
+                            Text("\(decision.at) · \(decision.action) · \(decision.proposal.change)\n\(decision.scope)\nhead \(decision.head) · base \(decision.base)")
+                                .textSelection(.enabled)
+                        }
                     }
                 }
                 if let notice = job.approvalNotice { Text(notice) }
-                if let request = job.approvalRequest {
+                if let request = current?.approvalRequest {
                     ReviewDecision(store: store, jobID: job.id, request: request)
                         .id(job.id + request.id)
-                }
-                if !job.report.isEmpty {
-                    Divider()
-                    Text("수행 결과").font(.headline)
-                    Text(job.report).font(.callout).textSelection(.enabled)
                 }
             }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(minWidth: 640, minHeight: 480)
     }
 
-    private func retry(_ request: String) {
-        guard !submission.sending, submission.acceptedRequest != request else { return }
+    private func retry(_ jobID: String, request: String) {
+        guard !submission.sending, submission.acceptedRequests[jobID] != request else { return }
         submission.sending = true
         submission.error = nil
-        let arguments = ["retry", "--id", original.id, "--request", request]
+        let arguments = ["retry", "--id", jobID, "--request", request]
         Task {
             do {
                 _ = try await Task.detached { try Backend.request(arguments) }.value
-                submission.acceptedRequest = request
+                submission.acceptedRequests[jobID] = request
             } catch {
                 submission.error = error.localizedDescription
             }
             submission.sending = false
             store.refreshAfterRetry()
+        }
+    }
+}
+
+private struct HistoryView: View {
+    let jobID: String
+    let updatedAt: Date?
+    private final class Content: ObservableObject {
+        @Published var history: JobHistory?
+        @Published var error: String?
+    }
+    @StateObject private var content = Content()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("작업 이력").font(.headline)
+            if let error = content.error { Text(error).foregroundStyle(.secondary) }
+            if let history = content.history {
+                if let warning = history.warning { Text(warning).foregroundStyle(.secondary) }
+                ForEach(history.entries.reversed()) { entry in
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !entry.at.isEmpty { Text(entry.at).font(.caption) }
+                            if let stage = entry.stage, !stage.isEmpty { Text(stageName(stage)).font(.caption) }
+                            if !entry.detail.isEmpty { Text(entry.detail).textSelection(.enabled) }
+                            ForEach(entry.logs.keys.sorted(), id: \.self) { label in
+                                if let path = entry.logs[label] {
+                                    Button("\(label) 열기") {
+                                        NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+                                    }
+                                }
+                            }
+                            if entry.logs.isEmpty { Text("연결된 로그 폴더가 없어.").foregroundStyle(.secondary) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(entry.phase) · \(entry.result)")
+                            if !entry.summary.isEmpty {
+                                Text(entry.summary).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                        }
+                    }
+                }
+            } else if content.error == nil { ProgressView() }
+        }.task(id: updatedAt) {
+            let id = jobID
+            do {
+                let value = try await Task.detached {
+                    try Backend.decode(JobHistory.self, from: Backend.request(["history", "--id", id]))
+                }.value
+                guard !Task.isCancelled else { return }
+                content.history = value
+                content.error = nil
+            } catch {
+                if !Task.isCancelled { content.error = error.localizedDescription }
+            }
         }
     }
 }

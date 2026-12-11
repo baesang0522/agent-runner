@@ -4,13 +4,15 @@ import Foundation
     static func main() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        func job(role: String, status: String, progress: String? = nil,
+        func job(role: String, status: String, progress: String? = nil, id: String = "test",
+                 project: String = "demo", number: Int? = nil,
                  retryRequest: String? = nil, retryNotice: String? = nil) throws -> Job {
             var fields: [String: Any] = [
-                "id": "test", "project": "demo", "repo": "example/project", "role": role,
+                "id": id, "project": project, "repo": "example/project", "role": role,
                 "status": status, "stage": "scan", "reason": "", "error": "", "report": "",
                 "timingWarning": false, "stages": []
             ]
+            fields["number"] = number
             fields["progress"] = progress
             fields["retry_request"] = retryRequest
             fields["retry_notice"] = retryNotice
@@ -49,6 +51,20 @@ import Foundation
             let normal = try job(role: "coder", status: state, progress: "진행 표시")
             assert(!normal.needsAttention && statusName(normal) == "진행 표시")
         }
+        let old = try job(role: "reviewer", status: "blocked", id: "demo:old", number: 10)
+        let latest = try job(role: "reviewer", status: "done", id: "demo:new", number: 10)
+        let ambiguous = try job(role: "reviewer", status: "done", id: "demo:closed", number: 10)
+        assert(old.currentDetail(in: [latest, ambiguous]) == nil)
+        let otherProject = try job(role: "reviewer", status: "blocked", id: "other:key", project: "other", number: 10)
+        let otherRole = try job(role: "coder", status: "blocked", number: 10)
+        assert(old.currentDetail(in: [otherProject, otherRole, latest])?.id == latest.id)
+        assert(old.currentDetail(in: [old, latest])?.id == old.id)
+        assert(old.currentDetail(in: [otherProject, otherRole]) == nil)
+        let replacement = try job(role: "reviewer", status: "blocked", id: "demo:retry", number: 10,
+                                  retryRequest: "initial")
+        let retryTarget = old.currentDetail(in: [otherProject, replacement])
+        assert(retryTarget?.id == "demo:retry" && retryTarget?.retryRequest == "initial")
+        assert(old.currentDetail(in: [replacement, ambiguous]) == nil)
         let queuedData = try JSONSerialization.data(withJSONObject: [
             "id": "example/project:issue-1:2", "project": "demo", "repo": "example/project",
             "number": 1, "role": "coder", "status": "pending", "stage": "coder", "position": 1, "reason": ""
