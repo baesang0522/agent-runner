@@ -2,12 +2,14 @@ import Foundation
 
 @main struct JobStatusChecks {
     static func main() throws {
-        func job(role: String, status: String, progress: String? = nil) throws -> Job {
+        func job(role: String, status: String, progress: String? = nil, id: String = "test",
+                 project: String = "demo", number: Int? = nil) throws -> Job {
             var fields: [String: Any] = [
-                "id": "test", "project": "demo", "repo": "example/project", "role": role,
+                "id": id, "project": project, "repo": "example/project", "role": role,
                 "status": status, "stage": "scan", "reason": "", "error": "", "report": "",
                 "timingWarning": false, "stages": []
             ]
+            fields["number"] = number
             fields["progress"] = progress
             return try JSONDecoder().decode(Job.self, from: JSONSerialization.data(withJSONObject: fields))
         }
@@ -43,6 +45,15 @@ import Foundation
             let stopped = try job(role: "coder", status: state)
             assert(statusName(stopped) == title && stopped.needsAttention == (state == "discard_incomplete"))
         }
+        let old = try job(role: "reviewer", status: "blocked", id: "demo:old", number: 10)
+        let latest = try job(role: "reviewer", status: "done", id: "demo:new", number: 10)
+        let ambiguous = try job(role: "reviewer", status: "done", id: "demo:closed", number: 10)
+        assert(old.currentDetail(in: [latest, ambiguous]) == nil)
+        let otherProject = try job(role: "reviewer", status: "blocked", id: "other:key", project: "other", number: 10)
+        let otherRole = try job(role: "coder", status: "blocked", number: 10)
+        assert(old.currentDetail(in: [otherProject, otherRole, latest])?.id == latest.id)
+        assert(old.currentDetail(in: [old, latest])?.id == old.id)
+        assert(old.currentDetail(in: [otherProject, otherRole]) == nil)
         let queuedData = try JSONSerialization.data(withJSONObject: [
             "id": "example/project:issue-1:2", "project": "demo", "repo": "example/project",
             "number": 1, "role": "coder", "status": "pending", "stage": "coder", "position": 1, "reason": ""
