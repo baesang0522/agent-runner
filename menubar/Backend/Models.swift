@@ -54,6 +54,8 @@ struct Job: Decodable, Identifiable, Sendable {
     let coverageEvidence: String?
     let approvalRequest: ApprovalRequest?
     let approvalNotice: String?
+    let retryRequest: String?
+    let retryNotice: String?
     let decisionHistory: [UserDecision]?
     let executionStatus: String?
     let status: String

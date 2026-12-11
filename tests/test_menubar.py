@@ -50,6 +50,93 @@ class MenuBarTests(unittest.TestCase):
         with patch.object(bridge, 'service_status', return_value='ready'):
             return bridge.snapshot(self.config)
 
+    def request_retry(self, job):
+        args = ['bridge', '--config', str(self.config), 'retry', '--id', job['id'],
+                '--request', job['retry_request']]
+        with patch('sys.argv', args), redirect_stdout(io.StringIO()) as output:
+            code = bridge.main()
+        return code, json.loads(output.getvalue())
+
+    def test_detail_retry_resumes_exact_project_and_step_only_once(self):
+        key = 'issue-7:retry:verify'
+        record = dict(role='coder', number=7, status='blocked', reason='tests', local_candidate='sha',
+                      checkpoint={'head': 'sha', 'base': 'base'}, runner_checks={'head': 'sha'},
+                      used_rework_attempts=2, report='검증 보고')
+        second = self.root / 'second'
+        second.mkdir()
+        self.data['projects']['second'] = dict(self.project, repo='example/second', state_dir=str(second))
+        storage.save(self.config, self.data)
+        for folder in (self.state, second):
+            storage.save(folder / 'state.json', {key: record})
+        queue.synchronize(self.data)
+        job = next(task for task in self.snapshot()['tasks'] if task['project'] == 'second')
+        self.assertTrue(job['retry_request'])
+        with patch.object(worker, 'recovery_target', return_value={}) as recover:
+            self.assertEqual(self.request_retry(job)[0], 0)
+            self.assertEqual(recover.call_args.args[0], second)
+        queued = storage.load_state(second)[key]
+        self.assertEqual(queued['status'], 'retry_pending')
+        for field in ('local_candidate', 'checkpoint', 'runner_checks', 'used_rework_attempts', 'report'):
+            self.assertEqual(queued[field], record[field])
+        self.assertEqual(storage.load_state(self.state)[key], record)
+        refreshed = next(task for task in self.snapshot()['tasks'] if task['id'] == job['id'])
+        self.assertEqual(refreshed['status'], 'retry_pending')
+        self.assertIsNone(refreshed['retry_request'])
+        code, response = self.request_retry(job)
+        self.assertEqual(code, 1)
+        self.assertTrue(response['error'])
+        self.assertEqual(storage.load_state(second)[key], queued)
+        entry, = (e for e in queue.read(self.common)['entries'] if e['project'] == 'second')
+        self.assertEqual((entry['key'], entry['status'], entry['steps']), (key, 'pending', [key]))
+        history, = (second / 'history').glob('*.json')
+        self.assertEqual(json.loads(history.read_text()), record)
+        # Another attempt already ran and failed while the old detail was open.
+        storage.save(second / 'state.json', {key: dict(queued, status='blocked')})
+        self.assertEqual(self.request_retry(job)[0], 1)
+        self.assertEqual(list((second / 'history').glob('*.json')), [history])
+
+    def test_detail_retry_rechecks_live_state_and_special_procedures(self):
+        key = 'pr-7:review'
+        record = dict(role='reviewer', number=7, status='blocked')
+        storage.save(self.state / 'state.json', {key: record})
+        opened, = self.snapshot()['tasks']
+        self.assertTrue(opened['retry_request'])
+        closed = dict(repo='example/project', kind='pulls', number=7, status='pr_closed', checked_at='now')
+        manual = dict(probe='manual', action='복구 결과 확인')
+        for changed, hint in (
+            (dict(record, status='running', worker_pid=os.getpid()), None),
+            (dict(record, status='done'), None),
+            (dict(record, status='retry_pending'), None),
+            (dict(record, external=closed), None),
+            (dict(record, role='service'), None),
+            (dict(record, reason='environment', environment_failure=manual), '--environment-fix'),
+            (self.pending(), '승인'),
+        ):
+            with self.subTest(changed=changed):
+                storage.save(self.state / 'state.json', {key: changed})
+                current, = self.snapshot()['tasks']
+                self.assertIsNone(current['retry_request'])
+                if hint == '--environment-fix':
+                    self.assertIn(hint, current['retry_notice'])
+                if hint == '승인':
+                    self.assertEqual(current['approval_request']['options'], approvals.ACTIONS)
+                code, response = self.request_retry(opened)
+                self.assertEqual(code, 1)
+                self.assertTrue(response['error'])
+                if hint:
+                    self.assertIn(hint, response['error'])
+                self.assertEqual(storage.load_state(self.state)[key], changed)
+                self.assertFalse((self.state / 'history').exists())
+
+    def test_detail_retry_refuses_step_replaced_while_open(self):
+        record = dict(role='coder', number=7, status='blocked', started_at='1')
+        storage.save(self.state / 'state.json', {'old': record})
+        opened, = self.snapshot()['tasks']
+        state = {'old': record, 'new': dict(record, status='done', started_at='2')}
+        storage.save(self.state / 'state.json', state)
+        self.assertEqual(self.request_retry(opened)[0], 1)
+        self.assertEqual(storage.load_state(self.state), state)
+
     def test_legacy_request_requires_a_new_review_and_cannot_be_approved(self):
         record = dict(role='reviewer', number=7, status='blocked', reason='requirements',
                       coverage='approval_required', finished_at='old', head='head', base='base',
@@ -263,6 +350,7 @@ class MenuBarTests(unittest.TestCase):
         with patch.object(system, 'pid_alive', return_value=False):
             job = self.snapshot()['tasks'][0]
         self.assertEqual(job['status'], 'interrupted')
+        self.assertTrue(job['retry_request'])
         self.assertIsNone(job['elapsed_seconds'])
         self.assertEqual(storage.load_state(self.state)['key'], record)
 
