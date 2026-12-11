@@ -70,7 +70,7 @@ def retained_issue_number(task, pr):
     return task.get('retained_issue') or (issue if issue and tracks_open_issue(pr.get('body'), issue) else None)
 
 
-def check_retained_issue(task, pr, head):
+def check_retained_issue(task, pr, head, *, path=None):
     issue = retained_issue_number(task, pr)
     if issue is None:
         return False
@@ -83,13 +83,27 @@ def check_retained_issue(task, pr, head):
           closingIssuesReferences(first:100){nodes{number repository{nameWithOwner}} pageInfo{hasNextPage}}}
       }}'''
     owner, repo = context.REPO.split('/')
-    data = json.loads(system.run('gh', 'api', 'graphql', '-f', f'query={query}',
-                                 '-f', f'owner={owner}', '-f', f'repo={repo}',
-                                 '-F', f'pr={pr["number"]}', '-F', f'issue={issue}'))['data']['repository']
-    view, linked = data['pullRequest'], data['issue']
-    if (view['number'], view['headRefOid'], view['baseRefOid'], view['state']) != (
-            pr['number'], pr['head']['sha'], task['base'], 'OPEN'):
+    expected = pr['head']['sha']
+    after_push = path is not None and head == expected == task.get('push_head') and task['head'] != head
+    for delay in (0, 1, 2, 4):
+        if delay:
+            time.sleep(delay)
+            if selection.current_base() != task['base']:
+                raise failures.Blocked('base_changed')
+            if remote_branch_head(path, pr['head']['ref']) != head:
+                raise failures.Blocked('sha', 'Issue 연결 확인 중 원격 브랜치가 달라졌습니다.')
+        data = json.loads(system.run('gh', 'api', 'graphql', '-f', f'query={query}',
+                                     '-f', f'owner={owner}', '-f', f'repo={repo}',
+                                     '-F', f'pr={pr["number"]}', '-F', f'issue={issue}'))['data']['repository']
+        view, linked = data['pullRequest'], data['issue']
+        if (view['number'], view['baseRefOid'], view['state']) == (pr['number'], task['base'], 'OPEN'):
+            if view['headRefOid'] == expected:
+                break
+            if after_push and view['headRefOid'] == task['head']:
+                continue
         raise failures.Blocked('sha', 'Issue 연결을 확인하는 동안 PR 상태·head·base가 달라졌습니다.')
+    else:
+        raise failures.GitHubConnectionError('푸시됐지만 GitHub의 Issue 연결 조회에 새 HEAD가 아직 반영되지 않았습니다.')
     closing = view['closingIssuesReferences']
     if (linked is None or linked['number'] != issue or linked['state'] != 'OPEN'
             or not tracks_open_issue(view['body'], issue) or closing['pageInfo']['hasNextPage']
@@ -122,7 +136,7 @@ def verify_result(task, path):
                 system.run('git', 'merge-base', '--is-ancestor', ancestor, head, cwd=path)
         elif head != pr['head']['sha']:
             raise RuntimeError('로컬 HEAD와 PR 원격 HEAD가 다르다.')
-        if not check_retained_issue(task, pr, head) and not re.search(
+        if not check_retained_issue(task, pr, head, path=path) and not re.search(
                 rf'(?im)\bcloses\s+#{task["number"]}\b', pr.get('body') or ''):
             raise RuntimeError('PR 본문의 Issue 연결을 확인하지 못했다.')
         return {'pr': pr['number'], 'head': pr['head']['sha'], 'base': pr['base']['sha']}

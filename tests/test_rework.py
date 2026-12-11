@@ -3083,6 +3083,29 @@ Path("too-late").touch()
             self.assertEqual(caught.exception.code, reason)
             self.assertNotIn('github_check', task)
 
+    def test_retained_issue_retries_only_lagging_previous_head_after_push(self):
+        self.pr['body'] = 'Refs #9'
+        old, third = 'b' * 40, 'c' * 40
+        head, base = self.pr['head']['sha'], self.pr['base']['sha']
+        task = dict(role='coder', number=9, pr=10, rework=True, base=base, head=old, push_head=head)
+        with (patch.object(system, 'run', side_effect=[self.github_issue_reference(head=old),
+                                                      self.github_issue_reference()]) as run,
+              patch.object(verification.time, 'sleep') as sleep,
+              patch.object(verification, 'remote_branch_head', return_value=head) as remote,
+              patch.object(selection, 'current_base', return_value=base)):
+            self.assertTrue(verification.check_retained_issue(task, self.pr, head, path=self.path))
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(all(call.args[:3] == ('gh', 'api', 'graphql') for call in run.call_args_list))
+        sleep.assert_called_once_with(1)
+        remote.assert_called_once_with(self.path, self.pr['head']['ref'])
+        self.assertEqual(task['github_check']['head'], head)
+        with (patch.object(system, 'run', return_value=self.github_issue_reference(head=third)) as run,
+              patch.object(verification.time, 'sleep') as sleep, self.assertRaises(failures.Blocked) as blocked):
+            verification.check_retained_issue(task, self.pr, head, path=self.path)
+        self.assertEqual(blocked.exception.code, 'sha')
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
     def test_failed_tests_resume_clean_local_commit_and_require_new_checks(self):
         self.make_repo()
         key, _ = self.candidate()[0]

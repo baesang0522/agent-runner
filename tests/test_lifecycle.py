@@ -213,6 +213,22 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 'permission')
         run.assert_not_called()
 
+    def test_retained_issue_blocks_merge_methods_and_closing_squash_titles(self):
+        for method, title in (('merge', 'fix: keep open'), ('rebase', 'fix: keep open'),
+                              ('squash', 'fix(module): Fixes #9'),
+                              ('squash', 'fix(module): resolve: example/project#9')):
+            record = task(retained_issue=9, merge_title=title)
+            with (self.subTest(method=method, title=title), patch.object(context, 'MERGE_METHOD', method),
+                  patch.object(github, 'api', return_value=pr()),
+                  patch.object(selection, 'check_review_revision'),
+                  patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'),
+                  patch.object(verification, 'review_gate'),
+                  patch.object(verification, 'check_retained_issue', return_value=True),
+                  patch.object(system, 'run') as run, self.assertRaises(failures.Blocked) as blocked):
+                lifecycle.finalize(self.root, 'review', {'review': record})
+            self.assertEqual(blocked.exception.code, 'policy')
+            run.assert_not_called()
+
     def test_base_advancing_after_ci_blocks_merge_even_with_cached_pr_base(self):
         with patch.object(github, 'api', side_effect=[pr(), pr(), {'object': {'sha': 'd' * 40}}]), \
                 patch.object(verification, 'verify_result'), patch.object(verification, 'ci_gate'), \
