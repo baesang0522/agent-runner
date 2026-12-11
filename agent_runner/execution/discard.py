@@ -139,7 +139,7 @@ def remove_tree(root, key, state, data):
     if coder and system.run('git', 'for-each-ref', '--format=%(objectname)', ref, cwd=repo):
         if not task.get('discard_branch_head') or any('branch ' + ref in x for x in remaining.values()):
             raise ValueError(f'브랜치 소유권을 확인할 수 없어. {branch}')
-        system.run('git', 'update-ref', '-d', ref, task['discard_branch_head'], cwd=repo)
+        system.run('git', 'update-ref', '--no-deref', '-d', ref, task['discard_branch_head'], cwd=repo)
 
 
 def remote_notice(task):
@@ -171,6 +171,8 @@ def discard(data, project, key, run_id):
         if task['status'] == 'discarding' and system.recorded_pid_alive(task, 'discard_pid'):
             return '취소 중이야. 작업 상세에서 결과를 확인해 줘.'
         if not task.get('cancel_requested_at'):
+            if not task.get('cooperative_cancel') and system.recorded_pid_alive(task, 'worker_pid'):
+                raise ValueError('이 worker는 업데이트 전에 시작돼 취소 요청을 읽을 수 없어. 기존 실행이 끝난 뒤 결과를 확인해 줘.')
             target = Path(task.get('worktree', ''))
             if target.parent == root / 'worktrees' and target.resolve() == target and target.is_dir():
                 info = target.stat()
@@ -191,7 +193,9 @@ def discard(data, project, key, run_id):
             time.sleep(0.1)
         with storage.locked(root, wait=True), ExitStack() as locks:
             state = storage.load_state(root)
-            task = state[key]
+            task = state.get(key, {})
+            if task.get('timing', {}).get('run_id') != run_id or not task.get('cancel_requested_at'):
+                return '실행 기록이 바뀌었어. 변경된 대상의 파일과 상태를 보존했어.'
             if task['status'] != 'discarded':
                 for resource in storage.task_resources(task, state):
                     locks.enter_context(storage.locked(root / 'tasks' / resource))
@@ -205,7 +209,9 @@ def discard(data, project, key, run_id):
     except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
         with storage.locked(root, wait=True):
             state = storage.load_state(root)
-            task = state[key]
+            task = state.get(key, {})
+            if task.get('timing', {}).get('run_id') != run_id or not task.get('cancel_requested_at'):
+                return '실행 기록이 바뀌었어. 변경된 대상의 파일과 상태를 보존했어.'
             if task['status'] == 'discarded':
                 return '취소 완료. ' + remote_notice(task)
             message = (f'정리 미완료. {exc} · worker PID {task.get("worker_pid")}, '

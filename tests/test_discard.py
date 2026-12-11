@@ -56,7 +56,7 @@ class DiscardTests(unittest.TestCase):
         self.git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
         self.path = self.tree(1)
         self.task = dict(role='coder', number=1, grant=11, worktree=str(self.path), status='running',
-                         worker_pid=123, worker_pid_started_at=456, timing={'run_id': 'first'})
+                         worker_pid=123, worker_pid_started_at=456, cooperative_cancel=True, timing={'run_id': 'first'})
         self.save()
 
     def git(self, *args):
@@ -167,6 +167,22 @@ class DiscardTests(unittest.TestCase):
             self.assertEqual(storage.load_state(self.root)['job-1']['status'], 'discarded')
             self.assertFalse(self.path.exists())
 
+    def test_retry_after_tree_removal_deletes_only_the_recorded_branch_tip(self):
+        run = system.run
+        def fail_branch_removal(*args, **kwargs):
+            if args[:2] == ('git', 'update-ref'):
+                raise OSError('branch busy')
+            return run(*args, **kwargs)
+
+        with patch.object(discard, 'processes_stopped', return_value=True):
+            with patch.object(system, 'run', side_effect=fail_branch_removal):
+                self.assertIn('branch busy', self.cancel())
+            self.assertFalse(self.path.exists())
+            self.assertEqual(storage.load_state(self.root)['job-1']['status'], 'discard_incomplete')
+            self.assertIn('취소 완료', self.cancel())
+            self.assertEqual(self.git('branch', '--list', 'codex/issue-1-local-agent'), '')
+            self.assertEqual(self.git('branch', '--show-current').strip(), 'main')
+
     def test_completed_or_published_work_and_merge_result_are_reported(self):
         self.task.update(status='done', published_pr=41, merge_commit='merged')
         self.save()
@@ -203,6 +219,23 @@ class DiscardTests(unittest.TestCase):
               patch.object(selection, 'reviewer_handoff') as handoff):
             self.assertEqual(list(selection.candidates(storage.load_state(self.root))), [])
             handoff.assert_not_called()
+
+    def test_legacy_worker_and_replaced_run_cannot_be_discarded(self):
+        self.task.pop('cooperative_cancel')
+        self.save()
+        with patch.object(system, 'recorded_pid_alive', return_value=True), self.assertRaisesRegex(ValueError, '업데이트 전'):
+            self.cancel()
+        self.assertNotIn('cancel_requested_at', storage.load_state(self.root)['job-1'])
+
+        def replace_run(record):
+            self.task.update(cooperative_cancel=True, timing={'run_id': 'next'})
+            self.save()
+            return True
+
+        with patch.object(discard, 'processes_stopped', side_effect=replace_run):
+            self.assertIn('실행 기록이 바뀌었어', self.cancel())
+        self.assertEqual(storage.load_state(self.root)['job-1'], self.task)
+        self.assertTrue((self.path / 'untracked').exists())
 
     def test_duplicate_confirmations_share_one_cleanup(self):
         from threading import Event

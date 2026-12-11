@@ -1058,7 +1058,7 @@ def once(root, queue_id=None):
             key, task = pending
             resume = (task.get('status') == 'retry_pending' and task['role'] == 'reviewer'
                       and (task.get('review_verified') or task.get('merge_attempted') or task.get('merge_commit')))
-            state[key] = dict(task, status='running', started_at=storage.stamp(),
+            state[key] = dict(task, status='running', cooperative_cancel=True, started_at=storage.stamp(),
                               **system.process_record(os.getpid(), 'worker_pid'))
             record = state[key]
             if record.get('rework') and not task.get('network_retry_at'):
