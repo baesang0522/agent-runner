@@ -162,6 +162,45 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertIn('Closes #9', self.pull['body'])
         self.assertTrue(checks.same_result(self.record, self.remote, self.base))
 
+    def test_ci_publication_and_review_run_only_local_steps(self):
+        context.PROJECT.update(verification_mode='ci', test_commands=['false # full suite', 'false # app build'])
+        context.REQUIRED_CHECKS = {'Example CI': 15368}
+        self.record['verification_mode'] = 'ci'
+        self.invoke()
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.record['ci_verification'], dict(status='pending', pr=12, head=self.remote,
+                                                            base=self.base, required=['Example CI']))
+        self.assertIn('필수 CI 대기 (Example CI)', self.pull['body'])
+        self.assertNotIn('false #', self.pull['body'])
+        self.path = self.root / 'worktrees' / 'pr-12-review'
+        self.git(self.repo, 'worktree', 'add', '--detach', str(self.path), self.remote)
+        self.key = 'review'
+        self.record = self.state[self.key] = dict(role='reviewer', number=12, head=self.remote,
+                                                  base=self.base, verification_mode='ci')
+        self.events.clear()
+        with patch.object(verification, 'verify_result', return_value={}):
+            context.PROJECT['setup_commands'] = []
+            self.invoke()
+            self.assertEqual(self.events, ['agent'])
+            self.events.clear()
+            context.PROJECT.update(setup_commands=[self.setup], local_test_commands=[self.test])
+            self.invoke()
+        self.assertEqual(self.events, ['preflight', 'setup', 'test', 'agent'])
+
+    def test_ci_mode_with_empty_commands_still_publishes_through_runner(self):
+        context.PROJECT.update(verification_mode='ci', test_commands=[])
+        context.REQUIRED_CHECKS = {'Example CI': 15368}
+        self.record['verification_mode'] = 'ci'
+        self.invoke()
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'dry-run', 'push', 'pr'])
+        self.assertEqual(self.record['ci_verification']['status'], 'pending')
+
+    def test_existing_local_task_keeps_registered_tests_after_project_switch(self):
+        context.PROJECT['verification_mode'] = 'ci'
+        self.invoke()
+        self.assertIn('test', self.events)
+        self.assertNotIn('ci_verification', self.record)
+
     def test_read_only_environment_is_cleaned_after_verification(self):
         self.setup += (' && mkdir "$UV_PROJECT_ENVIRONMENT/read-only"'
                        ' && touch "$UV_PROJECT_ENVIRONMENT/read-only/dependency"'

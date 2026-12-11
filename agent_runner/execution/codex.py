@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from agent_runner.execution import prompts
+from agent_runner.execution import evidence, prompts
 from agent_runner.projects import context, settings
 from agent_runner.runtime import errors as failures, state as storage, system
 
@@ -178,7 +178,7 @@ def prompt_context(task, folder):
                     review_coverage_evidence='')
     targets = task.get('targets', {})
     prior = {key: item for key, item in targets.items() if key.startswith('prior-') and isinstance(item, dict)}
-    if prior and (task['rework_phase'] == 'verify' or context.PROJECT.get('test_commands')):
+    if prior and (task['rework_phase'] == 'verify' or evidence.commands(task)['tests']):
         original = folder / 'prior.json'
         storage.save(original, prior)
         compact = dict(targets)
@@ -200,7 +200,7 @@ def execute(root, key, task, path, state, slot=None):
         result_schema = prompts.EDIT_SCHEMA if task.get('rework_phase') == 'edit' else prompts.REWORK_SCHEMA
     if task.get('rework_phase') == 'diagnose':
         result_schema = prompts.DIAGNOSIS_SCHEMA
-    if result_schema is prompts.EDIT_SCHEMA and context.PROJECT.get('test_commands') and not task.get('report_only'):
+    if result_schema is prompts.EDIT_SCHEMA and evidence.commands(task)['tests'] and not task.get('report_only'):
         result_schema = prompts.PLANNED_EDIT_SCHEMA
     storage.save(schema, result_schema)
     if task.get('prior_review') or task.get('rework_phase') in ('edit', 'verify'):

@@ -177,6 +177,8 @@ def old_limit(record):
 
 
 def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, repair=None):
+    # Existing queued/running records without a mode keep their original local contract.
+    policy = {'verification_mode': 'ci'} if context.PROJECT.get('verification_mode') == 'ci' else {}
     issues = [] if only_pr else github.pages(
         f'repos/{context.REPO}/issues?state=open&labels=agent%3Aimplement&per_page=100')
     for issue in issues:
@@ -188,7 +190,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         if grant:
             key = f'issue-{n}-{grant}'
             if key not in state:
-                yield key, dict(timing, role='coder', number=n, grant=grant)
+                yield key, dict(timing, role='coder', number=n, grant=grant, **policy)
     history = state
     retired = storage.retired_coders(history)
     state = {key: record for key, record in history.items() if key not in retired}
@@ -282,7 +284,9 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                                 rework_reason=reason, source_key=managed_key,
                                 rework_attempt=attempt, used_rework_attempts=used,
                                 authorized_at=managed.get('authorized_at') or managed_timing.get('authorized_at'),
-                                worktree=managed['worktree'], **feedback)
+                                worktree=managed['worktree'], **policy, **feedback)
+                    if legacy:
+                        task['verification_mode'] = legacy.get('verification_mode', 'local')
                     if repair:
                         task['repair_evidence'] = repair
                     if ((managed.get('rework') or managed.get('initial_base'))
@@ -314,7 +318,7 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                     timing['authorized_at'] = managed.get('authorized_at') or managed_timing.get('authorized_at')
                     if managed.get('head') == head:
                         timing['handoff_at'] = managed.get('finished_at')
-                task = dict(timing, base_recoveries=recoveries, role='reviewer', number=n, grant=grant, head=head, base=base)
+                task = dict(timing, base_recoveries=recoveries, role='reviewer', number=n, grant=grant, head=head, base=base, **policy)
                 if new_review_allowed(task, state):
                     try:
                         task.update(reviewer_handoff(task, managed, history))
