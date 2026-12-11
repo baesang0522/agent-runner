@@ -335,6 +335,7 @@ def publish_rework(root, key, record):
             branch, remote = pr['head']['ref'], pr['head']['sha']
             system.run('git', 'merge-base', '--is-ancestor', remote, head, cwd=path)
             verification.check_retained_issue(record, pr, head)
+            selection.check_rework_review(record, latest)
             verification.push_head(path, branch, head, f'--force-with-lease=refs/heads/{branch}:{remote}')
             record['published_head'] = head
             latest[key] = record

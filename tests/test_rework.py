@@ -2743,6 +2743,47 @@ Path("too-late").touch()
     def test_rework_push_rechecks_base_under_lock(self):
         self.check_rework_push_lock('base_changed')
 
+    def check_review_grant_at_rework_push(self, grant_after_wait):
+        self.make_repo()
+        self.review_grant = 2
+        self.add_feedback(grant=self.review_grant)
+        key, _ = self.candidate()[0]
+        storage.save(self.root / 'state.json', self.state)
+        active_state = storage.active_state
+
+        def acquire(root, task_key):
+            latest = active_state(root, task_key)
+            if latest.get(key, {}).get('push_head'):
+                self.review_grant = grant_after_wait
+            return latest
+
+        def execute(root, key, task, path, state, slot=None):
+            if task['rework_phase'] == 'edit':
+                (path / 'coder.txt').write_text('review fix\n')
+                return self.edit_result('coder.txt')
+            return self.verified(path, task)
+
+        with (self.local_transport(), patch.object(storage, 'active_state', side_effect=acquire),
+              patch.object(verification, 'push_head', wraps=verification.push_head) as push):
+            self.run_worker(execute)
+        record = self.state[key]
+        if grant_after_wait == 2:
+            push.assert_called_once()
+            self.assertEqual((record['status'], self.pr['head']['sha']), ('done', record['push_head']))
+        else:
+            push.assert_not_called()
+            self.assertEqual((record['status'], record['reason']), ('blocked', 'permission'))
+            self.assertEqual(self.pr['head']['sha'], record['head'])
+
+    def test_rework_push_rejects_revoked_review_grant_under_lock(self):
+        self.check_review_grant_at_rework_push(None)
+
+    def test_rework_push_rejects_replaced_review_grant_under_lock(self):
+        self.check_review_grant_at_rework_push(3)
+
+    def test_rework_push_accepts_same_review_grant_under_lock(self):
+        self.check_review_grant_at_rework_push(2)
+
     def test_rework_rejects_remote_rewind_between_validation_and_push(self):
         key = self.start_third_rework()
         original = verification.push_head
