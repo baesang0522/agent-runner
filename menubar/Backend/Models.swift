@@ -5,6 +5,20 @@ struct Stage: Decodable, Sendable {
     let status: String
     let elapsedSeconds: Double?
 }
+struct JobHistory: Decodable, Sendable {
+    let entries: [HistoryEntry]
+    let warning: String?
+}
+struct HistoryEntry: Decodable, Identifiable, Sendable {
+    let id: String
+    let at: String
+    let phase: String
+    let stage: String?
+    let result: String
+    let summary: String
+    let detail: String
+    let logs: [String: String]
+}
 struct ExternalStatus: Decodable, Sendable {
     let kind: String
     let number: Int
@@ -55,6 +69,7 @@ struct Job: Decodable, Identifiable, Sendable {
     let approvalRequest: ApprovalRequest?
     let approvalNotice: String?
     let decisionHistory: [UserDecision]?
+    let detailResult: String?
     let executionStatus: String?
     let status: String
     let progress: String?

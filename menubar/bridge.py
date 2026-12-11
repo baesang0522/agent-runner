@@ -2,6 +2,7 @@
 import argparse
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
@@ -58,6 +59,204 @@ def review_detail(record):
     problems = (item.get('problem') if isinstance(item, dict) else item for item in items)
     lines = [f'• {problem}' for problem in problems if isinstance(problem, str) and problem.strip() and problem not in report]
     return '\n\n'.join(filter(None, (report, '\n'.join(lines)))) or None
+
+
+def log_directory(root, key, value):
+    if not isinstance(value, str) or not key or key == '..' or Path(key).name != key:
+        return None
+    folder = Path(value)
+    # Only open a real run directory under this project's own job key.
+    expected = root.resolve() / 'reports' / key
+    try:
+        if folder.parent in (root / 'reports' / key, expected):
+            resolved = folder.resolve(strict=True)
+            if resolved == expected / folder.name and resolved.is_dir():
+                return str(resolved)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def history_result(record):
+    status, reason = record.get('status'), record.get('reason')
+    if status == 'retry_pending':
+        if reason == 'network' or record.get('network_retry_at'):
+            return '연결 대기'
+        return 'CI 대기' if record.get('ci_retry_at') else '재시도 대기'
+    if status == 'blocked' and reason == 'requirements':
+        return '사용자 응답 대기'
+    if record.get('verdict') == 'changes_requested' and (status == 'done' or (status == 'blocked' and reason == 'review')):
+        return '수정 요청'
+    if status == 'blocked':
+        return {'environment': '환경 오류', 'review': '검토 미완료'}.get(reason, '실행 오류')
+    if status == 'done' and record.get('role') == 'reviewer':
+        return {'clear': '리뷰 통과', 'incomplete': '검토 미완료'}.get(record.get('verdict'), '완료')
+    if record.get('failure') and status != 'done':
+        return '검증 실패'
+    return {'running': '실행 중', 'done': '완료', 'interrupted': '실행 중단'}.get(status, '결과 미확인')
+
+
+def history_entry(root, key, record, phase, identity, at):
+    tx = record.get('transaction') or {}
+    findings = record.get('findings') or {k: v for k, v in record.get('targets', {}).items()
+                                          if k.startswith('finding-')}
+    open_items = []
+    for name, item in (findings.items() if isinstance(findings, dict) else enumerate(findings, 1)):
+        if isinstance(item, str):
+            open_items.append(f'{name} {item}')
+        elif isinstance(item, dict) and item.get('status') != 'resolved' and item.get('problem'):
+            open_items.append(f"{name} {item['problem']}")
+    result = history_result(record)
+    reason = failures.REASONS.get(record.get('reason'), record.get('reason'))
+    report = record.get('report')
+    review = record.get('review_report')
+    edit = record.get('edit_report') or tx.get('edit_report')
+    coverage = record.get('coverage_evidence') or record.get('review_coverage_evidence')
+    summary = ' · '.join(open_items)
+    if result in ('실행 오류', '환경 오류', '사용자 응답 대기', '검토 미완료'):
+        summary = record.get('error') or coverage or reason or summary
+    summary = ' '.join((summary or edit or report or review or reason or '').split())
+    sections = []
+    for label, value in [('지적', findings), ('리뷰 보고', review), ('검증 근거', coverage),
+                         ('완료 조건 검증', record.get('criterion_checks')),
+                         ('기존 지적 검증', record.get('prior_review_checks')),
+                         ('검증 결과', record.get('checks')), ('검증 실패', record.get('failed_checks') or record.get('failure')),
+                         ('수정 보고', edit), ('수행 결과', report), ('중단 사유', reason),
+                         ('오류', record.get('error'))]:
+        if value:
+            original = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+            sections.append(f'{label}\n{original}')
+    logs = {}
+    for label, value in [('수행 로그', record.get('report_dir')),
+                         ('수정 로그', record.get('edit_report_dir') or tx.get('edit_report_dir')),
+                         ('검증 로그', record.get('runner_checks', {}).get('report_dir'))]:
+        directory = log_directory(root, key, value)
+        if directory and directory not in logs.values():
+            logs[label] = directory
+    entry_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return dict(id=entry_id, at=at, phase=phase, stage=record.get('stage'), result=result,
+                summary=summary if len(summary) <= 160 else summary[:159] + '…',
+                detail='\n\n'.join(sections), logs=logs)
+
+
+def review_rounds(events):
+    reviews = {}
+    for identity, record in events.items():
+        if record['role'] != 'reviewer' or record.get('status') == 'retry_pending':
+            continue
+        if not (record.get('review_started_at') or record.get('review_completed') or record.get('reviewed_at')
+                or record.get('verdict') in ('changes_requested', 'clear', 'incomplete')):
+            continue
+        at = evidence.review_time(record)
+        if not at:
+            return {}
+        reviews[(identity[0], at)] = record
+    ordered = sorted(reviews, key=lambda review: review[1])
+    if not ordered:
+        return {}
+    first = reviews[ordered[0]]
+    if first.get('prior_review') or first.get('re_review'):
+        return {}
+    return {review: n for n, review in enumerate(ordered, 1)}
+
+
+def history_phase(key, record, rounds):
+    if record['role'] == 'reviewer':
+        if record.get('status') == 'retry_pending':
+            return '리뷰 재개 대기'
+        number = rounds.get((key, evidence.review_time(record)))
+        return f'{number}차 리뷰' if number else '리뷰 · 회차 미확인'
+    used = record.get('used_rework_attempts')
+    if record.get('reason') == 'network' or record.get('network_retry_at'):
+        return '연결 재시도'
+    if record.get('repair_from'):
+        return '검증 실패 수정 대기'
+    if (type(used) is int and used > 0
+            and (used == record.get('rework_attempt') or
+                 (not record.get('rework') and record.get('implementation_report')))):
+        return f'{used}차 수정'
+    if record.get('rework_reason') == 'behind' or record.get('initial_merge'):
+        return '기준 갱신'
+    if record.get('rework_reason') == 'verify_history':
+        return '기존 검증 확인'
+    return '재작업 · 수정 회차 미확인' if record.get('rework') else '최초 구현'
+
+
+def job_history(path, identifier):
+    project, selected = identifier.split(':', 1)
+    data = configuration(path)
+    root = project_config.select(data, project)
+    repo = data['projects'][project]['repo'].lower()
+    state = storage.load_state(root)
+    snapshots = []
+    warning = None
+    history = root / 'history'
+    if not history.is_symlink():
+        for file in sorted(history.glob('*.json')):
+            key, _, stamp = file.stem.rpartition('-')
+            if not key or not stamp.isdecimal() or file.is_symlink() or not file.is_file():
+                continue
+            try:
+                record = json.loads(file.read_text())
+                if isinstance(record, dict):
+                    snapshots.append((key, record))
+            except (OSError, ValueError):
+                warning = '일부 과거 기록을 읽지 못했어.'
+    snapshots.extend(state.items())
+    by_key = dict(snapshots)
+    if selected not in by_key:
+        raise ValueError('선택한 작업 기록을 찾지 못했어.')
+    # Resolve the two directions of a handoff. Early snapshots of the source Issue can
+    # predate publication, so only attach them to a PR supported by an unambiguous link.
+    targets = []
+    pulls = {}
+    for key, record in snapshots:
+        # Missing predecessors in old archives do not invalidate an explicit PR number.
+        links = {field: None for field in ('source_key', 'review_key')
+                 if record.get(field) and record[field] not in by_key}
+        target = external.target_of(dict(record, **links) if links else record, by_key, repo)
+        if key == selected:
+            selected_record_target = target
+        targets.append((key, record, target))
+        if target and target[0] == 'pulls':
+            for linked in (key, record.get('source_key'), record.get('review_key')):
+                if linked:
+                    pulls.setdefault(linked, set()).add(target)
+
+    def logical_target(key, target):
+        if target and target[0] == 'issues' and len(pulls.get(key, ())) == 1:
+            return next(iter(pulls[key]))
+        return target or ('key', key)
+
+    selected_target = logical_target(selected, selected_record_target)
+    events = {}
+    for key, record, target in targets:
+        if (logical_target(key, target) != selected_target or record.get('role') not in ('coder', 'reviewer')
+                or str(record.get('repo', repo)).lower() != repo):
+            continue
+        at = task_time(record)
+        requested = record.get('retry_requested_at') or ''
+        if record.get('status') == 'retry_pending' and requested > max(at, record.get('finished_at') or ''):
+            at = requested
+            # Manual retry retains the previous verdict, error and logs until the next run starts.
+            record = {k: record[k] for k in ('role', 'status', 'rework', 'rework_reason') if k in record}
+        # Repeated archives and the state copy represent one execution. Distinct reports may
+        # be saved within it (edit, validation, diagnosis), so keep their original evidence.
+        run = record.get('report_dir')
+        if not at and not run:
+            run = json.dumps(record, sort_keys=True)
+        # A handoff can fail after a valid review without running the model again.
+        failure = record.get('reason') if record.get('status') == 'blocked' and history_result(record) != '수정 요청' else ''
+        identity = (key, at, run or '', failure)
+        events[identity] = record
+
+    rounds = review_rounds(events)
+    entries = []
+    for identity, record in sorted(events.items(), key=lambda item: item[0][1]):
+        key, at = identity[:2]
+        phase = history_phase(key, record, rounds)
+        entries.append(history_entry(root, key, record, phase, identity, at))
+    return dict(entries=entries, warning=warning)
 
 
 def snapshot(path):
@@ -118,9 +317,7 @@ def snapshot(path):
                 if not pr and observed.get('kind') == 'pulls':
                     pr = observed['number']
                 issue = number if role == 'coder' else record.get('issue')
-                report_dir = record.get('report_dir')
-                if report_dir and not Path(report_dir).resolve().is_relative_to((root / 'reports').resolve()):
-                    report_dir = None
+                report_dir = log_directory(root, key, record.get('report_dir'))
                 displayed = external.display_status(record, project['repo']) or status
                 tasks.append({
                     'id': f'{name}:{key}', 'project': name, 'repo': project['repo'], 'number': number,
@@ -132,6 +329,7 @@ def snapshot(path):
                     'review_report': review_detail(record),
                     'coverage_evidence': record.get('review_coverage_evidence') or record.get('coverage_evidence'),
                     'external': observed or None,
+                    'detail_result': history_result(record) if displayed == record.get('status') == 'blocked' else None,
                     'execution_status': status, 'stage': stage,
                     'started_at': task_time(record),
                     'elapsed_seconds': elapsed(metric or record, live, now),
@@ -219,7 +417,7 @@ def model_settings(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move', 'models', 'save-models', 'decide'])
+    parser.add_argument('command', choices=['status', 'history', 'inspect', 'register', 'move', 'models', 'save-models', 'decide'])
     parser.add_argument('--decision', choices=approvals.ACTIONS)
     parser.add_argument('--scope', default='')
     parser.add_argument('--request')
@@ -235,6 +433,8 @@ def main():
         with redirect_stdout(io.StringIO()):
             if args.command == 'status':
                 result = snapshot(args.config)
+            elif args.command == 'history':
+                result = job_history(args.config, args.id)
             elif args.command in ('models', 'save-models'):
                 root = Path(configuration(args.config)['mail_root'])
                 result = (model_settings(root) if args.command == 'models'

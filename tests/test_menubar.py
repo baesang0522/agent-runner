@@ -210,6 +210,125 @@ class MenuBarTests(unittest.TestCase):
             with self.subTest(record=record):
                 self.assertIn('quantity lost', bridge.review_detail(record))
 
+    def history(self, key, project='demo'):
+        with patch('sys.argv', ['bridge.py', '--config', str(self.config), 'history', '--id', f'{project}:{key}']), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(bridge.main(), 0)
+        return json.loads(output.getvalue())['entries']
+
+    def test_history_separates_review_rounds_from_measured_edits(self):
+        issue = dict(role='coder', number=9, status='done', pr=10, started_at='01')
+        records = {'issue': issue}
+        ledger = {'finding-1': dict(problem='A 누락', status='unresolved'),
+                  'finding-2': dict(problem='B 누락', status='unresolved')}
+        for n in range(1, 4):
+            key = f'review-{n}'
+            folder = self.state / 'reports' / key / str(n)
+            folder.mkdir(parents=True)
+            report = '긴 수행 보고 ' * 100 + f'근거 끝 {n}'
+            review = dict(role='reviewer', number=10, status='done', started_at=f'0{n * 2}',
+                          source_key='issue' if n == 1 else f'fix-{n-1}', review_completed=True,
+                          verdict='changes_requested' if n < 3 else 'clear', report=report, report_dir=str(folder),
+                          findings=ledger.copy(), coverage_evidence=f'검증 {n}')
+            records[key] = review
+            worker.archive(self.state, key, dict(review, status='blocked', reason='review') if n < 3 else review)
+            if n < 3:
+                records[f'fix-{n}'] = dict(issue, started_at=f'0{n * 2 + 1}', rework=True, review_key=key,
+                                           rework_reason='review', rework_attempt=n, used_rework_attempts=n,
+                                           edit_report=f'수정 보고 {n}', checks=[dict(id='finding-2', result='검증 성공')])
+                ledger[f'finding-{n}'] = dict(ledger[f'finding-{n}'], status='resolved')
+        storage.save(self.state / 'state.json', records)
+        entries = self.history('review-3')
+        self.assertEqual(entries, self.history('issue'))
+        self.assertEqual([row['phase'] for row in entries],
+                         ['최초 구현', '1차 리뷰', '1차 수정', '2차 리뷰', '2차 수정', '3차 리뷰'])
+        self.assertEqual([row['result'] for row in entries[1::2]], ['수정 요청', '수정 요청', '리뷰 통과'])
+        self.assertIn('finding-1', entries[1]['summary'])
+        self.assertIn('finding-2', entries[1]['summary'])
+        self.assertNotIn('A 누락', entries[3]['summary'])
+        self.assertIn('B 누락', entries[3]['summary'])
+        for n, row in enumerate(entries[1::2], 1):
+            self.assertLessEqual(len(row['summary']), 160)
+            self.assertIn(records[f'review-{n}']['report'], row['detail'])
+            self.assertIn(f'검증 {n}', row['detail'])
+            self.assertEqual(row['logs']['수행 로그'], records[f'review-{n}']['report_dir'])
+        self.assertIn('수정 보고 1', entries[2]['detail'])
+        self.assertIn('검증 성공', entries[2]['detail'])
+
+    def test_history_keeps_failures_waits_and_retries_without_counting_edits(self):
+        base = dict(role='coder', number=9, pr=10, rework=True, rework_attempt=2, used_rework_attempts=1)
+        failed = dict(base, started_at='01', status='blocked', reason='environment', error='환경 오류')
+        worker.archive(self.state, 'fix', failed)
+        worker.archive(self.state, 'fix', failed)
+        pending = dict(role='reviewer', number=10, started_at='02', status='blocked', reason='requirements',
+                       coverage='approval_required', verdict='incomplete')
+        worker.archive(self.state, 'fix', dict(base, started_at='03', status='retry_pending', reason='network',
+                                               error='연결 끊김', rework_attempt=1))
+        storage.save(self.state / 'state.json', {
+            'pending': pending, 'fix': dict(base, started_at='04', status='done', rework_reason='behind')})
+        entries = self.history('fix')
+        self.assertEqual([e['result'] for e in entries], ['환경 오류', '사용자 응답 대기', '연결 대기', '완료'])
+        self.assertEqual(entries[-1]['phase'], '기준 갱신')
+        self.assertFalse(any('차 수정' in e['phase'] for e in entries))
+        self.assertEqual(entries, self.history('fix'))
+        self.assertEqual(self.snapshot()['tasks'][0]['status'], 'done')
+
+    def test_history_follows_handoffs_before_publication_and_preserves_review_on_retry(self):
+        issue = dict(role='coder', number=9, status='done', started_at='01')
+        review = dict(role='reviewer', number=10, source_key='issue', started_at='02', review_started_at='02',
+                      status='blocked', reason='environment', report='첫 실행 원문', error='격리 거부')
+        worker.archive(self.state, 'review', review)
+        unrelated = dict(issue, pr=11)
+        storage.save(self.state / 'state.json', dict(issue=issue, unrelated=unrelated,
+                     review=dict(review, status='retry_pending', retry_requested_at='03')))
+        entries = self.history('issue')
+        self.assertEqual(entries, self.history('review'))
+        self.assertEqual([e['result'] for e in entries], ['완료', '환경 오류', '재시도 대기'])
+        self.assertIn('첫 실행 원문', entries[1]['detail'])
+        self.assertNotIn('첫 실행 원문', entries[2]['detail'])
+        self.assertNotIn('격리 거부', entries[2]['summary'])
+
+    def test_history_leaves_unrecoverable_round_unknown_and_preserves_undated_reports(self):
+        legacy = dict(role='reviewer', number=10, status='done', verdict='changes_requested')
+        worker.archive(self.state, 'review', dict(legacy, report='예전 보고'))
+        worker.archive(self.state, 'review', dict(legacy, report='예전 보고'))
+        storage.save(self.state / 'state.json', dict(
+            review=dict(legacy, report='다른 원문'),
+            again=dict(legacy, re_review=True, verdict='clear', started_at='03')))
+        entries = self.history('again')
+        self.assertEqual(len(entries), 3)
+        self.assertEqual({e['phase'] for e in entries}, {'리뷰 · 회차 미확인'})
+        self.assertEqual({e['detail'] for e in entries[:2]}, {'수행 결과\n예전 보고', '수행 결과\n다른 원문'})
+
+    def test_history_isolates_logs_project_and_legacy_records(self):
+        other = self.root / 'second'
+        other.mkdir()
+        self.data['projects']['second'] = dict(self.project, repo='example/second', state_dir=str(other))
+        storage.save(self.config, self.data)
+        record = dict(role='reviewer', number=10, status='done', report='원문', verdict='clear')
+        foreign = other / 'reports' / 'review' / '1'
+        foreign.mkdir(parents=True)
+        storage.save(other / 'state.json', {'review': dict(record, report='다른 프로젝트', report_dir=str(foreign))})
+        sibling = self.state / 'reports' / 'other' / '1'
+        sibling.mkdir(parents=True)
+        folder = self.state / 'reports' / 'review'
+        folder.mkdir()
+        (folder / 'link').symlink_to(foreign, target_is_directory=True)
+        for bad_path in (foreign, sibling, folder / 'link', folder / 'missing', self.state / 'reports'):
+            with self.subTest(path=bad_path):
+                storage.save(self.state / 'state.json', {
+                    'review': dict(record, report_dir=str(bad_path)),
+                    'other': dict(record, number=11), 'issue': dict(role='coder', number=10, status='done')})
+                before = {p: p.read_bytes() for p in self.root.rglob('*.json')}
+                with patch.object(github, 'api') as api:
+                    row, = self.history('review')
+                api.assert_not_called()
+                self.assertEqual(row['phase'], '리뷰 · 회차 미확인')
+                self.assertEqual(row['logs'], {})
+                self.assertNotIn('다른 프로젝트', row['detail'])
+                self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob('*.json')})
+                self.assertIsNone(next(t for t in self.snapshot()['tasks'] if t['id'] == 'demo:review')['report_dir'])
+
     def test_limit_before_start_replaces_earlier_rework_progress(self):
         source = dict(role='coder', number=9, pr=10, status='done', started_at='1')
         stopped = dict(role='coder', number=9, pr=10, source_key='source', rework=True,
