@@ -24,6 +24,11 @@ struct DetailView: View {
                         Button("로그 폴더 열기") { NSWorkspace.shared.open(URL(fileURLWithPath: directory, isDirectory: true)) }
                     }
                 }
+                if let run = job.discardRunId {
+                    DiscardAction(store: store, job: job, run: run)
+                        .id(run)
+                }
+                if let notice = job.discardNotice { Text(notice) }
                 if job.externallyClosed, let execution = job.executionStatus {
                     Text("당시 실행 결과 · \(execution == "blocked" ? "중단" : statusName(execution))").font(.headline)
                 }
@@ -65,6 +70,48 @@ struct DetailView: View {
                 }
             }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
         }.frame(minWidth: 640, minHeight: 480)
+    }
+}
+
+private struct DiscardAction: View {
+    @ObservedObject var store: Store
+    let job: Job
+    let run: String
+    private final class Request: ObservableObject {
+        @Published var confirming = false
+        @Published var sending = false
+        @Published var message = ""
+    }
+    @StateObject private var request = Request()
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Button(job.status == "running" ? "작업 취소 및 폐기" : "남은 정리 다시 시도", role: .destructive) {
+                request.confirming = true
+            }.disabled(request.sending)
+            .alert("\(job.project) · \(job.title) 작업을 폐기할까?", isPresented: $request.confirming) {
+                Button("돌아가기", role: .cancel) {}
+                Button("폐기", role: .destructive) { submit() }
+            } message: {
+                Text("worker를 종료하고 전용 Worktree와 미커밋·미추적 파일을 삭제해. 이 작업 전용 로컬 브랜치도 정리해. 이미 GitHub에 게시된 결과는 유지돼.")
+            }
+            if !request.message.isEmpty { Text(request.message) }
+        }
+    }
+
+    private func submit() {
+        request.sending = true
+        let arguments = ["discard", "--id", job.id, "--request", run]
+        Task {
+            defer {
+                request.sending = false
+                store.refresh()
+            }
+            do {
+                let data = try await Task.detached { try Backend.request(arguments) }.value
+                request.message = try JSONDecoder().decode([String: String].self, from: data)["message"] ?? ""
+            } catch { request.message = error.localizedDescription }
+        }
     }
 }
 

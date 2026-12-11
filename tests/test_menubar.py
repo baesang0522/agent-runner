@@ -19,6 +19,14 @@ from menubar import bridge
 
 
 class PanelMenuTests(unittest.TestCase):
+    def test_discard_requires_confirmation_and_dismiss_has_no_action(self):
+        view = Path(__file__).resolve().parents[1] / 'menubar/Features/Jobs/DetailView.swift'
+        action = view.read_text().split('private struct DiscardAction:', 1)[1].split('private struct ReviewDecision:', 1)[0]
+        self.assertIn('confirming = true', action)
+        self.assertIn('Button("돌아가기", role: .cancel) {}', action)
+        self.assertIn('Button("폐기", role: .destructive) { submit() }', action)
+        self.assertEqual(action.count('submit()'), 2)  # One submission site and its declaration.
+
     def test_more_menu_contains_only_guarded_quit_button(self):
         panel = Path(__file__).resolve().parents[1] / 'menubar/Features/Panel/PanelView.swift'
         menu = ('Menu { Button("메뉴바 앱 종료") { NSApp.terminate(nil) }'

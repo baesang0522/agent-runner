@@ -39,6 +39,10 @@ import Foundation
             let normal = try job(role: "coder", status: state, progress: "진행 표시")
             assert(!normal.needsAttention && statusName(normal) == "진행 표시")
         }
+        for (state, title) in [("discarding", "취소 중"), ("discarded", "취소 완료"), ("discard_incomplete", "정리 미완료")] {
+            let stopped = try job(role: "coder", status: state)
+            assert(statusName(stopped) == title && stopped.needsAttention == (state == "discard_incomplete"))
+        }
         let queuedData = try JSONSerialization.data(withJSONObject: [
             "id": "example/project:issue-1:2", "project": "demo", "repo": "example/project",
             "number": 1, "role": "coder", "status": "pending", "stage": "coder", "position": 1, "reason": ""

@@ -215,6 +215,30 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in folder.iterdir()),
                          ['0-setup.log', '1-test.log', '2-push.log', 'result.json'])
 
+    def confirm_discard_during_publication(self, *, after_push):
+        open_pr = worker.publication.open_pr
+
+        def lookup(task, branch):
+            if bool(self.remote) == after_push and task.get('publication_head'):
+                with storage.locked(self.root):
+                    latest = storage.load_state(self.root)
+                    latest[self.key].update(status='discarding', cancel_requested_at=storage.stamp())
+                    storage.save(self.root / 'state.json', latest)
+            return open_pr(task, branch)
+
+        with patch.object(worker.publication, 'open_pr', side_effect=lookup):
+            self.invoke(once=True)
+        self.assertEqual(self.record['status'], 'discarding')
+        self.assertIsNone(self.pull)
+        self.assertEqual(self.events.count('push'), int(after_push))
+
+    def test_cancel_before_push_starts_no_publication(self):
+        self.confirm_discard_during_publication(after_push=False)
+
+    def test_cancel_after_push_retains_remote_head_without_creating_pr(self):
+        self.confirm_discard_during_publication(after_push=True)
+        self.assertEqual(self.remote, self.record['initial_remote'])
+
     def test_confirmed_initial_push_cannot_recreate_deleted_branch_during_base_recovery(self):
         self.advance_after_push = True
         self.invoke(once=True)

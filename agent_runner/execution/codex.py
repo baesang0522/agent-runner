@@ -99,24 +99,28 @@ def stop_process(process):
 
 
 def supervised(root, key, state, slot, command, env, log, deadline, prompt=None):
-    process = subprocess.Popen(command, stdin=subprocess.PIPE,
-                               stdout=log, stderr=log, text=True, env=env, start_new_session=True,
-                               pass_fds=(slot[1],) if slot else ())
-    awake = None
+    process = awake = None
     try:
-        codex_process = system.process_record(process.pid, 'codex_pid')
-        state[key].update(codex_process)
-        if prompt is not None and state[key].get('rework'):
-            state[key]['coder_started'] = True
-        if slot:
-            storage.save(slot[0] / 'process.json',
-                         {**system.process_record(os.getpid(), 'worker_pid'), **codex_process})
-        storage.save_task(root, key, state[key])
+        with storage.locked(root, wait=True):
+            latest = storage.active_state(root, key)
+            process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                       stdout=log, stderr=log, text=True, env=env, start_new_session=True,
+                                       pass_fds=(slot[1],) if slot else ())
+            codex_process = system.process_record(process.pid, 'codex_pid')
+            state[key].update(codex_process)
+            if prompt is not None and state[key].get('rework'):
+                state[key]['coder_started'] = True
+            if slot:
+                storage.save(slot[0] / 'process.json',
+                             {**system.process_record(os.getpid(), 'worker_pid'), **codex_process})
+            latest[key] = state[key]
+            storage.save(root / 'state.json', latest)
         awake = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-s', '-w', str(process.pid)])
         if prompt is not None:
             process.stdin.write(prompt)
         process.stdin.close()
         while process.poll() is None:
+            storage.active_state(root, key)
             if not system.on_ac_power():
                 raise failures.Blocked('power')
             if time.monotonic() >= deadline:
@@ -127,7 +131,8 @@ def supervised(root, key, state, slot, command, env, log, deadline, prompt=None)
                 pass
         return process.returncode
     finally:
-        stop_process(process)
+        if process is not None:
+            stop_process(process)
         for field in ('codex_pid', 'codex_pid_started_at'):
             state[key].pop(field, None)
         if awake is not None:

@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-from agent_runner.execution import approvals, codex, evidence, worker as execution
+from agent_runner.execution import approvals, codex, discard, evidence, worker as execution
 from agent_runner.github import external
 from agent_runner.metrics import timing as timings
 from agent_runner.projects import configuration as project_config, registration, settings
@@ -100,7 +100,8 @@ def snapshot(path):
                     continue
                 metric = record.get('timing')
                 metric = timings.read_timing(root, metric) if metric else {}
-                status = record.get('status', 'unknown')
+                status = (queue.discard_status(record) if record.get('cancel_requested_at')
+                          else record.get('status', 'unknown'))
                 # Metrics can finish before state is saved, but cannot override a later retry request.
                 if status == 'running':
                     status = metric.get('status', status)
@@ -132,11 +133,16 @@ def snapshot(path):
                     'review_report': review_detail(record),
                     'coverage_evidence': record.get('review_coverage_evidence') or record.get('coverage_evidence'),
                     'external': observed or None,
+                    'discard_run_id': record.get('timing', {}).get('run_id') if role in ('coder', 'reviewer')
+                                     and status in ('running', 'discarding', 'discard_incomplete') else None,
+                    'discard_notice': discard.remote_notice(record) if record.get('cancel_requested_at') else None,
                     'execution_status': status, 'stage': stage,
                     'started_at': task_time(record),
                     'elapsed_seconds': elapsed(metric or record, live, now),
                     'reason': failures.REASONS.get(record.get('reason'), record.get('reason', '')),
-                    'error': record.get('error', ''), 'report': record.get('report', ''),
+                    'error': ('정리 프로세스가 중단됐어. 남은 정리를 다시 시도해 줘.'
+                              if status == 'discard_incomplete' and record['status'] == 'discarding'
+                              else record.get('error', '')), 'report': record.get('report', ''),
                     'report_dir': report_dir,
                     'issue_url': f'https://github.com/{project["repo"]}/issues/{issue}' if issue else None,
                     'pr_url': f'https://github.com/{project["repo"]}/pull/{pr}' if pr else None,
@@ -219,7 +225,7 @@ def model_settings(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move', 'models', 'save-models', 'decide'])
+    parser.add_argument('command', choices=['status', 'inspect', 'register', 'move', 'models', 'save-models', 'decide', 'discard'])
     parser.add_argument('--decision', choices=approvals.ACTIONS)
     parser.add_argument('--scope', default='')
     parser.add_argument('--request')
@@ -239,6 +245,10 @@ def main():
                 root = Path(configuration(args.config)['mail_root'])
                 result = (model_settings(root) if args.command == 'models'
                           else settings.save_models(root, args.coder, args.reviewer, args.effort))
+            elif args.command == 'discard':
+                project, key = (args.id or '').split(':', 1)
+                message = discard.discard(configuration(args.config), project, key, args.request)
+                result = {'message': message}
             elif args.command == 'decide':
                 if not args.id or not args.decision:
                     raise ValueError('작업과 결정을 선택해 줘.')

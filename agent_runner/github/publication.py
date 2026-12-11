@@ -57,7 +57,12 @@ def publish(root, key, task, path, head, base, previous_remote):
         selection.validate(task, {})
         if selection.current_base() != base:
             raise failures.Blocked('base_changed')
-        verification.push_head(path, branch, head, lease)
+        with storage.locked(root, wait=True):
+            latest = storage.active_state(root, key)
+            verification.push_head(path, branch, head, lease)
+            task['initial_remote'] = head
+            latest[key] = task
+            storage.save(root / 'state.json', latest)
     if verification.remote_branch_head(path, branch) != head:
         raise failures.Blocked('sha', '원격 브랜치가 검증한 커밋과 일치하지 않습니다.')
     # Once delivery is confirmed, deletion or rewind is an external change, even before PR creation.
@@ -78,8 +83,14 @@ def publish(root, key, task, path, head, base, previous_remote):
                 file = Path(tmp) / 'body.md'
                 file.write_text(body)
                 try:
-                    system.run('gh', 'pr', 'create', '--repo', context.REPO, '--base', context.BASE,
-                               '--head', branch, '--title', title, '--body-file', str(file), cwd=path)
+                    with storage.locked(root, wait=True):
+                        latest = storage.active_state(root, key)
+                        url = system.run('gh', 'pr', 'create', '--repo', context.REPO, '--base', context.BASE,
+                                         '--head', branch, '--title', title, '--body-file', str(file), cwd=path)
+                        if match := re.search(r'/pull/(\d+)$', url or ''):
+                            task['published_pr'] = int(match[1])
+                            latest[key] = task
+                            storage.save(root / 'state.json', latest)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
                     if getattr(exc, 'code', None) == 'permission':
                         raise

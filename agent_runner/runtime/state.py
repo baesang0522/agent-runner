@@ -59,9 +59,20 @@ def worker_slot(root):
     raise BlockingIOError('동시 실행 한도에 도달했다.')
 
 
+class TaskCancelled(BaseException):
+    """Unwind the worker and its supervised children without entering error recovery."""
+
+
+def active_state(root, key):
+    state = load_state(root)
+    if state.get(key, {}).get('cancel_requested_at'):
+        raise TaskCancelled()
+    return state
+
+
 def save_task(root, key, record):
     with locked(root, wait=True):
-        state = load_state(root)
+        state = active_state(root, key)
         state[key] = record
         save(root / 'state.json', state)
 

@@ -85,7 +85,7 @@ def schedule(path, data, project=None):
                                 entry.update(status='pending', reason='worker_did_not_start')
                         queue.save(root, current)
                 current = queue.synchronize(data)
-                if any(e['id'] in completed and e['status'] in ('awaiting', 'done', 'blocked')
+                if any(e['id'] in completed and e['status'] in ('awaiting', 'done', 'blocked', 'discarding', 'discarded', 'discard_incomplete')
                        for e in current['entries']):
                     waiting = {e['id'] for e in current['entries']
                                if e['reason'] in ('locked', 'active_process', 'worker_did_not_start')}

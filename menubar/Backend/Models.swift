@@ -55,6 +55,8 @@ struct Job: Decodable, Identifiable, Sendable {
     let approvalRequest: ApprovalRequest?
     let approvalNotice: String?
     let decisionHistory: [UserDecision]?
+    let discardRunId: String?
+    let discardNotice: String?
     let executionStatus: String?
     let status: String
     let progress: String?
@@ -72,7 +74,7 @@ struct Job: Decodable, Identifiable, Sendable {
     var isServiceNotice: Bool { role == "service" }
     var externallyClosed: Bool { ["external_merged", "pr_closed", "issue_closed"].contains(status) }
     var needsAttention: Bool {
-        !isServiceNotice && !externallyClosed && !["running", "done", "retry_pending"].contains(status)
+        !isServiceNotice && !externallyClosed && !["running", "done", "retry_pending", "discarding", "discarded"].contains(status)
     }
 }
 struct Project: Decodable, Identifiable, Sendable {

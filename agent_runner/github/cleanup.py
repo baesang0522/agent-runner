@@ -198,10 +198,14 @@ def check_worktree(repo, path, record, branch, fields):
             != (repo / '.git').resolve() or system.run('git', 'rev-parse', 'HEAD', cwd=path) != record['head']
             or system.run('git', 'branch', '--show-current', cwd=path) != expected_branch):
         raise failures.Blocked('cleanup')
+    check_unused(path)
+
+
+def check_unused(path):
     opened = subprocess.run(['/usr/sbin/lsof', '-t', '+D', str(path)],
                             capture_output=True, text=True, timeout=30)
     if opened.returncode != 1 or opened.stdout.strip() or opened.stderr.strip():
-        raise failures.Blocked('cleanup')
+        raise failures.Blocked('cleanup', f'Worktree를 사용하는 프로세스가 있거나 사용 여부를 확인할 수 없어. {path}')
 
 
 def cleanup(root, task, state):
