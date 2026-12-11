@@ -83,6 +83,16 @@ struct Job: Decodable, Identifiable, Sendable {
     let prUrl: String?
     let timingWarning: Bool
     let stages: [Stage]
+    func currentDetail(in jobs: [Job]) -> Job? {
+        if let exact = jobs.first(where: { $0.id == id }) { return exact }
+        guard let number else { return nil }
+        let matches = jobs.filter {
+            $0.project == project && $0.repo == repo && $0.role == role && $0.number == number
+                && (prUrl == nil || $0.prUrl == prUrl)
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
     var title: String { "\(role == "coder" ? "Issue" : role == "reviewer" ? "PR" : "실행기")\(number.map { " #\($0)" } ?? "")" }
     var isServiceNotice: Bool { role == "service" }
     var externallyClosed: Bool { ["external_merged", "pr_closed", "issue_closed"].contains(status) }

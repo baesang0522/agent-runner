@@ -297,6 +297,111 @@ class MenuBarTests(unittest.TestCase):
         self.assertNotIn('첫 실행 원문', entries[2]['detail'])
         self.assertNotIn('격리 거부', entries[2]['summary'])
 
+    def test_history_counts_started_reviews_and_checks_each_predecessor(self):
+        first = dict(role='reviewer', number=10, review_started_at='01', status='done',
+                     verdict='changes_requested', review_completed=True)
+        cancel = dict(role='reviewer', number=10, finished_at='02')
+        worker.recover_base(self.state, 'cancel', cancel, {})
+        second = dict(first, started_at='03', review_started_at='03', verdict='clear', re_review=True)
+        for parent, when, expected in [('old', '01', '2차 리뷰'), ('missing', '02', '리뷰 · 회차 미확인'),
+                                        ('old', '02', '리뷰 · 회차 미확인')]:
+            with self.subTest(parent=parent, when=when):
+                second['prior_review'] = dict(review_key=parent, review_time=when)
+                storage.save(self.state / 'state.json', dict(old=first, cancel=cancel, new=second))
+                rows = self.history('new')
+                self.assertEqual([row['phase'] for row in rows], ['1차 리뷰', '리뷰 시작 전', expected])
+
+    def test_history_completed_review_waits_for_ci_and_resumes_once(self):
+        first = dict(role='reviewer', number=10, started_at='01', status='done',
+                     verdict='changes_requested', review_completed=True)
+        second = dict(first, review_started_at='03', started_at='03', verdict='clear', review_verified=True,
+                      status='retry_pending', stage='ci', ci_retry_at=10)
+        for status in ('retry_pending', 'running', 'done'):
+            with self.subTest(status=status):
+                current = dict(second, status=status, worker_pid=os.getpid())
+                if status != 'retry_pending':
+                    current['started_at'] = '04'
+                storage.save(self.state / 'state.json', dict(old=first, new=current))
+                rows = self.history('new')
+                self.assertEqual([row['phase'] for row in rows], ['1차 리뷰', '2차 리뷰'])
+                if status == 'retry_pending':
+                    self.assertIn('CI 대기', rows[-1]['result'])
+                    self.assertIn('리뷰 통과', rows[-1]['result'])
+                    worker.archive(self.state, 'new', current)
+                elif status == 'done':
+                    self.assertEqual(rows[-1]['result'], '리뷰 통과')
+
+    def log_folder(self, key, name):
+        folder = self.state / 'reports' / key / name
+        folder.mkdir(parents=True)
+        return str(folder)
+
+    def test_history_keeps_diagnosis_and_review_evidence_with_their_runs(self):
+        review_log = self.log_folder('key', '1')
+        diagnosis_log = self.log_folder('key', '2')
+        record = dict(role='reviewer', number=10, started_at='03', review_started_at='03',
+                      review_completed=True, status='done', verdict='clear', report='리뷰 원문 R')
+        failed = dict(record, report_dir=review_log, failure='필수 CI 실패')
+        diagnosed = dict(record, report_dir=diagnosis_log, review_verified=False, repair_requested=True,
+                         diagnosis=dict(diagnosis='진단 원문 D', report_dir=diagnosis_log, failure='필수 CI 실패'))
+        storage.save(self.state / 'state.json', {'key': diagnosed})
+        for archived in (False, True):
+            with self.subTest(archived=archived):
+                if archived:
+                    worker.archive(self.state, 'key', failed)
+                review, diagnosis = self.history('key')
+                self.assertIn('리뷰 원문 R', review['detail'])
+                self.assertNotIn('진단 원문 D', review['detail'])
+                self.assertEqual(list(review['logs'].values()), [review_log] if archived else [])
+                self.assertEqual(list(diagnosis['logs'].values()), [diagnosis_log])
+                self.assertIn('진단 원문 D', diagnosis['detail'])
+                self.assertNotIn('리뷰 원문 R', diagnosis['detail'])
+                self.assertIn('필수 CI 실패', diagnosis['detail'])
+                self.assertIn('수정 요청', diagnosis['result'])
+
+        # Some snapshots still have the original reviewer directory at the top level.
+        storage.save(self.state / 'state.json', {'key': dict(diagnosed, report_dir=review_log)})
+        review, diagnosis = self.history('key')
+        self.assertEqual(review['logs']['수행 로그'], review_log)
+        self.assertEqual(diagnosis['logs']['수행 로그'], diagnosis_log)
+
+    def test_history_separates_in_progress_diagnosis_on_resumed_ci(self):
+        record = dict(role='reviewer', number=10, review_completed=True, review_verified=True,
+                      review_started_at='01', started_at='02', verdict='clear', status='running',
+                      worker_pid=os.getpid(), stage='ci', report='리뷰 통과 원문')
+        review_log = self.log_folder('key', '1')
+        diagnosis_log = self.log_folder('key', '2')
+        worker.archive(self.state, 'key', dict(record, failure='CI 실패', report_dir=review_log))
+        storage.save(self.state / 'state.json', dict(key=dict(record, report_dir=diagnosis_log)))
+        review, diagnosis = self.history('key')
+        self.assertEqual((review['result'], review['logs']['수행 로그']), ('리뷰 통과', review_log))
+        self.assertEqual((diagnosis['result'], diagnosis['logs']['수행 로그']), ('진단 중', diagnosis_log))
+        self.assertNotIn(record['report'], diagnosis['detail'])
+
+    def test_history_restarted_review_only_shows_its_own_report_and_log(self):
+        old_log = self.log_folder('key', '1')
+        new_log = self.log_folder('key', '2')
+        old = dict(role='reviewer', number=10, status='blocked', reason='environment', started_at='01',
+                   verdict='incomplete', review_started_at='01', report='지난 격리 실패', report_dir=old_log)
+        worker.archive(self.state, 'key', old)
+        new = dict(old, status='running', reason=None, review_started_at='03', started_at='03',
+                   worker_pid=os.getpid())
+        for folder, report, result in [(old_log, old['report'], '실행 중'), (new_log, old['report'], '실행 중'),
+                                       (new_log, '새 결과', '리뷰 통과')]:
+            with self.subTest(folder=folder, result=result):
+                new.update(report_dir=folder, report=report)
+                if result == '리뷰 통과':
+                    new.update(status='done', verdict='clear', review_completed=True)
+                storage.save(self.state / 'state.json', {'key': new})
+                first, second = self.history('key')
+                self.assertIn(old['report'], first['detail'])
+                self.assertEqual(first['logs']['수행 로그'], old_log)
+                self.assertEqual((second['phase'], second['result']), ('2차 리뷰', result))
+                self.assertNotIn(old['report'], second['detail'] + second['summary'])
+                self.assertEqual(second['logs'], {'수행 로그': new_log} if folder == new_log else {})
+                if result == '리뷰 통과':
+                    self.assertIn(report, second['detail'])
+
     def test_history_leaves_unrecoverable_round_unknown_and_preserves_undated_reports(self):
         legacy = dict(role='reviewer', number=10, status='done', verdict='changes_requested')
         worker.archive(self.state, 'review', dict(legacy, report='예전 보고'))
@@ -378,9 +483,11 @@ class MenuBarTests(unittest.TestCase):
     def test_dead_worker_is_not_displayed_as_running_and_does_not_rewrite_state(self):
         record = dict(role='coder', number=1, status='running', worker_pid=123,
                       started_at=storage.stamp())
+        worker.archive(self.state, 'key', dict(record, started_at='01', status='done'))
         storage.save(self.state / 'state.json', {'key': record})
         with patch.object(system, 'pid_alive', return_value=False):
             job = self.snapshot()['tasks'][0]
+            self.assertEqual([row['result'] for row in self.history('key')], ['완료', '실행 중단'])
         self.assertEqual(job['status'], 'interrupted')
         self.assertIsNone(job['elapsed_seconds'])
         self.assertEqual(storage.load_state(self.state)['key'], record)
@@ -404,6 +511,7 @@ class MenuBarTests(unittest.TestCase):
         timings.save_timing(self.state, record)
         with patch.object(system, 'pid_alive', return_value=False):
             self.assertEqual(self.snapshot()['tasks'][0]['status'], 'done')
+            self.assertEqual(self.history('key')[-1]['result'], '완료')
 
     def test_corrupt_project_state_does_not_hide_other_projects(self):
         second = self.root / 'second'

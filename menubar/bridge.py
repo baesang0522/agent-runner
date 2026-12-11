@@ -77,12 +77,42 @@ def log_directory(root, key, value):
     return None
 
 
+def execution_status(root, record):
+    metric = record.get('timing')
+    metric = timings.read_timing(root, metric) if metric else {}
+    status = record.get('status', 'unknown')
+    # Metrics can finish before state is saved, but cannot override a later retry request.
+    if status == 'running':
+        status = metric.get('status', status)
+    live = status == 'running' and (
+        system.recorded_pid_alive(record, 'worker_pid')
+        or system.recorded_pid_alive(record, 'codex_pid')
+        or (not record.get('worker_pid') and system.recorded_pid_alive(metric, 'runner_pid')))
+    if status == 'running' and not live:
+        status = 'interrupted'
+    return status, metric
+
+
+def passed_review(record):
+    return (record.get('role') == 'reviewer' and record.get('verdict') == 'clear'
+            and record.get('review_completed') and record.get('review_verified'))
+
+
 def history_result(record):
     status, reason = record.get('status'), record.get('reason')
+    if before_review_start(record):
+        return '기준 변경으로 취소'
+    if record.get('role') == 'diagnosis':
+        if record.get('repair_requested'):
+            return '검증 실패 · 수정 요청'
+        if status == 'running':
+            return '진단 중'
     if status == 'retry_pending':
         if reason == 'network' or record.get('network_retry_at'):
-            return '연결 대기'
-        return 'CI 대기' if record.get('ci_retry_at') else '재시도 대기'
+            wait = '연결 대기'
+        else:
+            wait = 'CI 대기' if record.get('ci_retry_at') else '재시도 대기'
+        return f'리뷰 통과 · {wait}' if passed_review(record) else wait
     if status == 'blocked' and reason == 'requirements':
         return '사용자 응답 대기'
     if record.get('verdict') == 'changes_requested' and (status == 'done' or (status == 'blocked' and reason == 'review')):
@@ -91,9 +121,11 @@ def history_result(record):
         return {'environment': '환경 오류', 'review': '검토 미완료'}.get(reason, '실행 오류')
     if status == 'done' and record.get('role') == 'reviewer':
         return {'clear': '리뷰 통과', 'incomplete': '검토 미완료'}.get(record.get('verdict'), '완료')
+    if status == 'interrupted':
+        return '실행 중단'
     if record.get('failure') and status != 'done':
         return '검증 실패'
-    return {'running': '실행 중', 'done': '완료', 'interrupted': '실행 중단'}.get(status, '결과 미확인')
+    return {'running': '실행 중', 'done': '완료'}.get(status, '결과 미확인')
 
 
 def history_entry(root, key, record, phase, identity, at):
@@ -139,30 +171,45 @@ def history_entry(root, key, record, phase, identity, at):
                 detail='\n\n'.join(sections), logs=logs)
 
 
+def before_review_start(record):
+    return record.get('obsolete_base') and not (record.get('review_started_at') or record.get('started_at')
+                                               or record.get('reviewed_at'))
+
+
 def review_rounds(events):
     reviews = {}
     for identity, record in events.items():
-        if record['role'] != 'reviewer' or record.get('status') == 'retry_pending':
+        if (record['role'] != 'reviewer' or before_review_start(record)
+                or (record.get('status') == 'retry_pending' and not passed_review(record))):
             continue
         if not (record.get('review_started_at') or record.get('review_completed') or record.get('reviewed_at')
-                or record.get('verdict') in ('changes_requested', 'clear', 'incomplete')):
+                or record.get('verdict') in ('changes_requested', 'clear')
+                or (record.get('started_at') and record.get('verdict') == 'incomplete')):
             continue
         at = evidence.review_time(record)
         if not at:
             return {}
         reviews[(identity[0], at)] = record
     ordered = sorted(reviews, key=lambda review: review[1])
-    if not ordered:
-        return {}
-    first = reviews[ordered[0]]
-    if first.get('prior_review') or first.get('re_review'):
-        return {}
-    return {review: n for n, review in enumerate(ordered, 1)}
+    rounds = {}
+    for review in ordered:
+        record = reviews[review]
+        parent = record.get('prior_review') or {}
+        if parent and (parent.get('review_key'), parent.get('review_time')) not in rounds:
+            break
+        if not rounds and record.get('re_review'):
+            break
+        rounds[review] = len(rounds) + 1
+    return rounds
 
 
 def history_phase(key, record, rounds):
+    if record['role'] == 'diagnosis':
+        return '검증 실패 진단'
     if record['role'] == 'reviewer':
-        if record.get('status') == 'retry_pending':
+        if before_review_start(record):
+            return '리뷰 시작 전'
+        if record.get('status') == 'retry_pending' and not passed_review(record):
             return '리뷰 재개 대기'
         number = rounds.get((key, evidence.review_time(record)))
         return f'{number}차 리뷰' if number else '리뷰 · 회차 미확인'
@@ -180,6 +227,49 @@ def history_phase(key, record, rounds):
     if record.get('rework_reason') == 'verify_history':
         return '기존 검증 확인'
     return '재작업 · 수정 회차 미확인' if record.get('rework') else '최초 구현'
+
+
+def fresh_review_record(record, previous):
+    # The worker copies the last attempt before creating a log and receiving a new model result.
+    current = dict(record)
+    if current.get('report_dir') == previous.get('report_dir'):
+        current.pop('report_dir', None)
+    has_result = (current.get('model_completed') or current.get('review_completed') or current.get('coverage')
+                  or (current.get('status') == 'done' and current.get('verdict') == 'clear'))
+    if not has_result:
+        for field in ('report', 'prior_review_checks', 'findings', 'criterion_checks', 'coverage_evidence'):
+            if current.get(field) == previous.get(field):
+                current.pop(field, None)
+    return current
+
+
+def diagnosis_records(record, failed):
+    # diagnose_failure archives the failed run before codex replaces its log directory.
+    # During diagnosis the outer report still belongs to that earlier log.
+    folder = record.get('report_dir')
+    proof = record.get('diagnosis') or {}
+    repair = record.get('repair_requested') or record.get('repair_from')
+    if proof and (proof.get('report_dir') == folder or repair):
+        diagnosis_folder = proof.get('report_dir')
+    elif (failed and folder and failed.get('report_dir') != folder
+          and failed.get('report') == record.get('report')):
+        proof = {}  # The new log is available before the diagnosis result.
+        diagnosis_folder = folder
+    else:
+        return record, None
+
+    diagnostic = dict(role='diagnosis', status=record.get('status'), stage=record.get('stage'),
+                      failure=proof.get('failure') or failed.get('failure'), report=proof.get('diagnosis'),
+                      report_dir=diagnosis_folder, error=record.get('error'), reason=record.get('reason'),
+                      repair_requested=repair)
+    original_folder = failed.get('report_dir') if folder == diagnosis_folder else folder
+    original = dict(failed or record, report_dir=original_folder)
+    if record.get('review_completed') and record.get('verdict') == 'clear':
+        # A later CI rerun may withdraw the repair and resume the same reviewed commit.
+        waiting = record.get('status') == 'retry_pending' and passed_review(record)
+        original = dict(record, status='retry_pending' if waiting else 'done', report_dir=original_folder,
+                        failure=diagnostic['failure'], error=None, reason=None)
+    return original, diagnostic
 
 
 def job_history(path, identifier):
@@ -230,18 +320,38 @@ def job_history(path, identifier):
 
     selected_target = logical_target(selected, selected_record_target)
     events = {}
+    archived_reviews = {}
+    failed_runs = {}
     for key, record, target in targets:
         if (logical_target(key, target) != selected_target or record.get('role') not in ('coder', 'reviewer')
                 or str(record.get('repo', repo)).lower() != repo):
             continue
-        at = task_time(record)
+        current = record is state.get(key)
+        at = task_time(record) or record.get('review_started_at') or ''
         requested = record.get('retry_requested_at') or ''
-        if record.get('status') == 'retry_pending' and requested > max(at, record.get('finished_at') or ''):
+        if record.get('role') == 'reviewer' and record.get('review_completed') and record.get('verdict') == 'clear':
+            # A resumed merge gate has a new worker start but the same independent verdict.
+            at = evidence.review_time(record)
+        if (record.get('status') == 'retry_pending' and not passed_review(record)
+                and requested > max(at, record.get('finished_at') or '')):
             at = requested
-            # Manual retry retains the previous verdict, error and logs until the next run starts.
             record = {k: record[k] for k in ('role', 'status', 'rework', 'rework_reason') if k in record}
-        # Repeated archives and the state copy represent one execution. Distinct reports may
-        # be saved within it (edit, validation, diagnosis), so keep their original evidence.
+        if record['role'] == 'reviewer' and (started := evidence.review_time(record)):
+            attempts = archived_reviews.setdefault(key, {})
+            previous = max((time for time in attempts if time < started), default=None)
+            if previous:
+                record = fresh_review_record(record, attempts[previous])
+            if not current:
+                attempts[started] = record
+        if current and record.get('status') == 'running':
+            status, metric = execution_status(root, record)
+            record = dict(record, status=status, reason=metric.get('reason') or record.get('reason'))
+            if metric.get('stages'):
+                record['stage'] = metric['stages'][-1]['name']
+        failed_attempt = (key, at)
+        if record.get('failure'):
+            failed_runs[failed_attempt] = record
+        record, diagnostic = diagnosis_records(record, failed_runs.get(failed_attempt, {}))
         run = record.get('report_dir')
         if not at and not run:
             run = json.dumps(record, sort_keys=True)
@@ -249,6 +359,8 @@ def job_history(path, identifier):
         failure = record.get('reason') if record.get('status') == 'blocked' and history_result(record) != '수정 요청' else ''
         identity = (key, at, run or '', failure)
         events[identity] = record
+        if diagnostic:
+            events[(key, at, diagnostic['report_dir'], 'diagnosis')] = diagnostic
 
     rounds = review_rounds(events)
     entries = []
@@ -297,18 +409,8 @@ def snapshot(path):
                         record.get('status') == 'done' or
                         (record.get('status') == 'blocked' and record.get('reason') == 'review')):
                     continue
-                metric = record.get('timing')
-                metric = timings.read_timing(root, metric) if metric else {}
-                status = record.get('status', 'unknown')
-                # Metrics can finish before state is saved, but cannot override a later retry request.
-                if status == 'running':
-                    status = metric.get('status', status)
-                live = status == 'running' and (
-                    system.recorded_pid_alive(record, 'worker_pid')
-                    or system.recorded_pid_alive(record, 'codex_pid')
-                    or (not record.get('worker_pid') and system.recorded_pid_alive(metric, 'runner_pid')))
-                if status == 'running' and not live:
-                    status = 'interrupted'
+                status, metric = execution_status(root, record)
+                live = status == 'running'
                 stages = metric.get('stages', [])
                 stage = stages[-1]['name'] if stages else record.get('stage') or ('rework' if record.get('rework') else '')
                 number, role = record.get('number'), record.get('role', 'service')

@@ -4,11 +4,13 @@ import SwiftUI
 struct DetailView: View {
     @ObservedObject var store: Store
     let original: Job
-    var job: Job { store.jobs.first { $0.id == original.id } ?? original }
     var body: some View {
+        let current = original.currentDetail(in: store.jobs)
+        let job = current ?? original
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("\(job.project) · \(job.title)").font(.title2.bold())
+                if current == nil { Text("이전 실행의 상태").font(.headline) }
                 Text(job.isServiceNotice ? statusName(job) : "\(job.detailResult ?? statusName(job)) · \(stageName(job.stage)) · \(duration(job.elapsedSeconds))")
                 if let external = job.external {
                     Text("\(external.kind == "pulls" ? "PR" : "Issue") #\(external.number) · \(external.status == "external_merged" ? "병합 확인" : statusName(external.status)) · 마지막 확인 \(external.checkedTime)")
@@ -48,7 +50,7 @@ struct DetailView: View {
                     }
                 }
                 if let notice = job.approvalNotice { Text(notice) }
-                if let request = job.approvalRequest {
+                if let request = current?.approvalRequest {
                     ReviewDecision(store: store, jobID: job.id, request: request)
                         .id(job.id + request.id)
                 }
