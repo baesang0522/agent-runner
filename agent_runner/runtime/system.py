@@ -83,6 +83,11 @@ def on_ac_power():
     return "Now drawing from 'AC Power'" in run('/usr/bin/pmset', '-g', 'batt')
 
 
+def battery_above_reserve():
+    level = re.search(r'InternalBattery[^\n]*?\b(\d{1,3})%', run('/usr/bin/pmset', '-g', 'batt'))
+    return bool(level and 20 < int(level[1]) <= 100)
+
+
 # macOS proc_bsdinfo from <sys/proc_info.h> ends in two uint64_t start time fields.
 _PROC_BSD_INFO = struct.Struct('@12I16s32s6IQQ')
 _PROC_PIDTBSDINFO = 3

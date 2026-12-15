@@ -290,18 +290,22 @@ class LocalAgentTests(unittest.TestCase):
             verification.verify_result(task, self.root)
         self.assertEqual(caught.exception.code, 'sha')
 
-    def test_power_disconnect_stops_codex_and_caffeinate_without_api_key(self):
+    def test_running_codex_finishes_on_battery_and_releases_caffeinate_without_api_key(self):
         process, awake = MagicMock(), MagicMock()
-        process.poll.return_value = None
+        process.poll.side_effect = [None, 0]
+        process.returncode = 0
         process.pid = 123
         state = {'issue-9-1': {'status': 'running'}}
-        with patch.object(system, 'on_ac_power', side_effect=[True, False]), \
+        with patch.object(system, 'on_ac_power', return_value=False), \
                 patch.object(system, 'process_started_at', return_value=1_800_000_000_000_000), \
                 patch.object(subprocess, 'Popen', side_effect=[process, awake]) as popen, \
                 patch.object(codex, 'stop_process') as stop, \
                 patch.dict(os.environ, {'CODEX_API_KEY': 'not-a-real-key', 'OPENAI_API_KEY': 'dummy'}):
-            with self.assertRaisesRegex(RuntimeError, '전원 분리'):
-                codex.execute(self.root, 'issue-9-1', {'role': 'coder', 'number': 9}, self.root, state)
+            def finish(timeout):
+                (Path(state['issue-9-1']['report_dir']) / 'result.json').write_text('{"outcome":"done","report":"ok"}')
+            process.wait.side_effect = finish
+            result, _ = codex.execute(self.root, 'issue-9-1', {'role': 'coder', 'number': 9}, self.root, state)
+            self.assertEqual(result['outcome'], 'done')
         stop.assert_called_once_with(process)
         awake.terminate.assert_called_once()
         env = popen.call_args_list[0].kwargs['env']

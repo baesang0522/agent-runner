@@ -527,6 +527,7 @@ def snapshot(path):
             item['error'] = f'작업 기록을 읽지 못했어: {exc}'
     tasks.sort(key=lambda t: t['started_at'], reverse=True)
     return {'service': service_status(), 'projects': projects, 'tasks': tasks,
+            'allow_battery': settings.allow_battery(Path(data['mail_root'])),
             'queue': queue.snapshot(data),
             'capacity': storage.MAX_PARALLEL_TASKS, 'checked_at': now.isoformat()}
 
@@ -598,7 +599,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('command', choices=['status', 'history', 'inspect', 'register', 'move', 'models', 'save-models',
-                                            'decide', 'retry', 'discard'])
+                                            'decide', 'retry', 'discard', 'save-battery'])
+    parser.add_argument('--allow-battery', choices=['on', 'off'])
     parser.add_argument('--decision', choices=approvals.ACTIONS)
     parser.add_argument('--scope', default='')
     parser.add_argument('--request')
@@ -614,6 +616,12 @@ def main():
         with redirect_stdout(io.StringIO()):
             if args.command == 'status':
                 result = snapshot(args.config)
+            elif args.command == 'save-battery':
+                if args.allow_battery is None:
+                    raise ValueError('배터리 사용 여부를 선택해 줘.')
+                with settings.edit(Path(configuration(args.config)['mail_root'])) as config:
+                    config['allow_battery'] = args.allow_battery == 'on'
+                result = {'allow_battery': config['allow_battery']}
             elif args.command == 'history':
                 result = job_history(args.config, args.id)
             elif args.command in ('models', 'save-models'):
@@ -646,7 +654,7 @@ def main():
     except Exception as exc:
         message = str(exc)
         if isinstance(exc, BlockingIOError):
-            message = ('공통 설정을 사용 중이라 저장하지 못했어. 잠시 뒤 다시 저장해 줘.' if args.command == 'save-models'
+            message = ('공통 설정을 사용 중이라 저장하지 못했어. 잠시 뒤 다시 저장해 줘.' if args.command in ('save-models', 'save-battery')
                        else '실행기가 작업 중이야. 잠시 뒤 다시 시도해 줘.')
         print(json.dumps({'error': message}, ensure_ascii=False))
         return 1

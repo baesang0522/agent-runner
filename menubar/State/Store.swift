@@ -16,6 +16,26 @@ import SwiftUI
     @Published var selectedProject = ""
     @Published var moving = false
     @Published var queueError: String?
+    @Published var pendingBattery: Bool?
+    @Published var batteryError: String?
+
+    func saveBattery(_ enabled: Bool) {
+        guard pendingBattery == nil, snapshot != nil else { return }
+        pendingBattery = enabled
+        batteryError = nil
+        Task {
+            defer { pendingBattery = nil }
+            do {
+                _ = try await Task.detached {
+                    try Backend.request(["save-battery", "--allow-battery", enabled ? "on" : "off"])
+                }.value
+                snapshot?.allowBattery = enabled
+                if loading { refreshPending = true }
+            } catch {
+                batteryError = error.localizedDescription
+            }
+        }
+    }
 
     @Published var draftModels = RoleModels(coder: "", reviewer: "")
     @Published var savedModels: RoleModels?
@@ -129,7 +149,9 @@ import SwiftUI
             }
             do {
                 let data = try await Task.detached { try Backend.request(["status"]) }.value
-                snapshot = try Backend.decode(Snapshot.self, from: data)
+                var current = try Backend.decode(Snapshot.self, from: data)
+                if refreshPending, let snapshot { current.allowBattery = snapshot.allowBattery }
+                snapshot = current
                 refreshError = nil
                 updatedAt = Date()
             } catch { refreshError = error.localizedDescription }

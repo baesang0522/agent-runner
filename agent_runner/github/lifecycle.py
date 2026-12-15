@@ -77,8 +77,6 @@ def finalize(root, key, state):
                 raise failures.Blocked('policy', 'Issue를 열어 두는 자동 병합에는 자동 종료 문구가 없는 squash 제목이 필요합니다.')
             if context.MERGE_METHOD != 'rebase' and not re.fullmatch(r'(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([^\r\n)]+\))?!?: [^\r\n]+', title):
                 raise failures.Blocked('policy')
-            if not system.on_ac_power():
-                raise failures.Blocked('power')
             task['merge_attempted'] = True
             storage.save(root / 'state.json', state)
             command = ['gh', 'pr', 'merge', str(task['number']), '--repo', context.REPO, f'--{context.MERGE_METHOD}',

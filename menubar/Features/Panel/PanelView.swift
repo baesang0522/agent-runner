@@ -22,6 +22,17 @@ struct PanelView: View {
                 Spacer()
                 Text("프로젝트 \(store.snapshot?.projects.count ?? 0)")
             }.font(.callout.weight(.medium))
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("배터리 사용 중 실행 허용", isOn: Binding(
+                    get: { store.pendingBattery ?? store.snapshot?.allowBattery ?? false },
+                    set: store.saveBattery
+                ))
+                .toggleStyle(.switch)
+                .disabled(store.snapshot == nil || store.pendingBattery != nil)
+                Text("꺼져 있거나 잔량이 20% 이하면 새 작업만 대기해.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let error = store.batteryError { Text(error).font(.caption).foregroundStyle(.red) }
+            }
             if let error = store.refreshError {
                 Text(error).font(.caption).foregroundStyle(.primary).lineLimit(3)
                 Text("아래 내용은 마지막으로 읽은 기록이야.").font(.caption).foregroundStyle(.secondary)
@@ -51,7 +62,7 @@ struct PanelView: View {
                 Button("작업 전체 보기", action: app.showJobs)
                 Spacer()
                 Menu {
-                    Button("메뉴바 앱 종료") { NSApp.terminate(nil) }.disabled(store.registering || store.savingModels)
+                    Button("메뉴바 앱 종료") { NSApp.terminate(nil) }.disabled(store.registering || store.savingModels || store.pendingBattery != nil)
                 } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 24)
             }
             if let updated = store.updatedAt {

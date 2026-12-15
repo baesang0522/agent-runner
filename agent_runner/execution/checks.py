@@ -173,8 +173,6 @@ def run_steps(root, key, state, path, slot, head, steps, *, base=None, check_tre
     try:
         with environment(root, record, scratch) as (env, cache):
             for kind, argv in remaining:
-                if not system.on_ac_power():
-                    raise failures.Blocked('power')
                 if time.monotonic() >= deadline:
                     raise failures.Blocked('timeout')
                 if check_tree:

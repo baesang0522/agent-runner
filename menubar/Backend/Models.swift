@@ -113,6 +113,7 @@ struct Project: Decodable, Identifiable, Sendable {
 }
 struct Snapshot: Decodable, Sendable {
     let service: String
+    var allowBattery: Bool
     let capacity: Int
     let projects: [Project]
     let tasks: [Job]

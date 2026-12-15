@@ -58,6 +58,12 @@ def retry_ready(task):
     return max(task.get('network_retry_at', 0), task.get('ci_retry_at', 0)) <= time.time()
 
 
+def continuing(task):
+    # A single issue can change workers repeatedly before it reaches merge.
+    return bool(task.get('source_key') or task.get('rework') or task.get('re_review')
+                or (task.get('status') == 'retry_pending' and task.get('started_at')))
+
+
 def discard_status(record):
     if record['status'] == 'discarding' and not system.recorded_pid_alive(record, 'discard_pid'):
         return 'discard_incomplete'

@@ -2,8 +2,9 @@
 from contextlib import contextmanager
 import json
 import re
+import subprocess
 
-from agent_runner.runtime import state as storage
+from agent_runner.runtime import state as storage, system
 
 
 EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')
@@ -13,6 +14,20 @@ MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 def read(root):
     path = root / 'settings.json'
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+def allow_battery(root):
+    return read(root).get('allow_battery') is True
+
+
+def can_start_work(root):
+    try:
+        if system.on_ac_power():
+            return True
+        return allow_battery(root) and system.battery_above_reserve()
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        # An unavailable reading must not unwind the scheduler and terminate active workers.
+        return False
 
 
 @contextmanager
