@@ -119,6 +119,126 @@ class ReworkTests(unittest.TestCase):
             impact='different cases checked', boundary='project_policy'))
         return approvals.request(key, self.state[key])['id']
 
+    def test_body_only_rework_reviews_live_evidence_once_without_a_commit(self):
+        self.make_repo()
+        self.behind = 0
+        items = [dict(finding(name), target='pr_body') for name in ('duration', 'cost')]
+        head = self.pr['head']['sha']
+        old_key, _ = self.candidate()[0]
+        result = dict(outcome='done', report='provide timing and cost in the PR body',
+                      coverage='preserved', coverage_evidence='checked the diff')
+        storage.save(self.root / 'state.json', self.state)
+        with self.local_transport():
+            self.run_worker(lambda *a, **kw: (dict(result, verdict='changes_requested', findings=items), 'logs'))
+            old = copy.deepcopy(self.state[old_key])
+            self.assertEqual(self.candidate(), [])
+            self.assertFalse(any(r.get('rework') for r in self.state.values()))
+            for suffix, resolved in [('unrelated', ()), ('196s to 79s', ('duration',)),
+                                     ('196s to 79s, 117s saved at unit rate', ('duration', 'cost'))]:
+                self.pr['body'] = f'Closes #9\n{suffix}'
+                (key, task), = self.candidate()
+                self.assertEqual((task['role'], task['head']), ('reviewer', head))
+                self.assertEqual(self.candidate(), [(key, task)])
+                self.assertIn(self.pr['body'], prompts.prompt(task, self.path))
+
+                def review(root, key, task, path, state, **kw):
+                    self.assertNotEqual(path, self.path)
+                    checks = [dict(id=name, status='resolved' if item['problem'] in resolved else 'unresolved',
+                                   evidence=f"{item['problem']} checked against {suffix}")
+                              for name, item in task['prior_review']['findings'].items()]
+                    verdict = 'clear' if len(resolved) == 2 else 'changes_requested'
+                    return dict(result, prior_review_checks=checks, findings=[], verdict=verdict), 'logs'
+
+                with patch.object(verification, 'ci_gate', side_effect=verification.CIWaiting('ci')) as ci:
+                    self.run_worker(review)
+                record = self.state[key]
+                self.assertEqual(record['verdict'], 'clear' if len(resolved) == 2 else 'changes_requested')
+                self.assertEqual(bool(record.get('review_verified')), len(resolved) == 2)
+                self.assertEqual(ci.called, len(resolved) == 2)
+                self.assertEqual({item['problem'] for item in record['findings'].values()
+                                  if item['status'] == 'resolved'}, set(resolved))
+                self.assertEqual(self.candidate(), [])
+                self.assertEqual(self.state[old_key], old)
+                self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.path), head)
+                self.assertEqual(getattr(self, 'pushes', 0), 0)
+                if len(resolved) < 2:
+                    with patch.dict(self.pr, body='Closes #9'):
+                        self.assertEqual(self.candidate(), [])
+
+            with (self.mocked_github(), patch.object(verification, 'ci_gate'),
+                  patch.object(verification, 'review_gate', side_effect=failures.Blocked('policy')) as gate,
+                  self.assertRaises(failures.Blocked) as error):
+                lifecycle.finalize(self.root, key, self.state)
+            self.assertEqual(error.exception.code, 'policy')
+            gate.assert_called_once()
+            self.assertFalse(record.get('merge_attempted'))
+
+    def test_body_changed_during_review_requires_fresh_evidence_before_merge(self):
+        self.make_repo()
+        self.behind = 0
+        original_body = self.pr['body']
+        review_key = self.add_feedback(findings={'finding-1': dict(finding('cost'), target='pr_body', status='unresolved')},
+                                       reviewed_body_digest=hashlib.sha256(original_body.encode()).hexdigest())
+        self.pr['body'] += ' with cost evidence'
+        (key, _), = self.candidate()
+        storage.save(self.root / 'state.json', self.state)
+
+        def stale_review(*args, **kwargs):
+            self.pr['body'] = original_body
+            return dict(outcome='done', report='cost checked', verdict='clear', coverage='preserved',
+                        coverage_evidence='checked diff', findings=[],
+                        prior_review_checks=[dict(id='finding-1', status='resolved', evidence='cost comparison')]), 'logs'
+
+        with self.local_transport(), patch.object(lifecycle, 'finalize') as merge:
+            self.run_worker(stale_review)
+        merge.assert_not_called()
+        self.assertFalse(self.state[key].get('review_verified'))
+        self.assertEqual(self.candidate(), [])
+        self.pr['body'] += ' with corrected cost evidence'
+        (_, fresh), = self.candidate()
+        self.assertEqual(fresh['role'], 'reviewer')
+        self.assertEqual(fresh['prior_review']['findings'], self.state[review_key]['findings'])
+
+    def test_body_review_revalidates_body_revision_and_grants(self):
+        self.behind = 0
+        self.review_grant = 2
+        self.add_feedback(grant=2, findings={'finding-1': dict(finding('cost'), target='pr_body', status='unresolved')})
+        self.pr['body'] = 'Closes #9 with a cost comparison'
+        (_, task), = self.candidate()
+        self.assertEqual(task['role'], 'reviewer')
+        with self.mocked_github():
+            for obj, key, changed in [(self.pr, 'body', 'Closes #9'), (self.pr['head'], 'sha', 'x'),
+                                      (self.pr['base'], 'sha', 'y')]:
+                with self.subTest(field=key), patch.dict(obj, {key: changed}), self.assertRaises(failures.Blocked):
+                    selection.validate(task, self.state)
+            with patch.object(self, 'live_base', 'new-base', create=True), self.assertRaises(failures.Blocked):
+                selection.validate(task, self.state)
+            for field in ('grant', 'review_grant'):
+                with self.subTest(grant=field), patch.object(self, field, None), self.assertRaises(failures.Blocked):
+                    selection.validate(task, self.state)
+            with patch.object(github, 'api', side_effect=failures.GitHubConnectionError('offline')):
+                with self.assertRaises(failures.GitHubConnectionError):
+                    selection.validate(task, self.state)
+        del self.pr['body']
+        self.assertEqual(self.candidate(), [])
+
+    def test_body_review_requires_every_open_blocker_to_target_the_pr_body(self):
+        self.behind = 0
+        body = dict(finding('timing'), target='pr_body', status='unresolved')
+        for item in (dict(finding('test'), target='repository', status='unresolved'),
+                     dict(finding('README'), status='unresolved'), 'legacy code finding'):
+            with self.subTest(item=item):
+                self.add_feedback(findings={'finding-1': body, 'finding-2': item})
+                (_, task), = self.candidate()
+                self.assertEqual((task['role'], task['rework_reason']), ('coder', 'review'))
+                with self.assertRaises(failures.Blocked):
+                    repository.tested_commit(self.root, task, task['head'])
+                with self.assertRaises(failures.Blocked):
+                    verification.confirm_rework_head(task, self.path, self.pr['head']['ref'], task['head'], self.pr)
+        self.add_feedback(findings={'finding-1': body, 'finding-2': dict(finding('fixed'), status='resolved'),
+                                    'finding-3': dict(finding('optional', 'follow_up'), status='unresolved')})
+        self.assertEqual(self.candidate()[0][1]['role'], 'reviewer')
+
     def test_feedback_handoff_persists_report_and_uses_same_authorized_pr(self):
         self.behind = 0
         self.state['coder']['authorized_at'] = '2026-12-01T00:00:00Z'

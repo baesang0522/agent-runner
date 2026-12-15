@@ -202,6 +202,7 @@ def prepare(root, task):
     else:
         pr = github.api(f'repos/{context.REPO}/pulls/{n}')
         selection.check_review_revision(task, pr)
+        task['reviewed_body_digest'] = selection.body_digest(pr.get('body'))
         if task['grant'] and selection.label_authorization(n, context.LABELS['reviewer']) != task['grant']:
             raise RuntimeError('리뷰 실행 라벨 승인이 변경됐다.')
         # FETCH_HEAD is shared by worktrees; fetch and use the verified SHA directly.

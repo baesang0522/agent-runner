@@ -63,6 +63,7 @@ def feedback(state, pr, head, *, for_re_review=False):
     valid = []
     for key, review in state.items():
         if (review.get('role') != 'reviewer' or review.get('number') != pr or review.get('head') != head
+                or review.get('reason') == 'body_changed'
                 or not key.startswith(f"pr-{pr}-{head}-{review.get('base')}-")):
             continue
         if review.get('review_completed') or review.get('coverage') in ('incomplete', 'approval_required'):
@@ -95,10 +96,19 @@ def follow_up(item):
     return isinstance(item, dict) and item.get('category') == 'follow_up'
 
 
+def body_only_findings(items):
+    if not isinstance(items, dict):
+        return False
+    required = [item for item in items.values() if not follow_up(item)
+                and not (isinstance(item, dict) and item.get('status') == 'resolved')]
+    return bool(required) and all(isinstance(item, dict) and item.get('target') == 'pr_body'
+                                  for item in required)
+
+
 def prior_review(state, pr):
     previous = []
     for key, review in state.items():
-        if (review.get('role') != 'reviewer' or review.get('number') != pr
+        if (review.get('role') != 'reviewer' or review.get('reason') == 'body_changed' or review.get('number') != pr
                 or not key.startswith(f"pr-{pr}-{review.get('head')}-{review.get('base')}-")):
             continue
         incomplete_items = review.get('verdict') == 'incomplete' and (
@@ -187,7 +197,8 @@ def missing_finding_review(record, state):
                 or current.get('status') != 'resolved' or item.get('status') != 'resolved'
                 or not current.get('check_evidence')
                 or any(current.get(field) != item.get(field)
-                       for field in (*FINDING_FIELDS, 'category', 'promotion_evidence', 'exception', 'legacy_reports'))):
+                       for field in (*FINDING_FIELDS, 'target', 'category', 'promotion_evidence',
+                                     'exception', 'legacy_reports'))):
             return True
     return False
 
