@@ -30,7 +30,7 @@ class PanelMenuTests(unittest.TestCase):
     def test_more_menu_contains_only_guarded_quit_button(self):
         panel = Path(__file__).resolve().parents[1] / 'menubar/Features/Panel/PanelView.swift'
         menu = ('Menu { Button("메뉴바 앱 종료") { NSApp.terminate(nil) }'
-                '.disabled(store.registering || store.savingModels) '
+                '.disabled(store.registering || store.savingModels || store.pendingBattery != nil) '
                 '} label: { Image(systemName: "ellipsis.circle") }')
         self.assertIn(menu, ' '.join(panel.read_text().split()))
 
@@ -57,6 +57,17 @@ class MenuBarTests(unittest.TestCase):
     def snapshot(self):
         with patch.object(bridge, 'service_status', return_value='ready'):
             return bridge.snapshot(self.config)
+
+    def test_battery_toggle_is_shared_and_preserves_other_settings(self):
+        path = self.common / 'settings.json'
+        storage.save(path, {'role_models': {'coder': 'test'}})
+        self.assertFalse(self.snapshot()['allow_battery'])
+        for value in ('on', 'off'):
+            args = ['bridge', '--config', str(self.config), 'save-battery', '--allow-battery', value]
+            with patch('sys.argv', args), redirect_stdout(io.StringIO()):
+                self.assertEqual(bridge.main(), 0)
+            self.assertEqual(self.snapshot()['allow_battery'], value == 'on')
+            self.assertEqual(json.loads(path.read_text())['role_models'], {'coder': 'test'})
 
     def request_retry(self, job):
         args = ['bridge', '--config', str(self.config), 'retry', '--id', job['id'],

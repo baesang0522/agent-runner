@@ -41,6 +41,39 @@ class QueueTests(unittest.TestCase):
     def sync(self, found=None):
         return queue.synchronize(self.data, found)
 
+    def test_battery_admission_and_reserve(self):
+        with patch.object(system, 'on_ac_power', return_value=False):
+            self.assertFalse(settings.can_start_work(self.common))
+            with settings.edit(self.common) as config:
+                config['allow_battery'] = True
+            for percent, allowed in ((21, True), (20, False), (0, False), (None, False)):
+                output = f"Now drawing from 'Battery Power'\n -InternalBattery-0 (id=123)\t{percent}%; discharging"
+                with self.subTest(percent=percent), patch.object(system, 'run', return_value=output):
+                    self.assertEqual(settings.can_start_work(self.common), allowed)
+
+    def test_battery_pause_dispatches_existing_review_but_not_new_issue(self):
+        storage.save_task(self.root / 'a', 'coder', self.task(status='done', pr=10))
+        review = dict(role='reviewer', number=10, source_key='coder', head='head', base='base')
+        new = self.task(2)
+        child = MagicMock(pid=os.getpid())
+        child.poll.return_value = 0
+        child.wait.side_effect = lambda: storage.save_task(self.root / 'a', 'review', dict(review, status='done'))
+        with (patch.object(system, 'on_ac_power', return_value=False),
+              patch.object(scheduler, 'scan', side_effect=lambda data, **kw: self.sync(
+                  {'a': [('review', review)], 'b': [('new', new)]})),
+              patch.object(scheduler.subprocess, 'Popen', return_value=child) as launch,
+              patch.object(scheduler.time, 'sleep')):
+            scheduler.schedule(self.root / 'config.json', self.data)
+        launch.assert_called_once()
+        self.assertIn('example/a:issue-1:1', launch.call_args.args[0])
+        self.assertFalse(child.terminate.called)
+
+    def test_battery_pause_still_resumes_ci_and_rework(self):
+        for task in (dict(status='retry_pending', started_at='started', ci_retry_at=100),
+                     dict(rework=True, source_key='coder'), dict(re_review=True)):
+            self.assertTrue(queue.continuing(task))
+        self.assertFalse(queue.continuing(self.task()))
+
     def test_retry_lock_reason_survives_sync_until_retry_is_claimed(self):
         task = self.task(status='retry_pending')
         storage.save(self.root / 'a' / 'state.json', {'retry': task})

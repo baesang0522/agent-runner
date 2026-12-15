@@ -9,7 +9,7 @@ from agent_runner import paths
 from agent_runner.execution import worker
 from agent_runner.github import external, repository
 from agent_runner.notifications import mail
-from agent_runner.projects import configuration
+from agent_runner.projects import configuration, settings
 from agent_runner.runtime import errors as failures, queue, state as storage, system
 
 
@@ -61,7 +61,13 @@ def schedule(path, data, project=None):
     if project is not None and project not in data['projects']:
         raise ValueError(f'등록되지 않은 프로젝트: {project}')
     with storage.locked(root):
-        if not data['projects'] or not system.on_ac_power():
+        if not data['projects']:
+            return 0
+        allow_new = settings.can_start_work(root)
+        if not allow_new and not any(
+                e['status'] in ('running', 'awaiting', 'starting')
+                or (e['status'] == 'pending' and queue.continuing(e['task']))
+                for e in queue.synchronize(data)['entries']):
             return 0
         current = scan(data)
         last_scan = time.monotonic()
@@ -95,6 +101,7 @@ def schedule(path, data, project=None):
                 handoffs = {e['project'] for e in current['entries']
                             if e['id'] in completed and e['status'] in ('awaiting', 'done')}
                 if due or handoffs:
+                    allow_new = settings.can_start_work(root)
                     current = scan(data, names=None if due else sorted(handoffs))
                     if due:
                         last_scan = now
@@ -109,6 +116,7 @@ def schedule(path, data, project=None):
                                  entry['task'].get('ci_retry_at'), entry['task'].get('repair_generation'))
                         if (len(children) >= storage.MAX_PARALLEL_TASKS or occupied >= storage.MAX_PARALLEL_TASKS
                                 or entry['status'] != 'pending' or entry['id'] in children or token in attempted
+                                or (not allow_new and not queue.continuing(entry['task']))
                                 or entry['reason'] in ('network', 'service') or not queue.retry_ready(entry['task'])
                                 or (project is not None and entry['project'] != project)):
                             continue

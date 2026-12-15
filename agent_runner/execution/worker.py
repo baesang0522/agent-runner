@@ -10,7 +10,7 @@ from agent_runner.execution import approvals, checks as runner_checks, codex, ev
 from agent_runner.github import client as github, lifecycle, publication, repository, rework, selection, verification
 from agent_runner.metrics import timing as timings
 from agent_runner.notifications import mail
-from agent_runner.projects import context
+from agent_runner.projects import context, settings
 from agent_runner.runtime import errors as failures, queue, state as storage, system
 
 
@@ -923,11 +923,15 @@ def once(root, queue_id=None):
                 raise failures.Blocked('interrupted')
             pending = None
             try:
-                if not system.on_ac_power():
+                allow_new = (queued is not None and queue.continuing(queued['task'])
+                             or settings.can_start_work(context.MAIL_ROOT or root))
+                if not allow_new:
                     if queued is not None:
                         queued['reason'] = 'power'
-                    print('전원 미연결: 대기', flush=True)
-                    return
+                        return
+                    if not any(r.get('status') == 'retry_pending' or (
+                            r.get('status') == 'done' and (r.get('pr') or r.get('obsolete_base'))) for r in state.values()):
+                        return
                 repository.prerequisites()
                 legacy = any(selection.old_limit(r) or selection.blocked_feedback(r) for r in state.values())
                 if legacy:
@@ -957,6 +961,8 @@ def once(root, queue_id=None):
                 else:
                     choices = chain(retries, found if legacy else selection.candidates(state))
                 for key, task in choices:
+                    if not allow_new and not queue.continuing(task):
+                        continue
                     if selection.cancelled_request(task, state):
                         continue
                     if not queue.retry_ready(task):

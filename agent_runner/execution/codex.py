@@ -121,8 +121,6 @@ def supervised(root, key, state, slot, command, env, log, deadline, prompt=None)
         process.stdin.close()
         while process.poll() is None:
             storage.active_state(root, key)
-            if not system.on_ac_power():
-                raise failures.Blocked('power')
             if time.monotonic() >= deadline:
                 raise failures.Blocked('timeout')
             try:
@@ -214,8 +212,6 @@ def execute(root, key, task, path, state, slot=None):
     (folder / 'prompt.txt').write_text(prompt)
     rework = task.get('rework', False)
     environment = task_environment(task)
-    if not system.on_ac_power():
-        raise RuntimeError('작업 시작 전 전원 연결이 해제됐다.')
     config = settings.read(context.MAIL_ROOT or root)
     role = task['role']
     model = settings.role_model(config.get('role_models', {}), role)
