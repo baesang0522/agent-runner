@@ -50,6 +50,7 @@ PLANNED_EDIT_SCHEMA = dict(EDIT_SCHEMA, properties={**EDIT_SCHEMA['properties'],
                            required=[*EDIT_SCHEMA['required'], 'verification_plan'])
 
 FINDING = {name: {'type': 'string'} for name in FINDING_FIELDS}
+FINDING['target'] = {'type': 'string', 'enum': ['pr_body', 'repository']}
 EXCEPTION = {'anyOf': [{'type': 'null'}, {
     'type': 'object', 'properties': {k: {'type': 'string'} for k in EXCEPTION_FIELDS},
     'required': list(EXCEPTION_FIELDS), 'additionalProperties': False,
@@ -339,6 +340,14 @@ exception.impact에 중대한 실제 피해, must_fix에 이번 PR에서 해결�
 <prior_review>
 {json.dumps(prior, ensure_ascii=False, indent=2)}
 </prior_review>'''
+    if 'review_body' in task:
+        instruction += f'''
+GitHub에서 다시 읽은 아래 PR 본문과 이전 필수 지적의 acceptance·verification을 ID별로 대조한다.
+각 조건에 해당하는 본문 구절과 판단 근거를 evidence에 기록한다. 무관한 변경·일부만 반영된 지적은 unresolved,
+검증할 수 없는 지적은 needs_evidence로 남긴다.
+<pr_body>
+{task['review_body']}
+</pr_body>'''
     if task.get('ci_evidence_revision') == [task['head'], task['base']]:
         common += '필수 CI가 완료되어 다시 검토한다. 현재 커밋의 실제 CI 결과와 이전에 보류한 완료 조건을 대조한다.\n'
     if runner_result := task.get('runner_checks'):
@@ -389,6 +398,7 @@ Issue의 의도·완료 조건·제외 범위·유지 조건을 먼저 읽고 �
 독립 근거와 모든 차단 해결을 확인하면 선택 항목이 남아도 verdict=clear다. 미확인은 incomplete다.
 수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.
 findings에는 새 지적만 한 번씩 기록한다. 실행기가 영속 ID를 부여한다.
+target은 GitHub PR 본문 편집만으로 충족할 수 있는 지적에만 pr_body를 쓴다. 파일 변경이 필요하거나 불분명하면 repository다.
 problem에 문제점, condition에 발생 조건, impact에 영향, evidence에 관련 조건·코드 위치·가능한 재현 결과와 차단 시 이번 수정이 필수인 이유(위험하면 코드 경로),
 acceptance에 관찰 가능한 완료 조건, verification에 테스트 입력·기대 결과·확인 방법을 적는다. 새 항목이 없으면 빈 배열을 쓴다.
 clear이면 현재 PR 전체 변경을 설명하는 한국어 Conventional Commits merge_title을 작성한다.

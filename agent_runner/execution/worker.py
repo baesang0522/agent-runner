@@ -1143,7 +1143,7 @@ def once(root, queue_id=None):
                     record['stage'] = 'review'
                 execute_verified(root, key, state, slot)
                 if task['role'] == 'reviewer':
-                    if record.get('decision_history') or record.get('pending_approvals'):
+                    if 'review_body' in record or record.get('decision_history') or record.get('pending_approvals'):
                         latest = storage.load_state(root)
                         pr = github.api(f'repos/{context.REPO}/pulls/{record["number"]}')
                         selection.validate_review(record, latest, pr, live=True)

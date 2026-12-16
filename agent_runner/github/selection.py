@@ -1,5 +1,6 @@
 """승인 라벨·PR 신뢰 확인과 새 작업 선택."""
 from datetime import datetime
+import hashlib
 import re
 from urllib.parse import quote
 
@@ -63,14 +64,30 @@ def trusted_pr(pr):
             and pr['base']['ref'] == context.BASE)
 
 
+def body_digest(body):
+    return hashlib.sha256(body.encode()).hexdigest() if isinstance(body, str) else None
+
+
 def check_review_revision(task, pr, *, live=False):
     for refresh in (False, True):
         if refresh:
             pr = github.api(f'repos/{context.REPO}/pulls/{task["number"]}')
         if not trusted_pr(pr) or pr['head']['sha'] != task['head']:
             raise failures.Blocked('sha', '검토 중 PR 상태·head가 변경됐다. 이 보고는 최신 결과가 아니다.')
+        if ('review_body' not in task and task.get('re_review')
+                and evidence.body_only_findings(task.get('prior_review', {}).get('findings'))):
+            # A queued older review can still pin the body, but its saved verdict cannot.
+            if task.get('model_completed') or task.get('review_verified') or not isinstance(pr.get('body'), str):
+                raise failures.Blocked('body_changed')
+            task['review_body'] = pr['body']
+        if 'review_body' in task:
+            if (pr.get('number') != task['number'] or (task.get('issue') is not None
+                    and pr['head'].get('ref') != f'codex/issue-{task["issue"]}-local-agent')):
+                raise failures.Blocked('sha')
+            if pr.get('body') != task['review_body']:
+                raise failures.Blocked('body_changed')
         matches = pr['base']['sha'] == task['base']
-        if (live or refresh or not matches) and current_base() != task['base']:
+        if (live or 'review_body' in task or refresh or not matches) and current_base() != task['base']:
             raise failures.Blocked('base_changed')
         if matches:
             return
@@ -104,11 +121,18 @@ def superseded_review(key, state):
         for other_key, review in revision_reviews(state, task['number'], task.get('head'), task.get('base')))
 
 
+def interrupted_body_review(review):
+    return review.get('status') == 'blocked' and review.get('reason') == 'body_changed'
+
+
 def new_review_allowed(task, state):
-    _, latest = latest_review(state, task['number'], task.get('head'), task.get('base'))
-    return (not latest or (latest.get('obsolete_base') and not task.get('obsolete_base')
-                           and latest.get('reason') != 'base_limit')
-            or bool(task.get('grant') and task['grant'] != latest.get('grant')))
+    latest_key, latest = latest_review(state, task['number'], task.get('head'), task.get('base'))
+    if not latest or (task.get('grant') and task['grant'] != latest.get('grant')):
+        return True
+    if parent := task.get('body_review_of'):
+        latest_parent = latest.get('body_review_of') or latest.get('prior_review', {}).get('review_key')
+        return latest_key == parent or (interrupted_body_review(latest) and latest_parent == parent)
+    return bool(latest.get('obsolete_base') and not task.get('obsolete_base') and latest.get('reason') != 'base_limit')
 
 
 def replaced_review_grant(grant, review):
@@ -119,7 +143,10 @@ def reviewer_handoff(task, source, state):
     current = evidence.feedback(state, task['number'], task['head'], for_re_review=True)
     if current:
         review = state[current['review_key']]
-        if task.get('review_verified') or not task.get('grant') or task['grant'] == review.get('grant'):
+        body_review = (task.get('body_review_of') == current['review_key']
+                       and evidence.body_only_findings(review.get('findings')))
+        reapproved = task.get('grant') and task['grant'] != review.get('grant')
+        if task.get('review_verified') or not (body_review or reapproved):
             raise failures.Blocked('review', '현재 커밋에 미해결 리뷰 지적이 있다.')
 
     handoff = evidence.handoff(source, state, task['head'])
@@ -256,6 +283,8 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         feedback_review = state.get(pending_feedback.get('review_key'), {})
         reapproved = bool(grant and pending_feedback and grant != feedback_review.get('grant')
                           and (feedback_review.get('grant') or not feedback))
+        body_only = (evidence.body_only_findings(feedback_review.get('findings'))
+                     and evidence.body_only_findings(evidence.prior_review(state, n)['prior_review']['findings']))
         managed_timing = {}
         managed_authorized = (managed and issue_number == managed.get('number') and managed.get('grant')
                               and managed.get('worktree') and managed.get('head') == head
@@ -270,9 +299,10 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         recoveries = max((r['base_recoveries'] for r in recovering), default=0)
         if managed_authorized:
             recoveries = max(recoveries, managed.get('base_recoveries', 0))
-        if managed_authorized and not reapproved:
-            if pending_feedback and not feedback:
-                continue
+        check_rework = managed_authorized and not reapproved
+        if check_rework and pending_feedback and not feedback:
+            continue
+        if check_rework or (reapproved and body_only):
             latest = pr if only_pr else github.api(f'repos/{context.REPO}/pulls/{n}')
             if sync_external:
                 pulls[index] = latest
@@ -280,9 +310,10 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                     or (latest['head']['sha'], latest['head']['ref']) != (head, pr['head']['ref'])):
                 continue
             pr = latest
-            head, base = latest['head']['sha'], current_base()
+        if check_rework:
+            base = current_base()
             comparison = github.api(f'repos/{context.REPO}/compare/{base}...{head}')
-            review_base = latest['base']['sha']
+            review_base = pr['base']['sha']
             latest_key, review = latest_review(state, n, head, base)
             if (feedback_review.get('reason') in ('rework_limit', 'base_limit')
                     or (feedback_review.get('grant') and not grant)):
@@ -292,10 +323,17 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
                     and (not grant or grant == review.get('grant'))):
                 continue
             reason = 'review' if feedback else ('tests' if repair else None)
-            if review_base == base and latest.get('mergeable') is False:
+            if review_base == base and pr.get('mergeable') is False:
                 reason = 'conflict'
             elif comparison['behind_by'] > 0:
                 reason = 'behind'
+            if reason == 'review' and not repair and body_only:
+                body = pr.get('body')
+                if (not isinstance(body, str) or review_base != base or review_blocks_edit(latest_key, review, repair)
+                        or body_digest(body) == feedback_review.get('reviewed_body_digest')):
+                    continue
+                timing.update(body_review_of=feedback['review_key'], review_body=body, re_review=True)
+                reason = None
             # An older runner may already have published this commit without itemized checks.
             if not reason and not review and managed.get('rework') and not managed.get('targets'):
                 reason = 'verify_history'
@@ -339,10 +377,25 @@ def candidates(state, *, sync_external=False, queued_entries=(), only_pr=None, r
         if not legacy and (grant or managed):
             head, base = pr['head']['sha'], pr['base']['sha']
             key = f'pr-{n}-{head}-{base}-{grant or 0}'
+            if reapproved and body_only:
+                timing.update(body_review_of=pending_feedback['review_key'], review_body=pr.get('body'))
+            if 'review_body' in timing:
+                digest = body_digest(timing['review_body'])
+                original = state.get(key, {})
+                if digest is None or (original.get('reviewed_body_digest') == digest
+                                      and not interrupted_body_review(original)):
+                    continue
+                key += f'-body-{digest}'
             if state.get(key, {}).get('obsolete_base') and recoveries:
                 if current_base() != base:
                     continue
                 key += f'-base-retry-{recoveries}'
+            if 'review_body' in timing:
+                body_key = key
+                attempt = 1
+                while interrupted_body_review(state.get(key, {})):
+                    attempt += 1
+                    key = f'{body_key}-retry-{attempt}'
             if key not in state:
                 if issue_number:
                     timing['issue'] = issue_number
@@ -409,6 +462,7 @@ def validate_review(task, state, pr, *, live=False):
             raise failures.Blocked('permission')
     elif not task.get('grant'):
         raise failures.Blocked('permission')
-    if task.get('grant') and label_authorization(task['number'], context.LABELS['reviewer']) != task['grant']:
+    if (task.get('grant') or 'review_body' in task) and label_authorization(
+            task['number'], context.LABELS['reviewer']) != task.get('grant'):
         raise failures.Blocked('permission')
     check_review_revision(task, pr, live=live)
