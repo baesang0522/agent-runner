@@ -327,6 +327,14 @@ class ParallelTests(unittest.TestCase):
                              system.process_record(os.getpid(), 'worker_pid'))
         self.assertFalse((folder / 'process.json').exists())
 
+    def test_execute_rejects_temporary_directory_inside_worktree(self):
+        self.project.mkdir()
+        with patch.object(tempfile, 'tempdir', str(self.project)), patch.object(codex, 'supervised') as launch:
+            with self.assertRaisesRegex(failures.Blocked, 'Worktree 안'):
+                codex.execute(self.root, 'one', dict(role='coder', number=1), self.project, {'one': {}})
+        launch.assert_not_called()
+        self.assertEqual(list(self.project.iterdir()), [])
+
     def test_execute_isolates_environment_and_inherits_slot_fd(self):
         child, awake = MagicMock(pid=123), MagicMock()
         child.poll.return_value = None
@@ -342,6 +350,7 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(options['pass_fds'], (slot[1],))
         env = options['env']
         scratch = Path(env['UV_PROJECT_ENVIRONMENT']).parent
+        self.assertIn('$RUNNER_ARTIFACT_DIR', child.stdin.write.call_args.args[0])
         self.assertFalse(scratch.is_relative_to(self.project))
         self.assertEqual(Path(env['UV_CACHE_DIR']), scratch / 'uv-cache')
         self.assertEqual(Path(env['RUFF_CACHE_DIR']), scratch / 'ruff-cache')

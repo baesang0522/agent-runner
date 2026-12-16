@@ -220,6 +220,12 @@ def execute(root, key, task, path, state, slot=None):
     timeout = context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
     started = time.monotonic()
     with environment as env, (folder / 'execution.log').open('w') as log:
+        scratch = Path(env['UV_PROJECT_ENVIRONMENT']).parent.resolve()
+        if scratch.is_relative_to(path.resolve()):
+            raise failures.Blocked('environment', '작업 임시 경로가 Worktree 안에 있습니다.')
+        artifacts = scratch / 'artifacts'
+        artifacts.mkdir(mode=0o700)
+        env.update(TMPDIR=str(scratch), RUNNER_ARTIFACT_DIR=str(artifacts))
         print(f'{role} 요청 모델: {requested}', file=log, flush=True)
         print(f'요청 추론 강도: {effort or "Codex 기본 설정 사용"}', file=log, flush=True)
         state[key].update(requested_model=model, requested_effort=effort, report_dir=str(folder))
