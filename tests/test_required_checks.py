@@ -187,6 +187,40 @@ class RequiredChecksTests(unittest.TestCase):
             self.invoke()
         self.assertEqual(self.events, ['preflight', 'setup', 'test', 'agent'])
 
+    def test_ci_reviewer_reuses_only_matching_registered_results(self):
+        context.PROJECT.update(verification_mode='ci', test_commands=['false # full suite'],
+                               local_test_commands=[' false # full suite ', self.test])
+        context.REQUIRED_CHECKS = {'Example CI': 15368}
+        self.record['verification_mode'] = 'ci'
+        self.invoke()
+        self.assertEqual(self.events, ['preflight', 'agent', 'setup', 'test', 'dry-run', 'push', 'pr'])
+        source = self.record
+        source['status'] = 'done'
+        self.path = self.root / 'worktrees' / 'pr-12-review'
+        self.git(self.repo, 'worktree', 'add', '--detach', str(self.path), self.remote)
+        self.key = 'review'
+        self.record = self.state[self.key] = dict(role='reviewer', number=12, source_key='issue-9',
+                                                  head=self.remote, base=self.base, verification_mode='ci')
+        self.events.clear()
+        with patch.object(verification, 'verify_result', return_value={}):
+            self.invoke()
+            self.assertEqual(self.events, ['agent'])
+            self.assertEqual(self.record['runner_checks']['reused_from'], 'issue-9')
+            self.assertIn(source['report'], prompts.prompt(self.record, self.path))
+            folder = Path(source['runner_checks']['report_dir'])
+            for change in ('head', 'base', 'commands', 'environment_id'):
+                saved = source['runner_checks']
+                stale = dict(source, runner_checks=dict(saved, **{change: 'stale'}))
+                with self.subTest(change=change):
+                    self.assertFalse(checks.reuse_for_review(self.root, self.record, stale))
+            proof = json.loads((folder / 'result.json').read_text())
+            proof['steps'][1]['exit_code'] = 1
+            storage.save(folder / 'result.json', proof)
+            self.events.clear()
+            self.invoke()
+            self.assertEqual(self.events, ['preflight', 'setup', 'test', 'agent'])
+            self.assertNotIn('reused_from', self.record['runner_checks'])
+
     def test_ci_mode_with_empty_commands_still_publishes_through_runner(self):
         context.PROJECT.update(verification_mode='ci', test_commands=[])
         context.REQUIRED_CHECKS = {'Example CI': 15368}

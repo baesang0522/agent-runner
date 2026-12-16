@@ -4287,6 +4287,18 @@ Path("too-late").touch()
         self.assertNotEqual(prior['review_key'], old)
         self.assertEqual((prior['head'], prior['findings']['finding-2']['problem']), (retry['head'], 'second'))
 
+    def test_optional_suggestion_needs_no_acceptance_or_verification_plan(self):
+        note = dict(finding('style', 'follow_up'), condition='', impact='', acceptance='', verification='')
+        result = dict(verdict='clear', findings=[note])
+        ledger = evidence.review_findings(None, result)
+        self.assertEqual(ledger['finding-1']['status'], 'unresolved')
+        for invalid in (dict(note, category='initial'), dict(note, evidence='')):
+            with self.assertRaises(failures.Blocked):
+                evidence.review_findings(None, dict(result, findings=[invalid]))
+        with self.assertRaises(failures.Blocked):
+            evidence.review_findings(None, dict(result, criterion_checks=[
+                dict(criterion='required', status='needs_evidence', evidence='not tested')]))
+
     def test_follow_up_can_clear_but_unverified_prior_cannot(self):
         prior = dict(findings={'finding-1': 'old report'})
         check = dict(id='finding-1', status='resolved', evidence='checked input and result at latest SHA')

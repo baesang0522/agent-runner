@@ -798,7 +798,18 @@ def verify_review_commands(root, key, state, path, slot):
         return
     record['stage'] = 'verify'
     with timings.timed_stage(root, record, 'verify'):
+        source = state.get(record.get('source_key'), {})
+        matching = (source.get('role') == 'coder' and source.get('status') == 'done'
+                    and source.get('pr') == record['number'] and source.get('head') == record['head']
+                    and source.get('base') == record['base'] and evidence.ci_mode(source) == evidence.ci_mode(record))
+        record.pop('coder_report', None)
+        if matching and not source.get('rework') and source.get('report'):
+            record['coder_report'] = source['report']
+        if record.get('runner_checks', {}).get('reused_from'):
+            record.pop('runner_checks')
         if evidence.needs_review_commands(record):
+            if matching and not record.get('runner_checks'):
+                runner_checks.reuse_for_review(root, record, source)
             if not runner_checks.same_result(record, record['head'], record['base']):
                 runner_checks.preflight(root, key, state, path, slot)
             runner_checks.registered(root, key, state, path, slot, record['head'], record['base'])
