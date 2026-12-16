@@ -520,6 +520,10 @@ class RequiredChecksTests(unittest.TestCase):
         self.assertEqual(self.record['base_recoveries'], 1)
         self.assertEqual(self.record['used_rework_attempts'], 0)
 
+    def test_dns_retry_reverifies_after_environment_changes(self):
+        with patch.dict(os.environ, LANG='C'):
+            self.assert_dns_retry_reverifies(lambda: os.environ.update(LANG='en_US.UTF-8'))
+
     def test_dns_retry_reverifies_after_registered_command_changes(self):
         def change_command():
             self.test += ' && true'

@@ -186,7 +186,7 @@ def run_steps(root, key, state, path, slot, head, steps, *, base=None, check_tre
     has_push = bool(steps and steps[-1][0] == 'push')
     identity = None
     if has_push:
-        identity = dict(head=head, base=base, worktree=str(path),
+        identity = dict(head=head, base=base, worktree=str(path), environment_id=environment_id(record),
                         steps=[dict(kind=kind, argv=argv) for kind, argv in steps[:-1]])
     config = settings.read(context.MAIL_ROOT or root)
     deadline = time.monotonic() + context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
