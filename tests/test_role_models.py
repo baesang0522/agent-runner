@@ -168,13 +168,17 @@ class RoleModelTests(unittest.TestCase):
                 if role == 'reviewer' and model == 'model-b':
                     self.save('new-model', '')
                     settings.save_models(self.root, 'new-model', '', 'medium')
+                env = start.call_args_list[0].kwargs['env']
+                scratch = Path(env['UV_PROJECT_ENVIRONMENT']).parent.resolve()
+                artifacts = Path(env['RUNNER_ARTIFACT_DIR'])
+                self.assertEqual(artifacts.parent, scratch)
+                self.assertEqual(Path(env['TMPDIR']), scratch)
+                self.assertFalse(artifacts.is_relative_to(self.project.resolve()))
+                (artifacts / 'preview.html').write_text('preview')
                 if rework:
-                    env = start.call_args_list[0].kwargs['env']
-                    scratch = Path(env['UV_PROJECT_ENVIRONMENT']).parent
                     self.assertEqual(scratch.parent.resolve(), Path(tempfile.gettempdir()).resolve())
-                    self.assertEqual(Path(env['UV_CACHE_DIR']).parent, scratch)
-                    self.assertEqual(Path(env['RUFF_CACHE_DIR']).parent, scratch)
-                    scratch.joinpath('fixture').write_text('test scratch')
+                    self.assertEqual(Path(env['UV_CACHE_DIR']).parent.resolve(), scratch)
+                    self.assertEqual(Path(env['RUFF_CACHE_DIR']).parent.resolve(), scratch)
                 log = start.call_args_list[0].kwargs['stderr']
                 print('model: reported-model\nreasoning effort: high', file=log)
                 print('ERROR: model_not_found', file=log, flush=True)
@@ -190,10 +194,9 @@ class RoleModelTests(unittest.TestCase):
             self.assertIn(model or '기본 설정', str(error.exception))
             self.assertEqual(start.call_count, 2)
             args = start.call_args_list[0].args[0]
+            self.assertFalse(Path(start.call_args_list[0].kwargs['env']['UV_PROJECT_ENVIRONMENT']).parent.exists())
             if rework:
                 self.assertNotIn('--add-dir', args)
-                scratch = Path(start.call_args_list[0].kwargs['env']['UV_PROJECT_ENVIRONMENT']).parent
-                self.assertFalse(scratch.exists())
                 self.assertNotIn('--approve-for-me', args)
                 self.assertIn('approval_policy="never"', args)
                 self.assertEqual(args[args.index('--sandbox') + 1], 'workspace-write')
