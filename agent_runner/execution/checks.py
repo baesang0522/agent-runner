@@ -1,5 +1,6 @@
 """등록된 명령만 실행하고 최종 커밋의 검증 근거를 만든다."""
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,20 @@ exec git "$@"
             executable, 'push', '--dry-run', '--no-follow-tags', *lease, 'origin', ref]
 
 
+VERIFIER_ENV = ('HOME', 'CODEX_HOME', 'PATH', 'USER', 'LANG', 'LC_ALL', 'TMPDIR',
+                'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
+                'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'GH_PROMPT_DISABLED', 'PYTHONDONTWRITEBYTECODE',
+                'UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR')
+
+
+def environment_id(record):
+    # Temporary working directories differ for each run. Never persist environment values.
+    env = codex.task_env(record)
+    inputs = [env.get(k) for k in VERIFIER_ENV if k not in ('UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR')]
+    inputs.extend([sys.executable, sys.version, context.PROJECT.get('tools', [])])
+    return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
 @contextmanager
 def environment(root, record, scratch=None):
     repository.check_state_location(root)
@@ -88,10 +103,7 @@ def environment(root, record, scratch=None):
         raise failures.Blocked('environment', '프로젝트 uv 캐시 경로에 심볼릭 링크가 있습니다.')
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     with codex.task_environment(record, scratch) as source:
-        env = {key: source[key] for key in ('HOME', 'CODEX_HOME', 'PATH', 'USER', 'LANG', 'LC_ALL', 'TMPDIR',
-               'XDG_CONFIG_HOME', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM',
-               'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'GH_PROMPT_DISABLED', 'PYTHONDONTWRITEBYTECODE',
-               'UV_PROJECT_ENVIRONMENT', 'RUFF_CACHE_DIR') if key in source}
+        env = {key: source[key] for key in VERIFIER_ENV if key in source}
         env.update(UV_CACHE_DIR=str(cache), XDG_CACHE_HOME=str(Path(env['UV_PROJECT_ENVIRONMENT']).parent / 'cache'))
         yield env, cache
 
@@ -130,6 +142,10 @@ def resumed_steps(folder, record, identity):
     if (folder is None or record['dry_run_resume'].get('identity') != identity
             or not (scratch := folder / 'environment').is_dir() or scratch.resolve() != scratch):
         return None
+    return completed_steps(folder, identity)
+
+
+def completed_steps(folder, identity):
     try:
         proof = json.loads((folder / 'result.json').read_text())
         results = proof['steps']
@@ -137,7 +153,7 @@ def resumed_steps(folder, record, identity):
         if ((proof['head'], proof['base']) == (identity['head'], identity['base'])
                 and [(row['kind'], row['argv']) for row in passed]
                 == [(step['kind'], step['argv']) for step in identity['steps']]
-                and all(row['exit_code'] == 0 and Path(row['log']).parent == folder
+                and all(row['exit_code'] == 0 and Path(row['log']).parent == folder and not Path(row['log']).is_symlink()
                         and Path(row['log']).is_file() for row in passed)
                 and all(row['kind'] == 'push' for row in results[len(passed):])):
             return results
@@ -146,13 +162,31 @@ def resumed_steps(folder, record, identity):
     return None
 
 
+def reuse_for_review(root, record, source):
+    head, base = record['head'], record['base']
+    if not same_result(source, head, base) or commands(source) != commands(record):
+        return False
+    saved = source['runner_checks']
+    if saved.get('environment_id') != environment_id(record) or not saved.get('report_dir'):
+        return False
+    folder = Path(saved['report_dir'])
+    if folder.resolve() != folder or folder.parent != root / 'reports' / record['source_key']:
+        return False
+    steps = [dict(kind=kind, argv=argv) for kind, argv in configured_steps(commands(record))]
+    if not completed_steps(folder, dict(head=head, base=base, steps=steps)):
+        return False
+    record['runner_checks'] = dict(head=head, base=base, commands=commands(record), report_dir=str(folder),
+                                   reused_from=record['source_key'])
+    return True
+
+
 def run_steps(root, key, state, path, slot, head, steps, *, base=None, check_tree=None, before_push=None):
     record = state[key]
     base = record.get('base') if base is None else base
     has_push = bool(steps and steps[-1][0] == 'push')
     identity = None
     if has_push:
-        identity = dict(head=head, base=base, worktree=str(path),
+        identity = dict(head=head, base=base, worktree=str(path), environment_id=environment_id(record),
                         steps=[dict(kind=kind, argv=argv) for kind, argv in steps[:-1]])
     config = settings.read(context.MAIL_ROOT or root)
     deadline = time.monotonic() + context.PROJECT.get('task_timeout_seconds', config.get('task_timeout_seconds', 3600))
@@ -297,7 +331,8 @@ def registered(root, key, state, path, slot, head, base, *, push_ref=None, push_
     if push_ref and rework.push_hook_state(path) != hook:
         raise failures.Blocked('tests', '필수 검증 중 pre-push 훅이 변경됐습니다.')
     record['runner_checks'] = dict(head=head, base=base, commands=configured, report_dir=str(folder),
-                                   push_ref=push_ref, push_hook=hook, push_remote=push_remote)
+                                   environment_id=environment_id(record), push_ref=push_ref,
+                                   push_hook=hook, push_remote=push_remote)
     storage.save_task(root, key, record)
 
 
@@ -320,7 +355,8 @@ def verify(root, key, state, path, slot, rows):
     by_id = {row['id']: logs[row['command']] for row in command_rows(record, head)}
     for row in rows:
         row['result'] += f" / 최종 검사 exit 0 ({by_id[row.get('command_id', row['id'])]})"
-    record['runner_checks'] = dict(head=head, base=record['base'], commands=commands(record), report_dir=str(folder))
+    record['runner_checks'] = dict(head=head, base=record['base'], commands=commands(record),
+                                   report_dir=str(folder), environment_id=environment_id(record))
     record['report_dir'] = str(folder)
     record['report'] = tx.get('edit_report', record.get('report', '')) + f'\n로컬 검증 단계 및 push dry-run 통과 {head} ({folder})'
     return dict(tested_head=head, tests_passed=bool(rows), push_dry_run_passed=True, checks=rows)

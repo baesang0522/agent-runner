@@ -305,8 +305,9 @@ def review_findings(prior, result, *, revision=None, allow_ci_wait=False):
     re_review = prior and not prior.get('initial_pending')
     categories = (*BLOCKER_CATEGORIES, 'follow_up') if re_review else ('initial', 'follow_up')
     for index, item in enumerate(new, last_finding_number(ledger) + 1):
+        required = ('problem', 'evidence') if follow_up(item) else FINDING_FIELDS
         if not isinstance(item, dict) or not all(
-                isinstance(item.get(k), str) and item[k].strip() for k in FINDING_FIELDS):
+                isinstance(item.get(k), str) and (k not in required or item[k].strip()) for k in FINDING_FIELDS):
             raise failures.Blocked('review', '새 지적의 발생 조건·영향·근거·완료 조건·검증 방법이 필요하다.')
         if item.get('category') not in categories:
             raise failures.Blocked('review', '새 차단 지적의 분류 근거가 필요하다.')
@@ -381,8 +382,11 @@ def ci_mode(task):
 
 
 def commands(task=None):
-    field = 'local_test_commands' if task and ci_mode(task) else 'test_commands'
-    return dict(setup=context.PROJECT.get('setup_commands', []), tests=context.PROJECT.get(field, []))
+    tests = context.PROJECT.get('test_commands', [])
+    if task and ci_mode(task):
+        delegated = {cmd.strip() for cmd in tests}
+        tests = [cmd for cmd in context.PROJECT.get('local_test_commands', []) if cmd.strip() not in delegated]
+    return dict(setup=context.PROJECT.get('setup_commands', []), tests=tests)
 
 
 def managed_checks(task):
