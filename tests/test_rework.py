@@ -3751,6 +3751,8 @@ Path("too-late").touch()
     def github_issue_reference(self, *, issue_state='OPEN', closing=(), head=None, body=None):
         view = dict(number=10, state='OPEN', body=self.pr['body'] if body is None else body,
                     headRefOid=head or self.pr['head']['sha'], baseRefOid=self.pr['base']['sha'],
+                    baseRefName=self.pr['base']['ref'],
+                    baseRef=dict(target=dict(oid=getattr(self, 'live_base', self.pr['base']['sha']))),
                     closingIssuesReferences=dict(nodes=list(closing), pageInfo=dict(hasNextPage=False)))
         return json.dumps(dict(data=dict(repository=dict(pullRequest=view, issue=dict(number=9, state=issue_state)))))
 
@@ -3803,6 +3805,29 @@ Path("too-late").touch()
         self.assertEqual((record['status'], record['reason']), ('blocked', 'tests'))
         self.assertEqual(seen, [original])
         self.assertFalse(getattr(self, 'pushes', 0))
+
+    def test_retained_issue_uses_live_base_before_push(self):
+        self.pr['body'] = 'Refs #9'
+        self.live_base = 'd' * 40
+        task = dict(role='coder', number=9, pr=10, rework=True, base=self.live_base)
+        with patch.object(system, 'run', return_value=self.github_issue_reference()) as run:
+            self.assertTrue(verification.check_retained_issue(task, self.pr, 'e' * 40))
+            self.assertEqual(task['github_check']['base'], self.live_base)
+            self.assertIn('baseRef{target{oid}}', ''.join(run.call_args.args[4].split()))
+
+    def test_retained_issue_distinguishes_base_advance_from_retarget_or_missing_ref(self):
+        self.pr['body'] = 'Refs #9'
+        task = dict(role='coder', number=9, pr=10, rework=True, base=self.pr['base']['sha'])
+        for changes, reason in ((dict(baseRef=dict(target=dict(oid='d' * 40))), 'base_changed'),
+                                (dict(baseRefName='other'), 'sha'), (dict(baseRef=None), 'sha'),
+                                (dict(baseRef=dict(target=None)), 'sha')):
+            data = json.loads(self.github_issue_reference())
+            data['data']['repository']['pullRequest'].update(changes)
+            with self.subTest(changes=changes), patch.object(system, 'run', return_value=json.dumps(data)):
+                with self.assertRaises(failures.Blocked) as caught:
+                    verification.check_retained_issue(task, self.pr, 'e' * 40)
+                self.assertEqual(caught.exception.code, reason)
+                self.assertNotIn('github_check', task)
 
     def test_retained_issue_rejects_closed_issue_auto_close_and_stale_pr(self):
         self.pr['body'] = 'Refs #9'

@@ -80,7 +80,7 @@ def check_retained_issue(task, pr, head, *, path=None):
     query = '''query($owner:String!,$repo:String!,$pr:Int!,$issue:Int!){
       repository(owner:$owner,name:$repo){
         issue(number:$issue){number state}
-        pullRequest(number:$pr){number state body headRefOid baseRefOid
+        pullRequest(number:$pr){number state body headRefOid baseRefName baseRef{target{oid}}
           closingIssuesReferences(first:100){nodes{number repository{nameWithOwner}} pageInfo{hasNextPage}}}
       }}'''
     owner, repo = context.REPO.split('/')
@@ -97,12 +97,16 @@ def check_retained_issue(task, pr, head, *, path=None):
                                      '-f', f'owner={owner}', '-f', f'repo={repo}',
                                      '-F', f'pr={pr["number"]}', '-F', f'issue={issue}'))['data']['repository']
         view, linked = data['pullRequest'], data['issue']
-        if (view['number'], view['baseRefOid'], view['state']) == (pr['number'], task['base'], 'OPEN'):
-            if view['headRefOid'] == expected:
-                break
-            if after_push and view['headRefOid'] == task['head']:
-                continue
-        raise failures.Blocked('sha', 'Issue 연결을 확인하는 동안 PR 상태·head·base가 달라졌습니다.')
+        # baseRefOid can lag behind the actual branch tip after another PR merges.
+        target = (view.get('baseRef') or {}).get('target') or {}
+        lagging = after_push and view['headRefOid'] == task['head']
+        if ((view['number'], view['baseRefName'], view['state']) != (pr['number'], context.BASE, 'OPEN')
+                or not target.get('oid') or (view['headRefOid'] != expected and not lagging)):
+            raise failures.Blocked('sha', 'Issue 연결을 확인하는 동안 PR 상태·head·base가 달라졌습니다.')
+        if target['oid'] != task['base']:
+            raise failures.Blocked('base_changed')
+        if not lagging:
+            break
     else:
         raise failures.GitHubConnectionError('푸시됐지만 GitHub의 Issue 연결 조회에 새 HEAD가 아직 반영되지 않았습니다.')
     closing = view['closingIssuesReferences']
