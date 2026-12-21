@@ -34,6 +34,10 @@ def run(*args, cwd=None, env=None):
         except GitHubConnectionError:
             if delay == delays[-1]:
                 raise
+        except RuntimeError as exc:
+            if remote and re.search(r'(?i)\b(?:HTTP|requested URL returned error:) [1-5]\d{2}\b', str(exc)):
+                exc.github_response = True
+            raise
 
 
 def _run_once(args, cwd, env, remote):

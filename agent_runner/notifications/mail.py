@@ -123,7 +123,17 @@ def enqueue(box_path, box, event, subject, body):
     storage.save(box_path, box)
 
 
+def scan_failure(root, record, exc):
+    offline = isinstance(exc, failures.GitHubConnectionError)
+    if offline or getattr(exc, 'github_response', False):
+        network_status(root, offline=offline)
+    if not offline:
+        notice(root, '_service', record)
+    flush_mail(root)
+
+
 def network_status(root, *, offline):
+    project = str(root)
     root = context.MAIL_ROOT or root
     path = root / 'network-status.json'
     if not offline and not path.exists():
@@ -132,12 +142,20 @@ def network_status(root, *, offline):
     with storage.locked(root / 'supervisor', wait=True):
         record = json.loads(path.read_text()) if path.exists() else {}
         now = time.time()
-        if not record or 'recovered_at' in record:
-            if offline:
-                storage.save(path, {'started_at': now})
-        elif not offline:
+        if offline and (not record or 'recovered_at' in record):
+            record = {'started_at': now}
+        projects = record.get('offline_projects', [])
+        if offline and project not in projects:
+            storage.save(path, dict(record, offline_projects=[*projects, project]))
+        elif not offline and project in projects:
+            projects.remove(project)
+            if not projects:
+                record['recovered_at'] = now
+            storage.save(path, record)
+        elif not offline and record.keys() == {'started_at'}:
+            # 프로젝트 목록이 없는 이전 기록은 기존처럼 첫 연결 확인으로 종료한다.
             storage.save(path, dict(record, recovered_at=now))
-        elif now - record['started_at'] >= 3600:
+        if offline and now - record['started_at'] >= 3600:
             started = record['started_at']
             event = hashlib.sha256(f'github-network:{started}'.encode()).hexdigest()
             box_path = root / 'notifications.json'

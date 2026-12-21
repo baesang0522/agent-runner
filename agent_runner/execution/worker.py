@@ -1080,11 +1080,7 @@ def once(root, queue_id=None):
                 if queued is not None:
                     queued['reason'] = record['reason']
                 storage.save(root / 'state.json', state)
-                if network:
-                    mail.network_status(root, offline=True)
-                else:
-                    mail.notice(root, '_service', record)
-                mail.flush_mail(root)
+                mail.scan_failure(root, record, exc)
                 return
             state.pop('_service', None)
             storage.save(root / 'state.json', state)

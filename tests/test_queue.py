@@ -704,6 +704,67 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             self.assertNotEqual(send.call_args_list[0].args[1], send.call_args_list[1].args[1])
 
+    def test_other_project_success_does_not_reset_outage(self):
+        def candidates(*args, **kwargs):
+            if context.REPO == 'example/a':
+                raise failures.GitHubConnectionError('TLS handshake timeout')
+            return []
+
+        with (patch.object(repository, 'prerequisites'),
+              patch.object(selection, 'candidates', side_effect=candidates),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail') as send, patch('time.time') as now):
+            for elapsed, count in ((0, 0), (3599, 0), (3600, 1), (7200, 1)):
+                now.return_value = 1000 + elapsed
+                scheduler.scan(self.data)
+                self.assertEqual(send.call_count, count)
+            self.assertIn('GitHub 연결 장애', send.call_args.args[2])
+
+    def test_partial_recovery_does_not_repeat_notice(self):
+        offline = failures.GitHubConnectionError('offline')
+        with (patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(repository, 'prerequisites', side_effect=offline) as check,
+              patch.object(selection, 'candidates', return_value=[]),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail') as send, patch('time.time', return_value=1000) as now):
+            scheduler.scan(self.data)
+            now.return_value = 4600
+            scheduler.scan(self.data)
+            send.assert_called_once()
+            check.side_effect = None
+            now.return_value = 4660
+            worker.once(configuration.select(self.data, 'b'))
+            check.side_effect = offline
+            for timestamp in (4720, 8320):
+                now.return_value = timestamp
+                scheduler.scan(self.data)
+            send.assert_called_once()
+
+    def test_http_response_separates_network_outages(self):
+        dns = 'Get "https://api.example.test/user": lookup api.example.test: server misbehaving'
+        with (patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(repository, 'prerequisites', side_effect=lambda: github.api('user')),
+              patch.object(system.subprocess, 'run') as run, patch('time.sleep'),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail') as send, patch('time.time', return_value=1000) as now):
+            run.return_value = subprocess.CompletedProcess([], 1, '', dns)
+            scheduler.scan(self.data, names=['a'])
+            send.assert_not_called()
+            now.return_value = 1060
+            run.return_value.stderr = 'gh: Bad credentials (HTTP 401)'
+            worker.once(configuration.select(self.data, 'a'))
+            send.assert_called_once()
+            self.assertIn('작업 중단', send.call_args.args[2])
+            run.return_value.stderr = dns
+            for timestamp in (4600, 8199):
+                now.return_value = timestamp
+                scheduler.scan(self.data, names=['a'])
+                send.assert_called_once()
+            now.return_value = 8200
+            scheduler.scan(self.data, names=['a'])
+            self.assertEqual(send.call_count, 2)
+            self.assertIn('GitHub 연결 장애', send.call_args.args[2])
+
     def test_local_setup_error_does_not_end_network_outage(self):
         offline = failures.GitHubConnectionError('offline')
         with (patch.object(repository, 'prerequisites', side_effect=[offline, RuntimeError('missing tool'), offline]),

@@ -47,11 +47,7 @@ def scan(data, names=None):
                         record['started_at'] = storage.stamp()
                     record.update(status=status, stage='scan', reason='network' if network else 'service', error=str(exc))
                     storage.save(root / 'state.json', state)
-                    if network:
-                        mail.network_status(root, offline=True)
-                    else:
-                        mail.notice(root, '_service', record)
-                    mail.flush_mail(root)
+                    mail.scan_failure(root, record, exc)
         except BlockingIOError:
             # 수집을 보류한 프로젝트의 기존 후보는 취소하지 않는다.
             continue
