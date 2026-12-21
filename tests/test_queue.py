@@ -786,6 +786,66 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(send.call_count, count, timestamp)
             self.assertIn('GitHub 연결 장애', send.call_args.args[2])
 
+    def test_missing_skill_after_github_response_separates_outages(self):
+        for entry in ('scan', 'once'):
+            for notified in (False, True):
+                with self.subTest(entry=entry, notified=notified):
+                    self.check_setup_outage(entry, notified, login=True)
+
+    def test_codex_login_failure_preserves_outage(self):
+        for entry in ('scan', 'once'):
+            with self.subTest(entry=entry):
+                self.check_setup_outage(entry, False, login=False)
+
+    def check_setup_outage(self, entry, notified, login):
+        root = self.root / f'{entry}-{notified}'
+        root.mkdir()
+        self.data['projects']['a']['state_dir'] = str(root)
+        self.data['mail_root'] = str(root / 'common')
+        configuration.select(self.data, 'a')
+        auth = subprocess.CompletedProcess([], 0, 'ChatGPT', '')
+        detail = 'Get "https://api.example.test/user": lookup api.example.test: server misbehaving'
+        dns = subprocess.CompletedProcess([], 1, '', detail)
+        response = dns
+
+        def run(args, **kwargs):
+            return auth if args[0] == 'codex' else response
+
+        def poll(timestamp, expected):
+            now.return_value = timestamp
+            if entry == 'scan':
+                scheduler.scan(self.data, names=['a'])
+            else:
+                worker.once(root)
+            self.assertEqual(send.call_count, expected, timestamp)
+
+        with (patch.object(sys, 'platform', 'darwin'), patch.object(repository.shutil, 'which', return_value='tool'),
+              patch.object(context, 'SKILLS', root / 'missing'), patch.object(subprocess, 'run', side_effect=run),
+              patch('time.sleep'), patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail') as send, patch('time.time') as now):
+            poll(1000, 0)
+            if notified:
+                poll(4600, 1)
+                self.assertIn('GitHub 연결 장애', send.call_args.args[2])
+                send.reset_mock()
+            start = 8200 if notified else 4600
+            auth.returncode = 0 if login else 1
+            response = subprocess.CompletedProcess([], 0, '{"login":"example"}', '')
+            for timestamp in range(start - 3540, start, 60):
+                poll(timestamp, 1)
+            self.assertIn('작업 중단', send.call_args.args[2])
+            self.assertIn('공통 Skill 누락' if login else 'codex login', storage.load_state(root)['_service']['error'])
+            auth.returncode = 0
+            response = dns
+            if login:
+                poll(start, 1)
+                poll(start + 3599, 1)
+                poll(start + 3600, 2)
+            else:
+                poll(start, 2)
+            self.assertIn('GitHub 연결 장애', send.call_args.args[2])
+
     def test_local_setup_error_does_not_end_network_outage(self):
         offline = failures.GitHubConnectionError('offline')
         with (patch.object(repository, 'prerequisites', side_effect=[offline, RuntimeError('missing tool'), offline]),
