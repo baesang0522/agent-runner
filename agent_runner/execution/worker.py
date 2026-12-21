@@ -1080,12 +1080,11 @@ def once(root, queue_id=None):
                 if queued is not None:
                     queued['reason'] = record['reason']
                 storage.save(root / 'state.json', state)
-                if not network:
-                    mail.notice(root, '_service', record)
-                mail.flush_mail(root)
+                mail.scan_failure(root, record, exc)
                 return
             state.pop('_service', None)
             storage.save(root / 'state.json', state)
+            mail.network_status(root, offline=False)
             if not pending:
                 print('승인된 새 작업 없음: 대기', flush=True)
                 return

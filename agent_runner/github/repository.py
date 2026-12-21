@@ -28,11 +28,16 @@ def prerequisites():
     auth = subprocess.run(['codex', 'login', 'status'], text=True, capture_output=True, timeout=30)
     if auth.returncode or 'ChatGPT' not in auth.stdout + auth.stderr:
         raise RuntimeError('codex login으로 ChatGPT 인증이 필요하다. API 키 인증은 사용하지 않는다.')
-    if github.api('user')['login'] != context.ACTOR:
-        raise RuntimeError(f'GitHub 로그인은 {context.ACTOR}이어야 한다.')
-    for name in ('issue-implement', 'pr-create', 'pr-review', 'pr-merge', 'commit-message'):
-        if not (context.SKILLS / name / 'SKILL.md').is_file():
-            raise RuntimeError(f'공통 Skill 누락: {name}')
+    user = github.api('user')
+    try:
+        if user['login'] != context.ACTOR:
+            raise RuntimeError(f'GitHub 로그인은 {context.ACTOR}이어야 한다.')
+        for name in ('issue-implement', 'pr-create', 'pr-review', 'pr-merge', 'commit-message'):
+            if not (context.SKILLS / name / 'SKILL.md').is_file():
+                raise RuntimeError(f'공통 Skill 누락: {name}')
+    except Exception as exc:
+        exc.github_response = True
+        raise
 
 
 def local_git(path, *args, check=True, hooks='/dev/null', env=None):

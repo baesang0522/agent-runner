@@ -34,6 +34,10 @@ def run(*args, cwd=None, env=None):
         except GitHubConnectionError:
             if delay == delays[-1]:
                 raise
+        except RuntimeError as exc:
+            if remote and re.search(r'(?i)\b(?:HTTP|requested URL returned error:) [1-5]\d{2}\b', str(exc)):
+                exc.github_response = True
+            raise
 
 
 def _run_once(args, cwd, env, remote):
@@ -55,7 +59,7 @@ def _run_once(args, cwd, env, remote):
             gh_connection = args[0] == 'gh' and transport and (transport[1] == 'EOF' or any(
                 marker in transport[1].lower() for marker in (
                     'no route to host', 'network is unreachable', 'no such host',
-                    'temporary failure in name resolution', 'connection refused',
+                    'temporary failure in name resolution', 'server misbehaving', 'connection refused',
                     'connection reset by peer', 'timeout', 'deadline exceeded', 'unexpected eof')))
             git_connection = args[0] == 'git' and any(marker in detail.lower() for marker in (
                 'could not resolve host:', 'failed to connect to github.com', 'connection timed out',

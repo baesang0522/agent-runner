@@ -36,6 +36,7 @@ def scan(data, names=None):
                     observations.update({(e['id'], e['key']): e['external'] for e in queued if 'external' in e})
                     state.pop('_service', None)
                     storage.save(root / 'state.json', state)
+                    mail.network_status(root, offline=False)
                     mail.flush_mail(root)
                 except Exception as exc:
                     network = isinstance(exc, failures.GitHubConnectionError)
@@ -46,9 +47,7 @@ def scan(data, names=None):
                         record['started_at'] = storage.stamp()
                     record.update(status=status, stage='scan', reason='network' if network else 'service', error=str(exc))
                     storage.save(root / 'state.json', state)
-                    if not network:
-                        mail.notice(root, '_service', record)
-                    mail.flush_mail(root)
+                    mail.scan_failure(root, record, exc)
         except BlockingIOError:
             # 수집을 보류한 프로젝트의 기존 후보는 취소하지 않는다.
             continue
