@@ -1,4 +1,5 @@
 """공통 메일 설정, 키체인 SMTP와 중단 알림 재시도."""
+import hashlib
 import json
 import re
 import subprocess
@@ -69,7 +70,6 @@ def implementation_grant(record, state):
 
 
 def notice(root, key, record):
-    import hashlib
     box_path = root / 'notifications.json'
     box = json.loads(box_path.read_text()) if box_path.exists() else {}
     code = record.get('reason', 'operation')
@@ -114,9 +114,39 @@ def notice(root, key, record):
             '실행기에서는 보존 여부가 확인되지 않은 파일을 삭제하지 않습니다.\n'
             '로컬 state.json의 report/error/report_dir에서 상세 원인을 확인하세요.\n'
             f'{next_step}\n')
-    box[event] = {'message_id': f'<kcs-{event}@local-agent.invalid>', 'subject': '[Local Agent Runner] 작업 중단',
+    enqueue(box_path, box, event, '작업 중단', body)
+
+
+def enqueue(box_path, box, event, subject, body):
+    box[event] = {'message_id': f'<kcs-{event}@local-agent.invalid>', 'subject': f'[Local Agent Runner] {subject}',
                   'body': body, 'status': 'pending', 'attempts': 0, 'next_attempt': 0}
     storage.save(box_path, box)
+
+
+def network_status(root, *, offline):
+    root = context.MAIL_ROOT or root
+    path = root / 'network-status.json'
+    if not offline and not path.exists():
+        return
+    # 공통 발송함을 사용하는 supervisor와 장애 판정부터 발송까지 직렬화한다.
+    with storage.locked(root / 'supervisor', wait=True):
+        record = json.loads(path.read_text()) if path.exists() else {}
+        now = time.time()
+        if not record or 'recovered_at' in record:
+            if offline:
+                storage.save(path, {'started_at': now})
+        elif not offline:
+            storage.save(path, dict(record, recovered_at=now))
+        elif now - record['started_at'] >= 3600:
+            started = record['started_at']
+            event = hashlib.sha256(f'github-network:{started}'.encode()).hexdigest()
+            box_path = root / 'notifications.json'
+            box = json.loads(box_path.read_text()) if box_path.exists() else {}
+            if event not in box:
+                since = time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(started))
+                enqueue(box_path, box, event, 'GitHub 연결 장애',
+                        f'{since}부터 실행기의 GitHub 연결 장애가 1시간 이상 지속됐습니다. 자동으로 재시도합니다.')
+        flush_mail(root)
 
 
 def flush_mail(root):

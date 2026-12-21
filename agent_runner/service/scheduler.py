@@ -36,6 +36,7 @@ def scan(data, names=None):
                     observations.update({(e['id'], e['key']): e['external'] for e in queued if 'external' in e})
                     state.pop('_service', None)
                     storage.save(root / 'state.json', state)
+                    mail.network_status(root, offline=False)
                     mail.flush_mail(root)
                 except Exception as exc:
                     network = isinstance(exc, failures.GitHubConnectionError)
@@ -46,7 +47,9 @@ def scan(data, names=None):
                         record['started_at'] = storage.stamp()
                     record.update(status=status, stage='scan', reason='network' if network else 'service', error=str(exc))
                     storage.save(root / 'state.json', state)
-                    if not network:
+                    if network:
+                        mail.network_status(root, offline=True)
+                    else:
                         mail.notice(root, '_service', record)
                     mail.flush_mail(root)
         except BlockingIOError:

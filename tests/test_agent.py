@@ -94,6 +94,7 @@ class LocalAgentTests(unittest.TestCase):
     def test_only_github_transport_errors_are_classified_as_connection_failures(self):
         for detail in ('dial tcp 192.0.2.1:443: connect: no route to host',
                        'dial tcp: lookup api.example.test: no such host',
+                       'dial tcp: lookup api.example.test: server misbehaving',
                        'net/http: TLS handshake timeout', 'read tcp: connection reset by peer'):
             result = subprocess.CompletedProcess([], 1, '', f'Get "https://api.example.test/user": {detail}')
             with self.subTest(detail=detail), patch('time.sleep'), patch.object(system.subprocess, 'run', return_value=result):

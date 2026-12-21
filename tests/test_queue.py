@@ -675,6 +675,66 @@ class QueueTests(unittest.TestCase):
             entry = queue.read(self.common)['entries'][0]
             self.assertEqual(entry['status'], 'pending' if offline else 'cancelled')
 
+    def test_shared_network_notice_survives_restart_and_resets_on_recovery(self):
+        with (patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(repository, 'prerequisites', side_effect=failures.GitHubConnectionError('offline')) as check,
+              patch.object(selection, 'candidates', return_value=[]),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail') as send, patch('time.time', return_value=1000) as now):
+            scheduler.scan(self.data)
+            now.return_value = 4599
+            scheduler.scan(self.data)
+            send.assert_not_called()
+            now.return_value = 4600
+            worker.once(configuration.select(self.data, 'b'))
+            send.assert_called_once()
+            now.return_value = 8200
+            scheduler.scan(self.data)
+            check.side_effect = None
+            scheduler.scan(self.data)
+            send.assert_called_once()
+            check.side_effect = failures.GitHubConnectionError('offline')
+            now.return_value = 8300
+            worker.once(configuration.select(self.data, 'a'))
+            now.return_value = 11899
+            scheduler.scan(self.data)
+            send.assert_called_once()
+            now.return_value = 11900
+            scheduler.scan(self.data)
+            self.assertEqual(send.call_count, 2)
+            self.assertNotEqual(send.call_args_list[0].args[1], send.call_args_list[1].args[1])
+
+    def test_local_setup_error_does_not_end_network_outage(self):
+        offline = failures.GitHubConnectionError('offline')
+        with (patch.object(repository, 'prerequisites', side_effect=[offline, RuntimeError('missing tool'), offline]),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail') as send, patch('time.time', return_value=1000) as now):
+            scheduler.scan(self.data)
+            send.assert_called_once()
+            self.assertIn('작업 중단', send.call_args.args[2])
+            now.return_value = 4600
+            scheduler.scan(self.data, names=['a'])
+            self.assertEqual(send.call_count, 2)
+            self.assertIn('GitHub 연결 장애', send.call_args.args[2])
+
+    def test_network_notice_retries_after_recovery(self):
+        with (patch.object(repository, 'prerequisites', side_effect=failures.GitHubConnectionError('offline')) as check,
+              patch.object(selection, 'candidates', return_value=[]),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail', side_effect=[OSError('offline'), None]) as send,
+              patch('time.time', return_value=1000) as now):
+            scheduler.scan(self.data)
+            now.return_value = 4600
+            scheduler.scan(self.data)
+            check.side_effect = None
+            now.return_value = 4659
+            scheduler.scan(self.data)
+            send.assert_called_once()
+            now.return_value = 4660
+            scheduler.scan(self.data)
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+
     def test_project_connection_failure_does_not_launch_a_worker_for_every_waiting_item(self):
         self.sync({'a': [(str(n), self.task(n)) for n in range(1, 21)]})
         with patch.object(system, 'on_ac_power', return_value=True), \
