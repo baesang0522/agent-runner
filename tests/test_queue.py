@@ -765,6 +765,27 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             self.assertIn('GitHub 연결 장애', send.call_args.args[2])
 
+    def test_wrong_github_account_separates_network_outages(self):
+        offline = failures.GitHubConnectionError('lookup api.example.test: server misbehaving')
+        with (patch.object(sys, 'platform', 'darwin'), patch.object(repository.shutil, 'which', return_value='tool'),
+              patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ChatGPT', '')),
+              patch.object(github, 'api', side_effect=[offline, {'login': 'other'}, offline, offline, offline]),
+              patch.object(system, 'on_ac_power', return_value=True),
+              patch.object(mail, 'settings', return_value=dict(sender='a@example.org', recipient='b@example.org')),
+              patch.object(mail, 'send_mail') as send, patch('time.time', return_value=1000) as now):
+            scheduler.scan(self.data, names=['a'])
+            send.assert_not_called()
+            now.return_value = 1060
+            scheduler.scan(self.data, names=['a'])
+            send.assert_called_once()
+            self.assertIn('작업 중단', send.call_args.args[2])
+            self.assertIn('GitHub 로그인', storage.load_state(self.root / 'a')['_service']['error'])
+            for timestamp, count in ((4600, 1), (8199, 1), (8200, 2)):
+                now.return_value = timestamp
+                worker.once(configuration.select(self.data, 'a'))
+                self.assertEqual(send.call_count, count, timestamp)
+            self.assertIn('GitHub 연결 장애', send.call_args.args[2])
+
     def test_local_setup_error_does_not_end_network_outage(self):
         offline = failures.GitHubConnectionError('offline')
         with (patch.object(repository, 'prerequisites', side_effect=[offline, RuntimeError('missing tool'), offline]),

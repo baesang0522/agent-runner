@@ -29,7 +29,9 @@ def prerequisites():
     if auth.returncode or 'ChatGPT' not in auth.stdout + auth.stderr:
         raise RuntimeError('codex login으로 ChatGPT 인증이 필요하다. API 키 인증은 사용하지 않는다.')
     if github.api('user')['login'] != context.ACTOR:
-        raise RuntimeError(f'GitHub 로그인은 {context.ACTOR}이어야 한다.')
+        exc = RuntimeError(f'GitHub 로그인은 {context.ACTOR}이어야 한다.')
+        exc.github_response = True
+        raise exc
     for name in ('issue-implement', 'pr-create', 'pr-review', 'pr-merge', 'commit-message'):
         if not (context.SKILLS / name / 'SKILL.md').is_file():
             raise RuntimeError(f'공통 Skill 누락: {name}')
