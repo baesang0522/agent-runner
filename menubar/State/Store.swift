@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor final class Store: ObservableObject {
     @Published var snapshot: Snapshot?
+    @Published var panelHistory = PanelHistory()
     @Published var refreshError: String?
     @Published var updatedAt: Date?
     @Published var loading = false

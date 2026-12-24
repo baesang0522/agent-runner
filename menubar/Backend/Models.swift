@@ -76,6 +76,7 @@ struct Job: Decodable, Identifiable, Sendable {
     let detailResult: String?
     let executionStatus: String?
     let status: String
+    let startedAt: String?
     let progress: String?
     let stage: String
     let elapsedSeconds: Double?
@@ -100,8 +101,28 @@ struct Job: Decodable, Identifiable, Sendable {
     var title: String { "\(role == "coder" ? "Issue" : role == "reviewer" ? "PR" : "실행기")\(number.map { " #\($0)" } ?? "")" }
     var isServiceNotice: Bool { role == "service" }
     var externallyClosed: Bool { ["external_merged", "pr_closed", "issue_closed"].contains(status) }
+    fileprivate var panelHistoryKey: String { "\(repo):\(id):\(status):\(startedAt ?? "")" }
     var needsAttention: Bool {
         !isServiceNotice && !externallyClosed && !["running", "done", "retry_pending", "discarding", "discarded"].contains(status)
+    }
+}
+struct PanelHistory {
+    private static let key = "dismissedPanelJobs"
+    private let defaults: UserDefaults
+    private var dismissed: Set<String>
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        dismissed = Set(defaults.stringArray(forKey: Self.key) ?? [])
+    }
+
+    func remaining(_ jobs: [Job]) -> [Job] {
+        jobs.filter { !dismissed.contains($0.panelHistoryKey) }
+    }
+
+    mutating func dismiss(_ jobs: [Job]) {
+        dismissed.formUnion(jobs.map(\.panelHistoryKey))
+        defaults.set(Array(dismissed), forKey: Self.key)
     }
 }
 struct Project: Decodable, Identifiable, Sendable {
