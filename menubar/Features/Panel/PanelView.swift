@@ -49,8 +49,8 @@ struct PanelView: View {
                     section("후속 작업 대기", store.jobs.filter { $0.progress != nil && $0.status != "running" })
                     section("확인 필요", Array(store.attention.prefix(3)))
                     section("실행기 안내", store.jobs.filter { $0.isServiceNotice })
-                    section("외부 종료·병합", Array(store.jobs.filter { $0.externallyClosed }.prefix(3)))
-                    section("최근 완료", Array(store.jobs.filter { $0.status == "done" && $0.progress == nil }.prefix(3)))
+                    section("외부 종료·병합", store.jobs.filter { $0.externallyClosed }, dismissible: true)
+                    section("최근 완료", store.jobs.filter { $0.status == "done" && $0.progress == nil }, dismissible: true)
                     ForEach(store.snapshot?.projects ?? []) { project in
                         if let error = project.error { Text("\(project.id): \(error)").font(.caption).foregroundStyle(.primary) }
                     }
@@ -71,11 +71,30 @@ struct PanelView: View {
             }
         }.padding(18).frame(width: size.width, height: size.height)
     }
-    @ViewBuilder func section(_ title: String, _ jobs: [Job]) -> some View {
-        if !jobs.isEmpty {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            ForEach(jobs) { job in
-                Button { app.showDetail(job) } label: { JobRow(job: job) }.buttonStyle(.plain)
+    @ViewBuilder func section(_ title: String, _ jobs: [Job], dismissible: Bool = false) -> some View {
+        let items = dismissible ? store.panelHistory.remaining(jobs) : jobs
+        if !items.isEmpty {
+            HStack {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                if dismissible {
+                    Spacer()
+                    Button("모두 지우기 (\(items.count))") { store.panelHistory.dismiss(items) }
+                        .buttonStyle(.link).font(.caption)
+                        .help("\(title) 목록만 비워. 작업 전체 보기에는 기록이 남아.")
+                }
+            }
+            ForEach(items.prefix(dismissible ? 3 : items.count)) { job in
+                HStack {
+                    Button { app.showDetail(job) } label: { JobRow(job: job) }.buttonStyle(.plain)
+                    if dismissible {
+                        Button { store.panelHistory.dismiss([job]) } label: {
+                            Image(systemName: "xmark.circle").frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("\(job.project) \(job.title) 목록에서 지우기")
+                        .help("목록에서 지우기")
+                    }
+                }
             }
         }
     }

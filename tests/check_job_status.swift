@@ -5,7 +5,7 @@ import Foundation
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         func job(role: String, status: String, progress: String? = nil, id: String = "test",
-                 project: String = "demo", number: Int? = nil,
+                 project: String = "demo", number: Int? = nil, startedAt: String? = nil,
                  retryRequest: String? = nil, retryNotice: String? = nil) throws -> Job {
             var fields: [String: Any] = [
                 "id": id, "project": project, "repo": "example/project", "role": role,
@@ -13,6 +13,7 @@ import Foundation
                 "timingWarning": false, "stages": []
             ]
             fields["number"] = number
+            fields["started_at"] = startedAt
             fields["progress"] = progress
             fields["retry_request"] = retryRequest
             fields["retry_notice"] = retryNotice
@@ -84,6 +85,23 @@ import Foundation
             assert(closed.externallyClosed && !closed.needsAttention)
             assert(statusName(closed) == label && statusName(status) == label)
         }
+        let suite = "check-panel-history-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var history = PanelHistory(defaults: defaults)
+        let done = try (1...5).map { try job(role: "coder", status: "done", id: "demo:\($0)", startedAt: "first") }
+        let external = try job(role: "reviewer", status: "external_merged")
+        history.dismiss([done[0]])
+        assert(history.remaining(done).prefix(3).map(\.id) == ["demo:2", "demo:3", "demo:4"])
+        history.dismiss(history.remaining(done))
+        var reopened = PanelHistory(defaults: defaults)
+        assert(reopened.remaining(done).isEmpty)
+        assert(reopened.remaining([external]).count == 1)
+        reopened.dismiss([external])
+        assert(reopened.remaining([external]).isEmpty)
+        let rerun = try job(role: "coder", status: "done", id: done[0].id, startedAt: "second")
+        let changed = try job(role: "reviewer", status: "pr_closed")
+        assert(reopened.remaining([rerun, changed]).count == 2)
         for role in ["coder", "reviewer"] {
             for status in ["blocked", "interrupted", "unknown", "network_wait"] {
                 let failed = try job(role: role, status: status)
