@@ -166,7 +166,7 @@ def retry_job(config, identifier, request):
             break
         raise ValueError('작업 상태가 바뀌었어. 최신 작업 상세를 확인해 줘.')
 
-    execution.retry(root, key, validate_request=validate_request)
+    execution.retry(root, key, validate_request=validate_request, lock_timeout=15)
 
 
 def passed_review(record):
