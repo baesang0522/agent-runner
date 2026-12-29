@@ -100,7 +100,7 @@ def body_only_findings(items):
     if not isinstance(items, dict):
         return False
     required = [item for item in items.values() if not follow_up(item)
-                and not (isinstance(item, dict) and item.get('status') == 'resolved')]
+                and not (isinstance(item, dict) and item.get('status') in ('resolved', 'needs_evidence'))]
     return bool(required) and all(isinstance(item, dict) and item.get('target') == 'pr_body'
                                   for item in required)
 
@@ -228,12 +228,13 @@ def criterion_results(prior, result, *, allow_ci_wait=False):
         if pending_ci_criterion(row):
             status = 'pending_ci' if allow_ci_wait else 'needs_evidence'
         statuses[row['criterion']] = status
-    if result.get('verdict') != 'incomplete':
+    verdict = result.get('verdict')
+    if verdict != 'incomplete':
         frozen = set((prior or {}).get('criteria', []))
         if prior and (not frozen.issubset(statuses) or (not prior.get('initial_pending') and set(statuses) != frozen)):
             raise failures.Blocked('review', '확정 완료 조건이 누락되거나 변경됐다.')
-        if 'needs_evidence' in statuses.values() or (
-                result.get('verdict') == 'clear' and 'violated' in statuses.values()):
+        if ((verdict != 'changes_requested' and 'needs_evidence' in statuses.values())
+                or (verdict == 'clear' and 'violated' in statuses.values())):
             raise failures.Blocked('review', '완료 조건별 검증과 판정이 일치하지 않는다.')
     return statuses
 
@@ -331,10 +332,9 @@ def review_findings(prior, result, *, revision=None, allow_ci_wait=False):
                 and criteria.get((item.get('exception') or {}).get('basis')) != 'violated'):
             raise failures.Blocked('review', '완료 조건 위반과 항목별 판정이 일치하지 않는다.')
     statuses = {item['status'] for item in ledger.values() if not follow_up(item)}
-    if result['verdict'] in ('clear', 'changes_requested'):
-        expected = 'changes_requested' if 'unresolved' in statuses else 'clear'
-        if 'needs_evidence' in statuses or result['verdict'] != expected:
-            raise failures.Blocked('review', '지적별 검증 상태와 판정이 일치하지 않는다.')
+    if ((result['verdict'] == 'clear' and statuses - {'resolved'})
+            or (result['verdict'] == 'changes_requested' and 'unresolved' not in statuses)):
+        raise failures.Blocked('review', '지적별 검증 상태와 판정이 일치하지 않는다.')
     return ledger
 
 
