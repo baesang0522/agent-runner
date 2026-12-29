@@ -45,7 +45,9 @@ struct DetailView: View {
                     if request == submission.acceptedRequests[current.id] {
                         Text("재시도 대기")
                     } else {
-                        Button("재시도") { retry(current.id, request: request) }.disabled(submission.sending)
+                        Button(submission.sending ? "재시도 요청 중…" : "재시도") {
+                            retry(current.id, request: request)
+                        }.disabled(submission.sending)
                     }
                 }
                 if let notice = current?.retryNotice { Text(notice) }
