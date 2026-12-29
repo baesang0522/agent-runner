@@ -384,6 +384,9 @@ class ReworkTests(unittest.TestCase):
         self.add_feedback(findings={'finding-1': body, 'finding-2': dict(finding('fixed'), status='resolved'),
                                     'finding-3': dict(finding('optional', 'follow_up'), status='unresolved')})
         self.assertEqual(self.candidate()[0][1]['role'], 'reviewer')
+        pending = dict(finding('device'), target='repository', status='needs_evidence', check_evidence='offline')
+        self.add_feedback(findings={'finding-1': body, 'finding-2': pending})
+        self.assertEqual(self.candidate()[0][1]['role'], 'reviewer')
 
     def test_feedback_handoff_persists_report_and_uses_same_authorized_pr(self):
         self.behind = 0
@@ -464,6 +467,73 @@ class ReworkTests(unittest.TestCase):
                 self.assertEqual(self.candidate(), [])
                 prior = evidence.prior_review(self.state, 10)['prior_review']
                 self.assertEqual(prior['findings']['finding-1']['acceptance'], finding('finding')['acceptance'])
+
+    def test_mixed_review_fixes_defect_then_waits_for_evidence_on_new_head(self):
+        self.make_repo()
+        self.behind = 0
+        context.PROJECT['verification_mode'] = 'ci'
+        context.REQUIRED_CHECKS = {'build': 15368}
+        storage.save(self.root / 'state.json', self.state)
+        first_key, _ = self.candidate()[0]
+        broken = dict(criterion='A', status='violated', evidence='zero discarded')
+        missing = dict(criterion='B', status='needs_evidence', evidence='device unavailable')
+        result = dict(outcome='done', verdict='changes_requested', coverage='preserved',
+                      coverage_evidence='tests intact', report='preserve zero', findings=[finding('zero')],
+                      criterion_checks=[broken, missing])
+
+        def fix(root, key, task, path, state, **kwargs):
+            if task['rework_phase'] == 'edit':
+                (path / 'coder.txt').write_text('zero preserved\n')
+                return self.edit_result('coder.txt')
+            return self.verified(path, task)
+
+        with (self.local_transport(), patch.object(codex, 'supervised', return_value=0),
+              patch.object(lifecycle, 'finalize') as merge):
+            self.run_worker(lambda *a, **kw: (result, 'logs'))
+            first = self.state[first_key]
+            self.assertEqual(first['verdict'], 'changes_requested', first.get('error'))
+            repair, = (r for r in self.state.values() if r.get('rework'))
+            self.assertEqual((repair['status'], repair['pr'], repair['review_key']), ('retry_pending', 10, first_key))
+            self.run_worker(fix)
+            (key, review), = self.candidate()
+            self.assertEqual((review['role'], review['number']), ('reviewer', 10))
+            self.assertNotEqual(review['head'], first['head'])
+            ci = self.state[review['source_key']]['ci_verification']
+            self.assertEqual((ci['head'], ci['status']), (review['head'], 'pending'))
+            prior = review['prior_review']
+            self.assertEqual(prior['criterion_checks'], [broken, missing])
+            self.assertEqual(prior['findings'], first['findings'])
+            waiting = dict(result, verdict='incomplete', findings=[], report=missing['evidence'],
+                           criterion_checks=[dict(broken, status='met', evidence='zero kept'), missing],
+                           prior_review_checks=[dict(id='finding-1', status='resolved', evidence='zero kept')])
+            for verdict in ('changes_requested', 'clear'):
+                with self.subTest(verdict=verdict), self.assertRaises(failures.Blocked):
+                    evidence.review_findings(prior, dict(waiting, verdict=verdict))
+            self.run_worker(lambda *a, **kw: (waiting, 'logs'))
+            record = self.state[key]
+            self.assertEqual((record['status'], record['reason'], record['verdict']), ('blocked', 'review', 'incomplete'))
+            self.assertEqual(record['findings']['finding-1']['status'], 'resolved')
+            self.assertEqual(record['criterion_checks'][1], missing)
+            self.assertFalse(record.get('review_verified'))
+            self.assertEqual(self.candidate(), [])
+            merge.assert_not_called()
+
+    def test_mixed_prior_checks_only_send_unresolved_findings_to_coder(self):
+        self.behind = 0
+        prior = dict(findings={'finding-1': finding('zero'), 'finding-2': finding('device')})
+        defect = dict(id='finding-1', status='unresolved', evidence='zero discarded')
+        missing = dict(id='finding-2', status='needs_evidence', evidence='device unavailable')
+        result = dict(verdict='changes_requested', prior_review_checks=[defect, missing])
+        ledger = evidence.review_findings(prior, result)
+        self.add_feedback(findings=ledger)
+        (_, repair), = self.candidate()
+        self.assertEqual(set(repair['targets']), {'project', 'finding-1'})
+        saved = evidence.prior_review(self.state, 10)['prior_review']['findings']['finding-2']
+        self.assertEqual((saved['status'], saved['check_evidence']), ('needs_evidence', missing['evidence']))
+        for verdict in ('changes_requested', 'clear'):
+            with self.subTest(verdict=verdict), self.assertRaises(failures.Blocked):
+                evidence.review_findings(prior, dict(verdict=verdict, prior_review_checks=[
+                    dict(defect, status='resolved', evidence='zero kept'), missing]))
 
     def test_incomplete_coverage_cannot_trigger_automatic_rework(self):
         self.behind = 0

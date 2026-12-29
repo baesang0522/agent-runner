@@ -314,7 +314,7 @@ criterion_checks의 criterion에는 Issue에 명시된 필수 완료 조건만 �
 기존 필수 ID마다 prior_review_checks에 id, status(resolved/unresolved/needs_evidence), evidence를 남긴다.
 중복 등록하지 않는다. promote_to와 exception은 기본 null이다. 승격은 확정 항목 검증 중 직접 확인한 중대 차단만
 기존 ID에 unresolved로 기록하고 exception에 source(필수 ID 또는 mandatory_check), basis, impact, must_fix를 적는다.
-이전 기록은 검증 자료다. 필요한 근거를 확인하지 못하면 incomplete다.
+이전 기록은 검증 자료다. 확인하지 못한 항목은 needs_evidence로 남긴다.
 <prior_review>
 {json.dumps(prior, ensure_ascii=False, indent=2)}
 </prior_review>'''
@@ -333,23 +333,23 @@ status=unresolved로 기록한다. 그 외에는 promote_to=null이다.
 구버전 항목에 완료 조건이나 검증 방법이 없으면 원문·요구사항·코드와 대조하고 확인할 수 없으면 needs_evidence로 남긴다.
 prior_review_checks에 기존 필수 지적의 id·상태·검증 근거를 한 번씩 기록한다.
 구체적인 코드·테스트 근거로 지적이 해소됐거나 성립하지 않는 경우 status=resolved로 기록한다.
-문제가 남아 있으면 status=unresolved와 재현 근거를 남기고 changes_requested로 판정한다.
-필수 지적을 검증하지 못하면 status=needs_evidence, verdict=incomplete다. 같은 원인의 지적은 findings에 다시 추가하지 않는다.
+문제가 남아 있으면 status=unresolved와 재현 근거를 남긴다.
+필수 지적을 검증하지 못하면 status=needs_evidence로 두고 evidence에 사유를 적는다. 같은 원인의 지적은 findings에 다시 추가하지 않는다.
 확정 항목과 필수 검증 중 직접 발견한 예외만 신규 차단 또는 승격한다. 별도로 찾지 않는다.
 acceptance는 최초 criteria의 명백한 위반만 허용하며 exception.basis에 해당 문자열을 그대로 쓴다.
 그 외 수정으로 생긴 중대 회귀(regression), 데이터 손실·훼손(data_loss), 실질적 보안 문제(security),
 중대한 계산 오류(calculation), 필수 검사 실패·보호 훼손(protection)만 허용한다. basis에 위반 경로와 비교 근거를 적는다.
 신규 차단과 승격 모두 exception.source에 검증 중이던 필수 finding-N 또는 criteria, mandatory_check, revision_change 중 하나를 쓴다.
 exception.impact에 중대한 실제 피해, must_fix에 이번 PR에서 해결할 이유를 쓰고 evidence에 발견 과정과 코드·테스트 근거를 남긴다.
-그 외 exception은 null이다. 구버전에 확정 조건이 없어 명백한 위반 여부를 판단할 수 없으면 incomplete다.
+그 외 exception은 null이다. 구버전에 확정 조건이 없어 위반 여부를 판단할 수 없으면 미검증 사유를 보고한다.
 재리뷰의 criterion_checks는 전달된 criteria 원문을 모두 그대로 사용한다. 구버전의 빈 목록은 그대로 두고 보고 본문에서 확인한다.
-원본 경로가 있으면 조건·검증 근거가 부족할 때 읽는다. 필요한 근거를 확인할 수 없으면 incomplete다.
+원본 경로가 있으면 조건·검증 근거가 부족할 때 읽는다.
 <prior_review>
 {json.dumps(prior, ensure_ascii=False, indent=2)}
 </prior_review>'''
     if 'review_body' in task:
         instruction += f'''
-GitHub에서 다시 읽은 아래 PR 본문과 이전 필수 지적의 acceptance·verification을 ID별로 대조한다.
+target=pr_body인 필수 지적의 acceptance·verification을 GitHub에서 다시 읽은 아래 PR 본문과 ID별로 대조한다.
 각 조건에 해당하는 본문 구절과 판단 근거를 evidence에 기록한다. 무관한 변경·일부만 반영된 지적은 unresolved,
 검증할 수 없는 지적은 needs_evidence로 남긴다.
 <pr_body>
@@ -374,7 +374,7 @@ CI 정의와 실행 명령·선택 조건·설정 등 실제 어떤 검증이 �
 coverage_evidence에 파일·변경 내용·관련 요구사항·검증 근거를 연결한다. 사라진 검증은 기존에 확인하던 동작과
 대체 검증 위치 또는 제거가 정당한 이유를 적는다. 실행 결과와 미검증을 기록하고, 관련 변경이 없다면 확인한 범위를 적는다.
 테스트 개수나 CI 통과 자체를 검증 보존의 근거로 쓰지 않는다. 요구사항이 바뀌어도 필요한 동작을 계속 검증하면 허용한다.
-coverage는 검증 보존 근거가 충분하면 preserved, 근거 없는 약화가 확인되면 weakened, 필요한 확인을 못 했으면 incomplete다.
+coverage는 검증 보존 근거가 충분하면 preserved, 근거 없는 약화가 확인되면 weakened, 검증 보존 여부를 확인하지 못했으면 incomplete다.
 weakened는 changes_requested, incomplete는 incomplete로 판정한다.
 아래 단계별 차단 기준에 해당하는 필수 요구 위반, 검사 우회, 필수 회귀 검증 누락은 수정 대상이다. 기존 정책 복구를 요구하고
 outcome=done, verdict=changes_requested, coverage=preserved 또는 weakened로 코더에게 구체적인 수정 근거를 넘긴다.
@@ -395,7 +395,7 @@ within_scope는 현재 유효한 명시적 승인 범위 안일 때만, no_excep
 이때 원 요청의 approved_request에 후속 승인 ID를 쓰고 보완 내용·사용자 승인 범위·현재 변경을 대조한 근거를 적는다.
 fixed_guard 예외가 남아 있으면 다른 승인으로 허용할 수 없다. 제거를 확인했을 때만 no_exception으로 판정한다.
 후속 승인을 인용하는 경우 외에는 approved_request=null이다. 미확인·실패는 unverified로 보류한다. 결정 이력과 미응답 요청이 모두 없으면 빈 목록이다.
-결함이 함께 있으면 findings에 따로 기록한다. 필수 근거가 없으면 미검증 사유를 적고 incomplete로 보류한다.
+결함이 함께 있으면 findings에 따로 기록한다. 사용자 결정 적용 근거가 없으면 미검증 사유를 적고 incomplete로 보류한다.
 일반 구현 라벨은 별도 승인 근거가 아니다. 아래 결정은 명시한 범위에만 적용한다.
 {instruction}
 명시적으로 거부된 완화가 남아 있으면 보류 대신 changes_requested로 복구를 요구한다. 승인된 변경도 나머지 검증 보존과
@@ -407,8 +407,12 @@ Issue의 의도·완료 조건·제외 범위·유지 조건을 먼저 읽고 �
 필수 보호나 중대한 안전과 충돌하면 위 판정 기준에 따라 요구사항과 코드 근거를 남긴다. 심각도만으로 차단하지 않는다.
 경미한 예외, 스타일, 미요청 개선, 근거가 부족한 가설은 필요할 때만 follow_up으로 남긴다.
 follow_up은 problem과 evidence를 간단히 쓰고 해당 없는 설명 필드는 빈 문자열로 둔다. 선택 의견의 미해결·미검증은 차단하지 않는다. 필수 조건과 검증 성공, coverage=preserved,
-독립 근거와 모든 차단 해결을 확인하면 선택 항목이 남아도 verdict=clear다. 필수 근거 미확인은 incomplete다.
-수정 필요는 changes_requested, 검증 미완료는 incomplete다. 보고 작성 완료는 outcome=done으로 구분한다.
+독립 근거와 모든 차단 해결을 확인하면 선택 항목이 남아도 verdict=clear다.
+coverage가 preserved 또는 weakened이고 새 필수 결함이나 기존 미해결 필수 지적(unresolved)이 있으면
+다른 완료 조건·필수 지적이 needs_evidence여도 verdict=changes_requested로 수정부터 요청한다.
+미검증 항목과 사유는 각 evidence에 남겨 재리뷰에서 확인한다.
+수정할 결함 없이 필수 근거만 부족하면 verdict=incomplete로 보류한다. 미검증만으로 수정을 요청하거나 clear로 판정하지 않는다.
+보고 작성 완료는 outcome=done으로 구분한다.
 findings에는 새 지적만 한 번씩 기록한다. 실행기가 영속 ID를 부여한다.
 target은 GitHub PR 본문 편집만으로 충족할 수 있는 지적에만 pr_body를 쓴다. 파일 변경이 필요하거나 불분명하면 repository다.
 problem에 문제점, condition에 발생 조건, impact에 영향, evidence에 관련 조건·코드 위치·가능한 재현 결과와 차단 시 이번 수정이 필수인 이유(위험하면 코드 경로),
