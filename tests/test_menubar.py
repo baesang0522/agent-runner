@@ -76,6 +76,64 @@ class MenuBarTests(unittest.TestCase):
             code = bridge.main()
         return code, json.loads(output.getvalue())
 
+    def test_detail_retry_waits_for_scan_without_holding_queue(self):
+        record = dict(role='coder', number=7, status='blocked')
+        storage.save(self.state / 'state.json', {'step': record})
+        queue.synchronize(self.data)
+        job, = self.snapshot()['tasks']
+
+        def finish_scan(delay):
+            with storage.locked(queue.folder(self.common)):
+                scan.close()
+
+        with storage.locked(self.state) as scan, patch.object(worker.time, 'sleep', side_effect=finish_scan) as wait:
+            self.assertEqual(self.request_retry(job)[0], 0)
+            wait.assert_called_once()
+        self.assertEqual(self.request_retry(job)[0], 1)
+        entry, = queue.read(self.common)['entries']
+        self.assertEqual((entry['key'], entry['status']), ('step', 'pending'))
+        self.assertEqual(storage.load_state(self.state)['step']['status'], 'retry_pending')
+        history, = (self.state / 'history').glob('*.json')
+        self.assertEqual(json.loads(history.read_text()), record)
+
+    def test_detail_retry_times_out_without_reserving(self):
+        state = {'step': dict(role='coder', number=7, status='blocked')}
+        storage.save(self.state / 'state.json', state)
+        original = queue.synchronize(self.data)
+        job, = self.snapshot()['tasks']
+        for folder in (self.state, queue.folder(self.common)):
+            with self.subTest(folder=folder), storage.locked(folder), patch.object(worker, 'time') as clock:
+                clock.monotonic.side_effect = [0, 0, 60]
+                code, response = self.request_retry(job)
+                self.assertEqual(code, 1)
+                self.assertIn('재시도를 접수하지 못했어', response['error'])
+                self.assertEqual(storage.load_state(self.state), state)
+                self.assertEqual(queue.read(self.common), original)
+                self.assertFalse((self.state / 'history').exists())
+
+    def test_detail_retry_rechecks_state_after_scan(self):
+        record = dict(role='coder', number=7, status='blocked')
+        storage.save(self.state / 'state.json', {'step': record})
+        job, = self.snapshot()['tasks']
+
+        def finish_scan(delay):
+            storage.save(self.state / 'state.json', {'step': changed})
+            scan.close()
+
+        for changed, message in (
+            (dict(record, status='retry_pending'), '이미 재시도 대기'),
+            (dict(record, status='running', worker_pid=os.getpid()), '이미 실행 중'),
+            (dict(record, status='done'), '작업 상태가 바뀌었어'),
+        ):
+            with self.subTest(changed=changed), storage.locked(self.state) as scan, \
+                    patch.object(worker.time, 'sleep', side_effect=finish_scan):
+                storage.save(self.state / 'state.json', {'step': record})
+                code, response = self.request_retry(job)
+                self.assertEqual(code, 1)
+                self.assertIn(message, response['error'])
+                self.assertEqual(storage.load_state(self.state), {'step': changed})
+                self.assertFalse((self.state / 'history').exists())
+
     def test_detail_retry_resumes_exact_project_and_step_only_once(self):
         key = 'issue-7:retry:verify'
         record = dict(role='coder', number=7, status='blocked', reason='tests', local_candidate='sha',

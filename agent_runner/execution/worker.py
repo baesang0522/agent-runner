@@ -1304,10 +1304,29 @@ def checked_decision(root, state, record, detail, request, decision, scope):
                 head=record['head'], base=record['base'])
 
 
+@contextmanager
+def retry_locks(common, root, timeout):
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    while deadline is None or time.monotonic() < deadline:
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(storage.locked(queue.folder(common), wait=deadline is None))
+                locks.enter_context(storage.locked(root))
+            except BlockingIOError:
+                if deadline is None:
+                    raise
+            else:
+                yield
+                return
+        # 프로젝트 스캔을 기다리는 동안 다른 프로젝트의 큐 작업을 막지 않는다.
+        time.sleep(0.2)
+    raise TimeoutError('실행기가 계속 작업 중이라 재시도를 접수하지 못했어. 잠시 뒤 다시 시도해 줘.')
+
+
 def retry(root, key, *, decision=None, scope='', request=None, environment_fix=None, repair_code=False,
-          validate_request=None):
+          validate_request=None, lock_timeout=None):
     common = context.MAIL_ROOT or root
-    with storage.locked(queue.folder(common), wait=True), storage.locked(root):
+    with retry_locks(common, root, lock_timeout):
         state = storage.load_state(root)
         if validate_request is not None:
             validate_request(state)
